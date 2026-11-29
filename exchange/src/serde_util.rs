@@ -12,6 +12,17 @@ where
     s.parse::<T>().map_err(D::Error::custom)
 }
 
+pub(crate) fn de_opt_string_to_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    Option::<String>::deserialize(deserializer)?
+        .map(|s| s.parse::<T>().map_err(D::Error::custom))
+        .transpose()
+}
+
 pub(crate) fn value_as_f32(value: &Value) -> Option<f32> {
     value_as_f64(value).map(|v| v as f32)
 }

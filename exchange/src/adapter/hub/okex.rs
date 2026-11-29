@@ -200,6 +200,10 @@ impl Worker {
 }
 
 impl super::FetchCommandHandler<Vec<MarketKind>> for Worker {
+    fn venue(&self) -> crate::adapter::Venue {
+        crate::adapter::Venue::Okex
+    }
+
     fn fetch_ticker_metadata(
         &mut self,
         market_scope: Vec<MarketKind>,

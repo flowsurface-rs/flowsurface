@@ -1,5 +1,5 @@
 use crate::adapter::limiter::RateLimiter;
-use crate::adapter::{AdapterError, KlinePage};
+use crate::adapter::{AdapterError, KlinePage, Venue};
 use crate::depth::DepthPayload;
 use crate::{OpenInterest, Ticker, TickerInfo, TickerStats, Timeframe, Trade, UnixMs};
 
@@ -71,9 +71,8 @@ impl<L: RateLimiter> HttpHub<L> {
     /// Lowest-level HTTP layer.
     ///
     /// Applies limiter pre-wait, performs the request, updates limiter state from
-    /// the response, and returns the raw response for callers that need custom
-    /// decoding/parsing logic.
-    pub(super) async fn http_response_with_limiter(
+    /// the response, and returns the raw response.
+    async fn http_response_with_limiter(
         &mut self,
         url: &str,
         weight: usize,
@@ -102,7 +101,6 @@ impl<L: RateLimiter> HttpHub<L> {
                     "HTTP error {} for: {}. Handle limiter exit status reached.",
                     status, url
                 );
-                log::error!("{}", msg);
                 return Err(AdapterError::http_status_failed(status, msg));
             }
 
@@ -112,43 +110,41 @@ impl<L: RateLimiter> HttpHub<L> {
         Ok(response)
     }
 
-    /// Text-response layer.
-    ///
-    /// Builds on `http_response_with_limiter`, decodes the response body into UTF-8
-    /// text, and emits enriched HTTP/status diagnostics on failure.
-    pub(super) async fn http_text_with_limiter(
-        &mut self,
-        url: &str,
-        weight: usize,
-        method: Option<Method>,
-        json_body: Option<&serde_json::Value>,
-    ) -> Result<String, AdapterError> {
-        let method = method.unwrap_or(Method::GET);
-
-        let response = self
-            .http_response_with_limiter(url, weight, method.clone(), json_body)
-            .await?;
-
-        Self::read_response_body(&method, url, response).await
+    pub(super) async fn get_json<V>(&mut self, url: &str, weight: usize) -> Result<V, AdapterError>
+    where
+        V: DeserializeOwned,
+    {
+        self.request_json(url, weight, Method::GET, None).await
     }
 
-    /// JSON layer.
-    ///
-    /// Builds on `http_text_with_limiter`, validates response shape, and
-    /// deserializes JSON into the target type with parse diagnostics.
-    pub(super) async fn http_json_with_limiter<V>(
+    pub(super) async fn post_json<V>(
         &mut self,
         url: &str,
         weight: usize,
-        method: Option<Method>,
+        json_body: &serde_json::Value,
+    ) -> Result<V, AdapterError>
+    where
+        V: DeserializeOwned,
+    {
+        self.request_json(url, weight, Method::POST, Some(json_body))
+            .await
+    }
+
+    async fn request_json<V>(
+        &mut self,
+        url: &str,
+        weight: usize,
+        method: Method,
         json_body: Option<&serde_json::Value>,
     ) -> Result<V, AdapterError>
     where
         V: DeserializeOwned,
     {
-        let body = self
-            .http_text_with_limiter(url, weight, method, json_body)
+        let response = self
+            .http_response_with_limiter(url, weight, method.clone(), json_body)
             .await?;
+
+        let body = Self::read_response_body(&method, url, response).await?;
         Self::parse_json_body(url, &body)
     }
 
@@ -186,7 +182,6 @@ impl<L: RateLimiter> HttpHub<L> {
 
         if trimmed.is_empty() {
             let msg = format!("Empty response body | url={url}");
-            log::error!("{}", msg);
             return Err(AdapterError::ParseError(msg));
         }
 
@@ -197,7 +192,6 @@ impl<L: RateLimiter> HttpHub<L> {
                 body.len(),
                 Self::body_preview(body, 200)
             );
-            log::error!("{}", msg);
             return Err(AdapterError::ParseError(msg));
         }
 
@@ -209,7 +203,6 @@ impl<L: RateLimiter> HttpHub<L> {
                 body.len(),
                 Self::body_preview(body, 200)
             );
-            log::error!("{}", msg);
             AdapterError::ParseError(msg)
         })
     }
@@ -243,7 +236,6 @@ impl<L: RateLimiter> HttpHub<L> {
                 body.len(),
                 Self::body_preview(&body_text, 200)
             );
-            log::error!("{}", msg);
             return Err(AdapterError::http_status_failed(status, msg));
         }
 
@@ -252,6 +244,8 @@ impl<L: RateLimiter> HttpHub<L> {
 }
 
 pub(super) trait FetchCommandHandler<M> {
+    fn venue(&self) -> Venue;
+
     fn fetch_ticker_metadata(
         &mut self,
         market_scope: M,
@@ -310,6 +304,7 @@ where
     const COMMAND_BUFFER_CAPACITY: usize = 128;
     let (sender, mut receiver) = tokio::sync::mpsc::channel(COMMAND_BUFFER_CAPACITY);
     tokio::spawn(async move {
+        let venue = worker.venue();
         while let Some(command) = receiver.recv().await {
             match command {
                 FetchCommand::TickerMetadata {
@@ -317,14 +312,14 @@ where
                     reply,
                 } => {
                     let result = worker.fetch_ticker_metadata(market_scope).await;
-                    let _ = reply.send(result);
+                    reply_logged(venue, "ticker_metadata", result, reply);
                 }
                 FetchCommand::TickerStats {
                     market_scope,
                     reply,
                 } => {
                     let result = worker.fetch_ticker_stats(market_scope).await;
-                    let _ = reply.send(result);
+                    reply_logged(venue, "ticker_stats", result, reply);
                 }
                 FetchCommand::Klines {
                     ticker,
@@ -334,7 +329,7 @@ where
                     reply,
                 } => {
                     let result = worker.fetch_klines(ticker, timeframe, from, to).await;
-                    let _ = reply.send(result);
+                    reply_logged(venue, "klines", result, reply);
                 }
                 FetchCommand::OpenInterest {
                     ticker,
@@ -343,11 +338,11 @@ where
                     reply,
                 } => {
                     let result = worker.fetch_open_interest(ticker, timeframe, range).await;
-                    let _ = reply.send(result);
+                    reply_logged(venue, "open_interest", result, reply);
                 }
                 FetchCommand::DepthSnapshot { ticker, reply } => {
                     let result = worker.fetch_depth_snapshot(ticker).await;
-                    let _ = reply.send(result);
+                    reply_logged(venue, "depth_snapshot", result, reply);
                 }
                 FetchCommand::Trades {
                     ticker,
@@ -356,7 +351,7 @@ where
                     reply,
                 } => {
                     let result = worker.fetch_trades(ticker, from_time, data_path).await;
-                    let _ = reply.send(result);
+                    reply_logged(venue, "trades", result, reply);
                 }
             }
         }
@@ -366,6 +361,18 @@ where
 
 fn unsupported_fetch(feature: &'static str) -> AdapterError {
     AdapterError::InvalidRequest(format!("{feature} is not supported by this worker"))
+}
+
+fn reply_logged<T>(
+    venue: Venue,
+    operation: &str,
+    result: Result<T, AdapterError>,
+    reply: ResponseTx<T>,
+) {
+    if let Err(error) = &result {
+        log::error!("[{venue}] {operation} failed: {error}");
+    }
+    let _ = reply.send(result);
 }
 
 pub(super) struct RequestPort<C> {

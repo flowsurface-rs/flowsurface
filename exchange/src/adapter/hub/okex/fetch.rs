@@ -10,8 +10,23 @@ use super::{
 };
 use crate::adapter::hub::AdapterError;
 use crate::adapter::{KlinePage, kline_page_end};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+
+#[derive(Deserialize)]
+struct DataEnvelope<T> {
+    data: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct KlineResponse {
+    code: String,
+    #[serde(default)]
+    msg: Option<String>,
+    #[serde(default)]
+    data: Option<Vec<Vec<Value>>>,
+}
 
 const MAX_KLINE_BARS: u64 = 300;
 
@@ -29,21 +44,14 @@ pub(super) async fn fetch_ticker_metadata(
     if include_spot {
         let url = format!("{REST_API_BASE}/public/instruments?instType=SPOT");
 
-        let response_text = hub.http_text_with_limiter(&url, 1, None, None).await?;
-        let doc: Value = serde_json::from_str(&response_text)
-            .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-
-        let list = doc["data"]
-            .as_array()
-            .ok_or_else(|| AdapterError::ParseError("Result list is not an array".to_string()))?;
+        let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
 
         let exchange = crate::Exchange::OkexSpot;
 
-        for item in list {
-            let symbol = match item["instId"].as_str() {
-                Some(s) => s,
-                None => continue,
-            };
+        for item in &list {
+            let symbol = item["instId"]
+                .as_str()
+                .ok_or_else(|| AdapterError::ParseError("Missing instId".to_string()))?;
 
             if item["state"].as_str().unwrap_or("") != "live" {
                 continue;
@@ -74,19 +82,12 @@ pub(super) async fn fetch_ticker_metadata(
     if include_perps {
         let url = format!("{REST_API_BASE}/public/instruments?instType=SWAP");
 
-        let response_text = hub.http_text_with_limiter(&url, 1, None, None).await?;
-        let doc: Value = serde_json::from_str(&response_text)
-            .map_err(|e| AdapterError::ParseError(e.to_string()))?;
+        let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
 
-        let list = doc["data"]
-            .as_array()
-            .ok_or_else(|| AdapterError::ParseError("Result list is not an array".to_string()))?;
-
-        for item in list {
-            let symbol = match item["instId"].as_str() {
-                Some(s) => s,
-                None => continue,
-            };
+        for item in &list {
+            let symbol = item["instId"]
+                .as_str()
+                .ok_or_else(|| AdapterError::ParseError("Missing instId".to_string()))?;
 
             if item["state"].as_str().unwrap_or("") != "live" {
                 continue;
@@ -129,6 +130,35 @@ pub(super) async fn fetch_ticker_metadata(
     Ok(map)
 }
 
+fn parse_ticker_stats(
+    item: &Value,
+    scale_volume_by_price: bool,
+) -> Result<TickerStats, AdapterError> {
+    let last_price = serde_util::value_as_f64(&item["last"])
+        .ok_or_else(|| AdapterError::ParseError("Last price not found".to_string()))?;
+    let previous_daily_open = serde_util::value_as_f64(&item["open24h"])
+        .ok_or_else(|| AdapterError::ParseError("Open 24h price not found".to_string()))?;
+    let vol24h = serde_util::value_as_f64(&item["volCcy24h"])
+        .ok_or_else(|| AdapterError::ParseError("Volume 24h not found".to_string()))?;
+
+    let daily_price_chg = if previous_daily_open > 0.0 {
+        ((last_price - previous_daily_open) / previous_daily_open * 100.0) as f32
+    } else {
+        0.0
+    };
+    let volume_in_usd = if scale_volume_by_price {
+        vol24h * last_price
+    } else {
+        vol24h
+    };
+
+    Ok(TickerStats {
+        mark_price: Price::from_f64(last_price),
+        daily_price_chg,
+        daily_volume: Qty::from_f64(volume_in_usd),
+    })
+}
+
 pub(super) async fn fetch_ticker_stats(
     hub: &mut HttpHub<OkexLimiter>,
     markets: &[MarketKind],
@@ -142,50 +172,22 @@ pub(super) async fn fetch_ticker_stats(
     if include_spot {
         let url = format!("{REST_API_BASE}/market/tickers?instType=SPOT");
 
-        let parsed_response: Value = hub.http_json_with_limiter(&url, 1, None, None).await?;
-
-        let list = parsed_response["data"]
-            .as_array()
-            .ok_or_else(|| AdapterError::ParseError("Result list is not an array".to_string()))?;
+        let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
 
         let exchange = crate::Exchange::OkexSpot;
 
-        for item in list {
-            let symbol = match item["instId"].as_str() {
-                Some(s) => s,
-                None => continue,
-            };
+        for item in &list {
+            let symbol = item["instId"]
+                .as_str()
+                .ok_or_else(|| AdapterError::ParseError("Missing instId".to_string()))?;
 
             if !exchange.is_symbol_supported(symbol, false) {
                 continue;
             }
 
-            let last_trade_price = serde_util::value_as_f64(&item["last"]);
-            let open24h = serde_util::value_as_f64(&item["open24h"]);
-            let Some(vol24h) = serde_util::value_as_f64(&item["volCcy24h"]) else {
-                continue;
-            };
-
-            let (last_price, previous_daily_open) =
-                if let (Some(last), Some(previous_daily_open)) = (last_trade_price, open24h) {
-                    (last, previous_daily_open)
-                } else {
-                    continue;
-                };
-
-            let daily_price_chg = if previous_daily_open > 0.0 {
-                ((last_price - previous_daily_open) / previous_daily_open * 100.0) as f32
-            } else {
-                0.0
-            };
-
             map.insert(
                 Ticker::new(symbol, exchange),
-                TickerStats {
-                    mark_price: Price::from_f64(last_price),
-                    daily_price_chg,
-                    daily_volume: Qty::from_f64(vol24h),
-                },
+                parse_ticker_stats(item, false)?,
             );
         }
     }
@@ -193,17 +195,12 @@ pub(super) async fn fetch_ticker_stats(
     if include_perps {
         let url = format!("{REST_API_BASE}/market/tickers?instType=SWAP");
 
-        let parsed_response: Value = hub.http_json_with_limiter(&url, 1, None, None).await?;
+        let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
 
-        let list = parsed_response["data"]
-            .as_array()
-            .ok_or_else(|| AdapterError::ParseError("Result list is not an array".to_string()))?;
-
-        for item in list {
-            let symbol = match item["instId"].as_str() {
-                Some(s) => s,
-                None => continue,
-            };
+        for item in &list {
+            let symbol = item["instId"]
+                .as_str()
+                .ok_or_else(|| AdapterError::ParseError("Missing instId".to_string()))?;
 
             let perps_market_symbol = if symbol.ends_with("-USDT-SWAP") {
                 Some(MarketKind::LinearPerps)
@@ -227,32 +224,9 @@ pub(super) async fn fetch_ticker_stats(
                 continue;
             }
 
-            let last_trade_price = serde_util::value_as_f64(&item["last"]);
-            let open24h = serde_util::value_as_f64(&item["open24h"]);
-
-            let Some(vol24h) = serde_util::value_as_f64(&item["volCcy24h"]) else {
-                continue;
-            };
-
-            let (last_price, previous_daily_open) =
-                if let (Some(last), Some(previous_daily_open)) = (last_trade_price, open24h) {
-                    (last, previous_daily_open)
-                } else {
-                    continue;
-                };
-            let daily_price_chg = if previous_daily_open > 0.0 {
-                ((last_price - previous_daily_open) / previous_daily_open * 100.0) as f32
-            } else {
-                0.0
-            };
-
             map.insert(
                 Ticker::new(symbol, exchange),
-                TickerStats {
-                    mark_price: Price::from_f64(last_price),
-                    daily_price_chg,
-                    daily_volume: Qty::from_f64(vol24h * last_price),
-                },
+                parse_ticker_stats(item, true)?,
             );
         }
     }
@@ -289,17 +263,19 @@ pub(super) async fn fetch_klines(
         page_to.as_u64()
     );
 
-    let doc: Value = hub.http_json_with_limiter(&url, 1, None, None).await?;
+    let doc: KlineResponse = hub.get_json(&url, 1).await?;
 
-    if doc["code"].as_str() != Some("0") {
+    if doc.code != "0" {
         return Err(AdapterError::ParseError(format!(
             "OKX kline request failed: {} ({})",
-            doc["msg"], doc["code"]
+            doc.msg.as_deref().unwrap_or(""),
+            doc.code
         )));
     }
 
-    let list = doc["data"]
-        .as_array()
+    let list = doc
+        .data
+        .as_deref()
         .ok_or_else(|| AdapterError::ParseError("Kline result is not an array".to_string()))?;
 
     let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
@@ -312,7 +288,7 @@ pub(super) async fn fetch_klines(
     let mut klines: Vec<Kline> = Vec::with_capacity(list.len());
 
     for row in list {
-        let time = row.get(0).and_then(serde_util::value_as_u64);
+        let time = row.first().and_then(serde_util::value_as_u64);
         let open = row.get(1).and_then(serde_util::value_as_f64);
         let high = row.get(2).and_then(serde_util::value_as_f64);
         let low = row.get(3).and_then(serde_util::value_as_f64);
@@ -321,7 +297,11 @@ pub(super) async fn fetch_klines(
 
         let (ts, open, high, low, close) = match (time, open, high, low, close) {
             (Some(ts), Some(o), Some(h), Some(l), Some(c)) => (ts, o, h, l, c),
-            _ => continue,
+            _ => {
+                return Err(AdapterError::ParseError(
+                    "OKX kline row missing required OHLCV fields".to_string(),
+                ));
+            }
         };
         let volume_in_display = if let Some(vq) = volume {
             qty_norm.normalize_qty(vq, close)
@@ -364,27 +344,34 @@ pub(super) async fn fetch_historical_oi(
         url.push_str(&format!("&begin={}&end={}", start.as_u64(), end.as_u64()));
     }
 
-    let response_text = hub.http_text_with_limiter(&url, 1, None, None).await?;
-
-    let doc: Value = serde_json::from_str(&response_text)
-        .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-
-    let list = doc["data"]
-        .as_array()
-        .ok_or_else(|| AdapterError::ParseError("Fetch result is not an array".to_string()))?;
+    let list = hub
+        .get_json::<DataEnvelope<Vec<Value>>>(&url, 1)
+        .await?
+        .data;
 
     let open_interest: Vec<OpenInterest> = list
         .iter()
-        .filter_map(|row| {
-            let arr = row.as_array()?;
-            let ts = serde_util::value_as_u64(arr.first()?)?;
-            let oi_ccy = serde_util::value_as_f64(arr.get(2)?)?;
-            Some(OpenInterest {
+        .map(|row| {
+            let ts = row
+                .first()
+                .and_then(serde_util::value_as_u64)
+                .ok_or_else(|| {
+                    AdapterError::ParseError("OKX OI row missing or invalid timestamp".to_string())
+                })?;
+            let oi_ccy = row
+                .get(2)
+                .and_then(serde_util::value_as_f64)
+                .ok_or_else(|| {
+                    AdapterError::ParseError(
+                        "OKX OI row missing or invalid open interest".to_string(),
+                    )
+                })?;
+            Ok(OpenInterest {
                 time: ts.into(),
                 value: oi_ccy,
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, AdapterError>>()?;
 
     Ok(open_interest)
 }

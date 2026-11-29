@@ -2,7 +2,7 @@ use crate::{
     Kline, Price, Qty, Ticker, TickerInfo, TickerStats, Timeframe, UnixMs, Volume,
     adapter::{Exchange, MarketKind},
     depth::{DeOrder, DepthPayload},
-    serde_util::de_string_to_number,
+    serde_util::{de_opt_string_to_number, de_string_to_number},
     unit::qty::{QtyNormalization, SizeUnit, volume_size_unit},
 };
 
@@ -12,7 +12,6 @@ use super::{
 };
 use crate::adapter::hub::AdapterError;
 use crate::adapter::{KlinePage, kline_page_end};
-use reqwest::Method;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -36,6 +35,18 @@ struct HyperliquidSpotPair {
 }
 
 #[derive(Debug, Deserialize)]
+struct HyperliquidPerpMeta {
+    universe: Vec<HyperliquidAssetInfo>,
+    #[serde(rename = "collateralToken")]
+    collateral_token: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HyperliquidPerpDex {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct HyperliquidSpotMeta {
     tokens: Vec<HyperliquidAssetInfo>,
     universe: Vec<HyperliquidSpotPair>,
@@ -47,19 +58,21 @@ struct HyperliquidAssetContext {
     day_notional_volume: f64,
     #[serde(rename = "markPx", deserialize_with = "de_string_to_number")]
     mark_price: f64,
-    #[serde(rename = "midPx", deserialize_with = "de_string_to_number")]
-    mid_price: f64,
+    #[serde(
+        rename = "midPx",
+        default,
+        deserialize_with = "de_opt_string_to_number"
+    )]
+    mid_price: Option<f64>,
     #[serde(rename = "prevDayPx", deserialize_with = "de_string_to_number")]
     prev_day_price: f64,
 }
 
 impl HyperliquidAssetContext {
     fn price(&self) -> f64 {
-        if self.mid_price > 0.0 {
-            self.mid_price
-        } else {
-            self.mark_price
-        }
+        self.mid_price
+            .filter(|&p| p > 0.0)
+            .unwrap_or(self.mark_price)
     }
 }
 
@@ -112,11 +125,7 @@ async fn post_info<T: DeserializeOwned>(
     body: &Value,
 ) -> Result<T, AdapterError> {
     let url = format!("{}/info", API_DOMAIN);
-    let response_text = hub
-        .http_text_with_limiter(&url, 1, Some(Method::POST), Some(body))
-        .await?;
-
-    serde_json::from_str::<T>(&response_text).map_err(|e| AdapterError::ParseError(e.to_string()))
+    hub.post_json(&url, 1, body).await
 }
 
 async fn fetch_metadata(
@@ -142,19 +151,12 @@ async fn fetch_meta_for_dex(
         None => json!({ "type": "metaAndAssetCtxs" }),
     };
 
-    let response_json: Value = post_info(hub, &body).await?;
-
-    let metadata = response_json
-        .get(0)
-        .ok_or_else(|| AdapterError::ParseError("Missing metadata".to_string()))?;
-    let asset_contexts = response_json
-        .get(1)
-        .and_then(|arr| arr.as_array())
-        .ok_or_else(|| AdapterError::ParseError("Missing asset contexts array".to_string()))?;
+    let (metadata, asset_contexts): (HyperliquidPerpMeta, Vec<HyperliquidAssetContext>) =
+        post_info(hub, &body).await?;
 
     process_perp_assets(
-        metadata,
-        asset_contexts,
+        &metadata,
+        &asset_contexts,
         Exchange::HyperliquidLinear,
         spot_token_names_by_index,
     )
@@ -163,7 +165,8 @@ async fn fetch_meta_for_dex(
 async fn fetch_perps_metadata(
     hub: &mut HttpHub<HyperliquidLimiter>,
 ) -> Result<TickerMetadata, AdapterError> {
-    let dexes_json: Value = post_info(hub, &json!({ "type": "perpDexs" })).await?;
+    let dexes: Vec<Option<HyperliquidPerpDex>> =
+        post_info(hub, &json!({ "type": "perpDexs" })).await?;
 
     let spot_token_names_by_index = match fetch_spot_token_names_by_index(hub).await {
         Ok(map) => Some(map),
@@ -176,17 +179,7 @@ async fn fetch_perps_metadata(
         }
     };
 
-    let dexes = dexes_json
-        .as_array()
-        .ok_or_else(|| AdapterError::ParseError("Missing dexes array".to_string()))?;
-
-    let dex_names: Vec<Option<String>> = dexes
-        .iter()
-        .map(|dex| match dex {
-            Value::Null => None,
-            _ => dex.get("name").and_then(|n| n.as_str()).map(str::to_owned),
-        })
-        .collect();
+    let dex_names: Vec<Option<String>> = dexes.into_iter().map(|dex| dex.map(|d| d.name)).collect();
 
     let mut combined_info = HashMap::new();
     let mut combined_stats = HashMap::new();
@@ -215,14 +208,8 @@ async fn fetch_spot_token_names_by_index(
     hub: &mut HttpHub<HyperliquidLimiter>,
 ) -> Result<HashMap<u32, String>, AdapterError> {
     let body = json!({"type": "spotMetaAndAssetCtxs"});
-    let response_json: Value = post_info(hub, &body).await?;
-
-    let metadata = response_json
-        .get(0)
-        .ok_or_else(|| AdapterError::ParseError("Missing spot metadata".to_string()))?;
-
-    let spot_meta: HyperliquidSpotMeta = serde_json::from_value(metadata.clone())
-        .map_err(|e| AdapterError::ParseError(format!("Failed to parse spot meta: {}", e)))?;
+    let (spot_meta, _): (HyperliquidSpotMeta, serde::de::IgnoredAny) =
+        post_info(hub, &body).await?;
 
     Ok(spot_meta
         .tokens
@@ -235,17 +222,10 @@ async fn fetch_spot_metadata(
     hub: &mut HttpHub<HyperliquidLimiter>,
 ) -> Result<TickerMetadata, AdapterError> {
     let body = json!({"type": "spotMetaAndAssetCtxs"});
-    let response_json: Value = post_info(hub, &body).await?;
+    let (spot_meta, asset_contexts): (HyperliquidSpotMeta, Vec<HyperliquidAssetContext>) =
+        post_info(hub, &body).await?;
 
-    let metadata = response_json
-        .get(0)
-        .ok_or_else(|| AdapterError::ParseError("Missing metadata".to_string()))?;
-    let asset_contexts = response_json
-        .get(1)
-        .and_then(|arr| arr.as_array())
-        .ok_or_else(|| AdapterError::ParseError("Missing asset contexts array".to_string()))?;
-
-    process_spot_assets(metadata, asset_contexts, Exchange::HyperliquidSpot)
+    process_spot_assets(&spot_meta, &asset_contexts, Exchange::HyperliquidSpot)
 }
 
 fn insert_ticker_from_ctx(
@@ -274,36 +254,26 @@ fn insert_ticker_from_ctx(
 }
 
 fn process_perp_assets(
-    metadata: &Value,
-    asset_contexts: &[Value],
+    metadata: &HyperliquidPerpMeta,
+    asset_contexts: &[HyperliquidAssetContext],
     exchange: Exchange,
     spot_token_names_by_index: Option<&HashMap<u32, String>>,
 ) -> Result<TickerMetadata, AdapterError> {
-    let universe = metadata
-        .get("universe")
-        .and_then(|u| u.as_array())
-        .ok_or_else(|| AdapterError::ParseError("Missing universe in metadata".to_string()))?;
-
     let collateral_token_name = metadata
-        .get("collateralToken")
-        .and_then(|token| token.as_u64())
-        .and_then(|token| u32::try_from(token).ok())
+        .collateral_token
         .and_then(|token| spot_token_names_by_index.and_then(|token_names| token_names.get(&token)))
         .map(String::as_str);
 
     let mut ticker_info_map = HashMap::new();
     let mut ticker_stats_map = HashMap::new();
 
-    for (index, asset) in universe.iter().enumerate() {
-        if let Ok(asset_info) = serde_json::from_value::<HyperliquidAssetInfo>(asset.clone())
-            && let Some(asset_ctx) = asset_contexts.get(index)
-            && let Ok(ctx) = serde_json::from_value::<HyperliquidAssetContext>(asset_ctx.clone())
-        {
+    for (index, asset_info) in metadata.universe.iter().enumerate() {
+        if let Some(ctx) = asset_contexts.get(index) {
             let ticker = create_perp_ticker(&asset_info.name, exchange, collateral_token_name);
             insert_ticker_from_ctx(
                 ticker,
                 asset_info.sz_decimals,
-                &ctx,
+                ctx,
                 &mut ticker_info_map,
                 &mut ticker_stats_map,
             );
@@ -336,19 +306,15 @@ fn create_perp_ticker(symbol: &str, exchange: Exchange, quote_symbol: Option<&st
 }
 
 fn process_spot_assets(
-    metadata: &Value,
-    asset_contexts: &[Value],
+    spot_meta: &HyperliquidSpotMeta,
+    asset_contexts: &[HyperliquidAssetContext],
     exchange: Exchange,
 ) -> Result<TickerMetadata, AdapterError> {
-    let spot_meta: HyperliquidSpotMeta = serde_json::from_value(metadata.clone())
-        .map_err(|e| AdapterError::ParseError(format!("Failed to parse spot meta: {}", e)))?;
-
     let mut ticker_info_map = HashMap::new();
     let mut ticker_stats_map = HashMap::new();
 
     for pair in &spot_meta.universe {
-        if let Some(asset_ctx) = asset_contexts.get(pair.index as usize)
-            && let Ok(ctx) = serde_json::from_value::<HyperliquidAssetContext>(asset_ctx.clone())
+        if let Some(ctx) = asset_contexts.get(pair.index as usize)
             && let Some(base_token) = spot_meta.tokens.iter().find(|t| t.index == pair.tokens[0])
         {
             let display_symbol = create_display_symbol(&pair.name, &spot_meta.tokens, &pair.tokens);
@@ -357,7 +323,7 @@ fn process_spot_assets(
             insert_ticker_from_ctx(
                 ticker,
                 base_token.sz_decimals,
-                &ctx,
+                ctx,
                 &mut ticker_info_map,
                 &mut ticker_stats_map,
             );
@@ -460,12 +426,7 @@ pub(super) async fn fetch_depth_snapshot(
         "coin": symbol_str,
     });
 
-    let response_text = hub
-        .http_text_with_limiter(&url, 1, Some(Method::POST), Some(&body))
-        .await?;
-
-    let depth: HyperliquidDepth = serde_json::from_str(&response_text)
-        .map_err(|e| AdapterError::ParseError(e.to_string()))?;
+    let depth: HyperliquidDepth = hub.post_json(&url, 1, &body).await?;
 
     let bids = depth.levels[0]
         .iter()
@@ -533,9 +494,7 @@ pub(super) async fn fetch_klines(
         }
     });
 
-    let klines_data: Vec<Value> = hub
-        .http_json_with_limiter(&url, 1, Some(Method::POST), Some(&body))
-        .await?;
+    let klines_data: Vec<HyperliquidKline> = hub.post_json(&url, 1, &body).await?;
 
     let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
     let qty_norm = QtyNormalization::with_raw_qty_unit(
@@ -544,12 +503,12 @@ pub(super) async fn fetch_klines(
         raw_qty_unit_from_market_type(ticker_info.market_type()),
     );
 
-    let mut klines = Vec::new();
-    for kline_data in klines_data {
-        if let Ok(hl_kline) = serde_json::from_value::<HyperliquidKline>(kline_data) {
+    let klines = klines_data
+        .into_iter()
+        .map(|hl_kline| {
             let volume = qty_norm.normalize_qty(hl_kline.volume, hl_kline.close);
 
-            let kline = Kline::new(
+            Kline::new(
                 hl_kline.time,
                 hl_kline.open,
                 hl_kline.high,
@@ -557,10 +516,9 @@ pub(super) async fn fetch_klines(
                 hl_kline.close,
                 Volume::TotalOnly(volume),
                 ticker_info.min_ticksize,
-            );
-            klines.push(kline);
-        }
-    }
+            )
+        })
+        .collect();
 
     Ok(KlinePage::new(klines, from, page_to))
 }

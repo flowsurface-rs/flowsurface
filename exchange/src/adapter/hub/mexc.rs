@@ -270,6 +270,10 @@ impl Worker {
 }
 
 impl super::FetchCommandHandler<MexcMarketScope> for Worker {
+    fn venue(&self) -> crate::adapter::Venue {
+        crate::adapter::Venue::Mexc
+    }
+
     fn fetch_ticker_metadata(
         &mut self,
         market_scope: MexcMarketScope,

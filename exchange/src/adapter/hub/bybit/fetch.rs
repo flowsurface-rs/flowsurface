@@ -12,8 +12,18 @@ use super::{
 use crate::adapter::hub::AdapterError;
 use crate::adapter::{KlinePage, kline_page_end};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
+
+#[derive(Deserialize)]
+struct ListEnvelope<T> {
+    result: ListResult<T>,
+}
+
+#[derive(Deserialize, Debug)]
+struct ListResult<T> {
+    list: Vec<T>,
+}
 
 const MAX_KLINE_BARS: u64 = 1_000;
 
@@ -29,22 +39,13 @@ struct DeOpenInterest {
     pub timestamp: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Deserialize, Debug)]
 struct ApiResponse {
     #[serde(rename = "retCode")]
     ret_code: u32,
     #[serde(rename = "retMsg")]
     ret_msg: String,
-    result: ApiResult,
-}
-
-#[allow(dead_code)]
-#[derive(Deserialize, Debug)]
-struct ApiResult {
-    symbol: String,
-    category: String,
-    list: Vec<Vec<Value>>,
+    result: ListResult<Vec<Value>>,
 }
 
 fn parse_kline_field<T: std::str::FromStr>(field: Option<&str>) -> Result<T, AdapterError> {
@@ -69,14 +70,8 @@ pub(super) async fn fetch_ticker_metadata(
     };
 
     let url = format!("{FETCH_DOMAIN}/v5/market/instruments-info?category={market}&limit=1000",);
-    let response_text = hub.http_text_with_limiter(&url, 1, None, None).await?;
-
-    let exchange_info: Value =
-        sonic_rs::from_str(&response_text).map_err(|e| AdapterError::ParseError(e.to_string()))?;
-
-    let result_list: &Vec<Value> = exchange_info["result"]["list"]
-        .as_array()
-        .ok_or_else(|| AdapterError::ParseError("Result list is not an array".to_string()))?;
+    let exchange_info: ListEnvelope<Value> = hub.get_json(&url, 1).await?;
+    let result_list = &exchange_info.result.list;
 
     let mut ticker_info_map = HashMap::new();
 
@@ -140,11 +135,8 @@ pub(super) async fn fetch_ticker_stats(
     };
 
     let url = format!("{FETCH_DOMAIN}/v5/market/tickers?category={market}");
-    let parsed_response: Value = hub.http_json_with_limiter(&url, 1, None, None).await?;
-
-    let result_list: &Vec<Value> = parsed_response["result"]["list"]
-        .as_array()
-        .ok_or_else(|| AdapterError::ParseError("Result list is not an array".to_string()))?;
+    let parsed_response: ListEnvelope<Value> = hub.get_json(&url, 1).await?;
+    let result_list = &parsed_response.result.list;
 
     let mut ticker_prices_map = HashMap::new();
 
@@ -223,7 +215,7 @@ pub(super) async fn fetch_klines(
 
     url.push_str(&format!("&start={start}&end={end}&limit={num_intervals}"));
 
-    let response: ApiResponse = hub.http_json_with_limiter(&url, 1, None, None).await?;
+    let response: ApiResponse = hub.get_json(&url, 1).await?;
 
     if response.ret_code != 0 {
         return Err(AdapterError::ParseError(format!(
@@ -319,34 +311,11 @@ pub(super) async fn fetch_historical_oi(
         url.push_str("&limit=200");
     }
 
-    let response_text = hub.http_text_with_limiter(&url, 1, None, None).await?;
+    let response: ListEnvelope<DeOpenInterest> = hub.get_json(&url, 1).await?;
 
-    let content: Value = sonic_rs::from_str(&response_text).map_err(|e| {
-        log::error!(
-            "Failed to parse JSON from {}: {}\nResponse: {}",
-            url,
-            e,
-            response_text
-        );
-        AdapterError::ParseError(e.to_string())
-    })?;
-
-    let result_list = content["result"]["list"].as_array().ok_or_else(|| {
-        log::error!("Result list is not an array in response: {}", response_text);
-        AdapterError::ParseError("Result list is not an array".to_string())
-    })?;
-
-    let bybit_oi: Vec<DeOpenInterest> =
-        serde_json::from_value(json!(result_list)).map_err(|e| {
-            log::error!(
-                "Failed to parse open interest array: {}\nResponse: {}",
-                e,
-                response_text
-            );
-            AdapterError::ParseError(format!("Failed to parse open interest: {e}"))
-        })?;
-
-    let open_interest: Vec<OpenInterest> = bybit_oi
+    let open_interest: Vec<OpenInterest> = response
+        .result
+        .list
         .into_iter()
         .map(|x| OpenInterest {
             time: x.timestamp.into(),

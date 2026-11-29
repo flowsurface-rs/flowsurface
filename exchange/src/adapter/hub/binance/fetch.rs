@@ -128,12 +128,9 @@ pub(super) async fn fetch_depth_snapshot(
         },
     };
 
-    let text = hub.http_text_with_limiter(&url, weight, None, None).await?;
-
     match market_type {
         MarketKind::Spot => {
-            let fetched_depth: FetchedSpotDepth =
-                serde_json::from_str(&text).map_err(|e| AdapterError::ParseError(e.to_string()))?;
+            let fetched_depth: FetchedSpotDepth = hub.get_json(&url, weight).await?;
 
             Ok(DepthPayload {
                 last_update_id: fetched_depth.update_id,
@@ -157,8 +154,7 @@ pub(super) async fn fetch_depth_snapshot(
             })
         }
         MarketKind::LinearPerps | MarketKind::InversePerps => {
-            let fetched_depth: FetchedPerpDepth =
-                serde_json::from_str(&text).map_err(|e| AdapterError::ParseError(e.to_string()))?;
+            let fetched_depth: FetchedPerpDepth = hub.get_json(&url, weight).await?;
 
             Ok(DepthPayload {
                 last_update_id: fetched_depth.update_id,
@@ -194,12 +190,8 @@ pub(super) async fn fetch_ticker_metadata(
         MarketKind::InversePerps => (format!("{INVERSE_PERP_DOMAIN}/dapi/v1/exchangeInfo"), 1),
     };
 
-    let response_text = hub.http_text_with_limiter(&url, weight, None, None).await?;
-
-    let exchange_info: Value = serde_json::from_str(&response_text)
-        .map_err(|e| AdapterError::ParseError(format!("Failed to parse exchange info: {e}")))?;
-
-    let symbols = exchange_info["symbols"]
+    let response: Value = hub.get_json(&url, weight).await?;
+    let symbols = response["symbols"]
         .as_array()
         .ok_or_else(|| AdapterError::ParseError("Missing symbols array".to_string()))?;
 
@@ -282,7 +274,7 @@ pub(super) async fn fetch_ticker_stats(
         MarketKind::InversePerps => (format!("{INVERSE_PERP_DOMAIN}/dapi/v1/ticker/24hr"), 40),
     };
 
-    let parsed_response: Vec<Value> = hub.http_json_with_limiter(&url, weight, None, None).await?;
+    let parsed_response: Vec<Value> = hub.get_json(&url, weight).await?;
 
     let exchange = exchange_from_market_type(market);
     let mut ticker_price_map = HashMap::new();
@@ -402,8 +394,7 @@ pub(super) async fn fetch_klines(
         },
     };
 
-    let fetched_klines: Vec<FetchedKline> =
-        hub.http_json_with_limiter(&url, weight, None, None).await?;
+    let fetched_klines: Vec<FetchedKline> = hub.get_json(&url, weight).await?;
 
     let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
     let qty_norm = QtyNormalization::with_raw_qty_unit(
@@ -471,7 +462,6 @@ pub(super) async fn fetch_historical_oi(
             let Some((pair, _)) = ticker_str.split_once('_') else {
                 let err_msg =
                     format!("Unsupported inverse ticker format for open interest: {ticker_str}");
-                log::error!("{err_msg}");
                 return Err(AdapterError::InvalidRequest(err_msg));
             };
 
@@ -483,7 +473,6 @@ pub(super) async fn fetch_historical_oi(
         }
         _ => {
             let err_msg = format!("Unsupported market type for open interest: {market:?}");
-            log::error!("{}", err_msg);
             return Err(AdapterError::InvalidRequest(err_msg));
         }
     };
@@ -505,7 +494,6 @@ pub(super) async fn fetch_historical_oi(
             let err_msg = format!(
                 "Requested end time {end} is before available data (30 days is the API limit)"
             );
-            log::error!("{}", err_msg);
             return Err(AdapterError::InvalidRequest(err_msg));
         }
 
@@ -530,8 +518,7 @@ pub(super) async fn fetch_historical_oi(
         url.push_str("&limit=400");
     }
 
-    let binance_oi: Vec<DeOpenInterest> =
-        hub.http_json_with_limiter(&url, weight, None, None).await?;
+    let binance_oi: Vec<DeOpenInterest> = hub.get_json(&url, weight).await?;
 
     let contract_size = ticker_info.contract_size;
     let open_interest = binance_oi
@@ -562,7 +549,7 @@ async fn fetch_intraday_trades(
     let mut url = format!("{base_url}?symbol={symbol_str}&limit=1000");
     url.push_str(&format!("&startTime={}", from.as_u64()));
 
-    let de_trades: Vec<DeTrade> = hub.http_json_with_limiter(&url, weight, None, None).await?;
+    let de_trades: Vec<DeTrade> = hub.get_json(&url, weight).await?;
 
     let qty_norm = QtyNormalization::with_raw_qty_unit(
         volume_size_unit() == SizeUnit::Quote,

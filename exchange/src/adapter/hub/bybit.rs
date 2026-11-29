@@ -184,6 +184,10 @@ impl Worker {
 }
 
 impl super::FetchCommandHandler<MarketKind> for Worker {
+    fn venue(&self) -> crate::adapter::Venue {
+        crate::adapter::Venue::Bybit
+    }
+
     fn fetch_ticker_metadata(
         &mut self,
         market_scope: MarketKind,
