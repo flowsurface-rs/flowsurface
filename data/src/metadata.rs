@@ -171,7 +171,9 @@ impl MarketMetadata {
     /// apply only when at least as new as the current stamp. A seed landing
     /// after a newer result (e.g. a network fetch that already completed) is
     /// skipped instead of clobbering it. Empty results never apply, so a
-    /// degraded fetch can't renew the freshness window with nothing.
+    /// degraded fetch can't renew the freshness window with nothing. Markets
+    /// absent from the result keep their previous entries, so a partially
+    /// failed fetch can't drop them.
     pub fn ingest(
         &mut self,
         venue: Venue,
@@ -199,8 +201,14 @@ impl MarketMetadata {
             return;
         }
 
-        self.tickers
-            .retain(|ticker, _| ticker.exchange.venue() != venue);
+        let returned_markets: FxHashSet<_> = entries
+            .keys()
+            .map(|ticker| ticker.exchange.market_type())
+            .collect();
+        self.tickers.retain(|ticker, _| {
+            ticker.exchange.venue() != venue
+                || !returned_markets.contains(&ticker.exchange.market_type())
+        });
         self.tickers
             .extend(entries.iter().map(|(ticker, info)| (*ticker, *info)));
         self.last_updated.insert(venue, fetched_at);

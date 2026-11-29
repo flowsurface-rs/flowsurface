@@ -9,11 +9,12 @@ use super::{
     BybitLimiter, FETCH_DOMAIN, HttpHub, MarketKind, exchange_from_market_type,
     raw_qty_unit_from_market_type,
 };
+use crate::adapter::Venue;
+use crate::adapter::http::gather_items;
 use crate::adapter::hub::AdapterError;
 use crate::adapter::{KlinePage, kline_page_end};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
 
 #[derive(Deserialize)]
 struct ListEnvelope<T> {
@@ -71,55 +72,50 @@ pub(super) async fn fetch_ticker_metadata(
 
     let url = format!("{FETCH_DOMAIN}/v5/market/instruments-info?category={market}&limit=1000",);
     let exchange_info: ListEnvelope<Value> = hub.get_json(&url, 1).await?;
-    let result_list = &exchange_info.result.list;
 
-    let mut ticker_info_map = HashMap::new();
+    gather_items(
+        Venue::Bybit,
+        "ticker_metadata",
+        &exchange_info.result.list,
+        |item| -> Result<_, String> {
+            let symbol = item["symbol"].as_str().ok_or("Symbol not found")?;
 
-    for item in result_list {
-        let symbol = item["symbol"]
-            .as_str()
-            .ok_or_else(|| AdapterError::ParseError("Symbol not found".to_string()))?;
+            if !exchange.is_symbol_supported(symbol, true) {
+                return Ok(None);
+            }
+            if let Some(contract_type) = item["contractType"].as_str()
+                && contract_type != "LinearPerpetual"
+                && contract_type != "InversePerpetual"
+            {
+                return Ok(None);
+            }
+            if let Some(quote_asset) = item["quoteCoin"].as_str()
+                && quote_asset != "USDT"
+                && quote_asset != "USDC"
+                && quote_asset != "USD"
+            {
+                return Ok(None);
+            }
 
-        if !exchange.is_symbol_supported(symbol, true) {
-            continue;
-        }
+            let lot_size_filter = item["lotSizeFilter"]
+                .as_object()
+                .ok_or_else(|| format!("Lot size filter not found for {symbol}"))?;
+            let min_qty = serde_util::value_as_f32(&lot_size_filter["minOrderQty"])
+                .ok_or_else(|| format!("Min order qty not found for {symbol}"))?;
 
-        if let Some(contract_type) = item["contractType"].as_str()
-            && contract_type != "LinearPerpetual"
-            && contract_type != "InversePerpetual"
-        {
-            continue;
-        }
+            let price_filter = item["priceFilter"]
+                .as_object()
+                .ok_or_else(|| format!("Price filter not found for {symbol}"))?;
+            let min_ticksize = serde_util::value_as_f32(&price_filter["tickSize"])
+                .ok_or_else(|| format!("Tick size not found for {symbol}"))?;
 
-        if let Some(quote_asset) = item["quoteCoin"].as_str()
-            && quote_asset != "USDT"
-            && quote_asset != "USDC"
-            && quote_asset != "USD"
-        {
-            continue;
-        }
-
-        let lot_size_filter = item["lotSizeFilter"]
-            .as_object()
-            .ok_or_else(|| AdapterError::ParseError("Lot size filter not found".to_string()))?;
-
-        let min_qty = serde_util::value_as_f32(&lot_size_filter["minOrderQty"])
-            .ok_or_else(|| AdapterError::ParseError("Min order qty not found".to_string()))?;
-
-        let price_filter = item["priceFilter"]
-            .as_object()
-            .ok_or_else(|| AdapterError::ParseError("Price filter not found".to_string()))?;
-
-        let min_ticksize = serde_util::value_as_f32(&price_filter["tickSize"])
-            .ok_or_else(|| AdapterError::ParseError("Tick size not found".to_string()))?;
-
-        let ticker = Ticker::new(symbol, exchange);
-        let info = TickerInfo::new(ticker, min_ticksize, min_qty, None);
-
-        ticker_info_map.insert(ticker, Some(info));
-    }
-
-    Ok(ticker_info_map)
+            let ticker = Ticker::new(symbol, exchange);
+            Ok(Some((
+                ticker,
+                Some(TickerInfo::new(ticker, min_ticksize, min_qty, None)),
+            )))
+        },
+    )
 }
 
 pub(super) async fn fetch_ticker_stats(
@@ -136,44 +132,41 @@ pub(super) async fn fetch_ticker_stats(
 
     let url = format!("{FETCH_DOMAIN}/v5/market/tickers?category={market}");
     let parsed_response: ListEnvelope<Value> = hub.get_json(&url, 1).await?;
-    let result_list = &parsed_response.result.list;
 
-    let mut ticker_prices_map = HashMap::new();
+    gather_items(
+        Venue::Bybit,
+        "ticker_stats",
+        &parsed_response.result.list,
+        |item| -> Result<_, String> {
+            let symbol = item["symbol"].as_str().ok_or("Symbol not found")?;
 
-    for item in result_list {
-        let symbol = item["symbol"]
-            .as_str()
-            .ok_or_else(|| AdapterError::ParseError("Symbol not found".to_string()))?;
+            if !exchange.is_symbol_supported(symbol, false) {
+                return Ok(None);
+            }
 
-        if !exchange.is_symbol_supported(symbol, false) {
-            continue;
-        }
+            let mark_price = serde_util::value_as_f64(&item["lastPrice"])
+                .ok_or_else(|| format!("Mark price not found for {symbol}"))?;
+            let daily_price_chg = serde_util::value_as_f32(&item["price24hPcnt"])
+                .ok_or_else(|| format!("Daily price change not found for {symbol}"))?;
+            let daily_volume = serde_util::value_as_f64(&item["volume24h"])
+                .ok_or_else(|| format!("Daily volume not found for {symbol}"))?;
 
-        let mark_price = serde_util::value_as_f64(&item["lastPrice"])
-            .ok_or_else(|| AdapterError::ParseError("Mark price not found".to_string()))?;
+            let volume_in_usd = if market_type == MarketKind::InversePerps {
+                daily_volume
+            } else {
+                daily_volume * mark_price
+            };
 
-        let daily_price_chg = serde_util::value_as_f32(&item["price24hPcnt"])
-            .ok_or_else(|| AdapterError::ParseError("Daily price change not found".to_string()))?;
-
-        let daily_volume = serde_util::value_as_f64(&item["volume24h"])
-            .ok_or_else(|| AdapterError::ParseError("Daily volume not found".to_string()))?;
-
-        let volume_in_usd = if market_type == MarketKind::InversePerps {
-            daily_volume
-        } else {
-            daily_volume * mark_price
-        };
-
-        let ticker_stats = TickerStats {
-            mark_price: Price::from_f64(mark_price),
-            daily_price_chg: daily_price_chg * 100.0,
-            daily_volume: Qty::from_f64(volume_in_usd),
-        };
-
-        ticker_prices_map.insert(Ticker::new(symbol, exchange), ticker_stats);
-    }
-
-    Ok(ticker_prices_map)
+            Ok(Some((
+                Ticker::new(symbol, exchange),
+                TickerStats {
+                    mark_price: Price::from_f64(mark_price),
+                    daily_price_chg: daily_price_chg * 100.0,
+                    daily_volume: Qty::from_f64(volume_in_usd),
+                },
+            )))
+        },
+    )
 }
 
 pub(super) async fn fetch_klines(

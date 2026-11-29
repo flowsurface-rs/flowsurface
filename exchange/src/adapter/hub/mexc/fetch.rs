@@ -10,6 +10,8 @@ use super::{
     FETCH_DOMAIN, HttpHub, MexcLimiter, convert_to_mexc_timeframe, exchange_from_market_type,
     mexc_perps_market_from_symbol, raw_qty_unit_from_market_type,
 };
+use crate::adapter::Venue;
+use crate::adapter::http::{gather_items, ok_scopes};
 use crate::adapter::hub::AdapterError;
 use crate::adapter::{KlinePage, kline_page_end};
 use serde::Deserialize;
@@ -103,132 +105,144 @@ pub(super) async fn fetch_ticker_metadata(
     hub: &mut HttpHub<MexcLimiter>,
     markets: &[MarketKind],
 ) -> Result<super::super::TickerMetadataMap, AdapterError> {
-    let mut ticker_info_map = HashMap::new();
-
     let include_spot = markets.contains(&MarketKind::Spot);
     let include_perps = markets
         .iter()
         .any(|m| matches!(m, MarketKind::LinearPerps | MarketKind::InversePerps));
 
+    let mut results = Vec::new();
     if include_spot {
-        let url = format!("{FETCH_DOMAIN}/v3/exchangeInfo");
+        results.push(("spot", fetch_spot_metadata(hub).await));
+    }
+    if include_perps {
+        results.push(("perps", fetch_perps_metadata(hub, markets).await));
+    }
 
-        let exchange_info: SymbolsEnvelope = hub.get_json(&url, 1).await?;
-        let symbols = &exchange_info.symbols;
+    Ok(ok_scopes(Venue::Mexc, "ticker_metadata", results)?
+        .into_iter()
+        .flatten()
+        .collect())
+}
 
-        let exchange = exchange_from_market_type(MarketKind::Spot);
+async fn fetch_spot_metadata(
+    hub: &mut HttpHub<MexcLimiter>,
+) -> Result<super::super::TickerMetadataMap, AdapterError> {
+    let url = format!("{FETCH_DOMAIN}/v3/exchangeInfo");
+    let symbols = hub.get_json::<SymbolsEnvelope>(&url, 1).await?.symbols;
+    let exchange = exchange_from_market_type(MarketKind::Spot);
 
-        for item in symbols {
+    gather_items(
+        Venue::Mexc,
+        "ticker_metadata (spot)",
+        symbols,
+        |item| -> Result<_, String> {
             if let Some(status) = item["status"].as_str()
                 && status != "1"
                 && status != "2"
             {
-                continue;
+                return Ok(None);
             }
 
-            let symbol_str = item["symbol"]
-                .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Missing symbol".to_string()))?;
+            let symbol_str = item["symbol"].as_str().ok_or("Missing symbol")?;
 
             if !exchange.is_symbol_supported(symbol_str, true) {
-                continue;
+                return Ok(None);
             }
-
             if let Some(quote_asset) = item["quoteAsset"].as_str()
                 && quote_asset != "USDT"
                 && quote_asset != "USDC"
                 && quote_asset != "USD"
             {
-                continue;
+                return Ok(None);
             }
 
             let min_qty = serde_util::value_as_f32(&item["baseSizePrecision"])
-                .ok_or_else(|| AdapterError::ParseError("Missing baseSizePrecision".to_string()))?;
-
-            let quote_asset_precision = item["quoteAssetPrecision"].as_i64().ok_or_else(|| {
-                AdapterError::ParseError("Missing quoteAssetPrecision".to_string())
-            })?;
+                .ok_or_else(|| format!("Missing baseSizePrecision for {symbol_str}"))?;
+            let quote_asset_precision = item["quoteAssetPrecision"]
+                .as_i64()
+                .ok_or_else(|| format!("Missing quoteAssetPrecision for {symbol_str}"))?;
 
             let min_ticksize = 10f32.powi(-quote_asset_precision as i32);
-
             let ticker = Ticker::new(symbol_str, exchange);
-            let info = TickerInfo::new(ticker, min_ticksize, min_qty, None);
-            ticker_info_map.insert(ticker, Some(info));
-        }
-    }
+            Ok(Some((
+                ticker,
+                Some(TickerInfo::new(ticker, min_ticksize, min_qty, None)),
+            )))
+        },
+    )
+}
 
-    if include_perps {
-        let url = format!("{FETCH_DOMAIN}/v1/contract/detail");
+async fn fetch_perps_metadata(
+    hub: &mut HttpHub<MexcLimiter>,
+    markets: &[MarketKind],
+) -> Result<super::super::TickerMetadataMap, AdapterError> {
+    let url = format!("{FETCH_DOMAIN}/v1/contract/detail");
+    let result_list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
 
-        let exchange_info: DataEnvelope<Value> = hub.get_json(&url, 1).await?;
-        let result_list = &exchange_info.data;
-
-        for item in result_list {
+    gather_items(
+        Venue::Mexc,
+        "ticker_metadata (perps)",
+        result_list,
+        |item| -> Result<_, String> {
             if let Some(state) = item["state"].as_i64()
                 && state != 0
             {
-                continue;
+                return Ok(None);
             }
 
-            let symbol = item["symbol"]
+            let symbol = item["symbol"].as_str().ok_or("Missing symbol")?;
+            let quote_asset = item["quoteCoin"]
                 .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Missing symbol".to_string()))?;
-
-            let Some(quote_asset) = item["quoteCoin"].as_str() else {
-                return Err(AdapterError::ParseError("Missing quoteCoin".to_string()));
-            };
+                .ok_or_else(|| format!("Missing quoteCoin for {symbol}"))?;
 
             if quote_asset != "USDT" && quote_asset != "USD" && quote_asset != "USDC" {
-                continue;
+                return Ok(None);
             }
 
             let settle_asset = item["settleCoin"]
                 .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Missing settleCoin".to_string()))?;
-
+                .ok_or_else(|| format!("Missing settleCoin for {symbol}"))?;
             let base_asset = item["baseCoin"]
                 .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Missing baseCoin".to_string()))?;
+                .ok_or_else(|| format!("Missing baseCoin for {symbol}"))?;
 
             let perps_market = if settle_asset == base_asset {
                 MarketKind::InversePerps
             } else if settle_asset == quote_asset {
                 MarketKind::LinearPerps
             } else {
-                return Err(AdapterError::ParseError(
-                    "Unknown contract type".to_string(),
-                ));
+                return Err(format!("Unknown contract type for {symbol}"));
             };
 
             if !markets.contains(&perps_market) {
-                continue;
+                return Ok(None);
             }
 
             let exchange = exchange_from_market_type(perps_market);
-
             if !exchange.is_symbol_supported(symbol, true) {
-                continue;
+                return Ok(None);
             }
 
             let min_qty_contracts = serde_util::value_as_f32(&item["minVol"])
-                .ok_or_else(|| AdapterError::ParseError("Missing minVol (min_qty)".to_string()))?;
-
-            let min_ticksize = serde_util::value_as_f32(&item["priceUnit"]).ok_or_else(|| {
-                AdapterError::ParseError("Missing priceUnit (ticksize)".to_string())
-            })?;
-
+                .ok_or_else(|| format!("Missing minVol (min_qty) for {symbol}"))?;
+            let min_ticksize = serde_util::value_as_f32(&item["priceUnit"])
+                .ok_or_else(|| format!("Missing priceUnit (ticksize) for {symbol}"))?;
             let contract_size = serde_util::value_as_f32(&item["contractSize"])
-                .ok_or_else(|| AdapterError::ParseError("Missing contractSize".to_string()))?;
+                .ok_or_else(|| format!("Missing contractSize for {symbol}"))?;
 
             let min_qty = min_qty_contracts * contract_size;
-
             let ticker = Ticker::new(symbol, exchange);
-            let info = TickerInfo::new(ticker, min_ticksize, min_qty, Some(contract_size));
-            ticker_info_map.insert(ticker, Some(info));
-        }
-    }
-
-    Ok(ticker_info_map)
+            Ok(Some((
+                ticker,
+                Some(TickerInfo::new(
+                    ticker,
+                    min_ticksize,
+                    min_qty,
+                    Some(contract_size),
+                )),
+            )))
+        },
+    )
 }
 
 pub(super) async fn fetch_ticker_stats(
@@ -236,99 +250,109 @@ pub(super) async fn fetch_ticker_stats(
     markets: &[MarketKind],
     contract_sizes: Option<&HashMap<Ticker, crate::unit::ContractSize>>,
 ) -> Result<super::super::TickerStatsMap, AdapterError> {
-    let mut ticker_prices_map = HashMap::new();
-
     let include_spot = markets.contains(&MarketKind::Spot);
     let include_perps = markets
         .iter()
         .any(|m| matches!(m, MarketKind::LinearPerps | MarketKind::InversePerps));
 
+    let mut results = Vec::new();
     if include_spot {
-        let exchange = exchange_from_market_type(MarketKind::Spot);
-        let url = format!("{FETCH_DOMAIN}/v3/ticker/24hr");
-        let result_list: Vec<Value> = hub.get_json(&url, 1).await?;
+        results.push(("spot", fetch_spot_stats(hub).await));
+    }
+    if include_perps {
+        results.push((
+            "perps",
+            fetch_perps_stats(hub, markets, contract_sizes).await,
+        ));
+    }
 
-        for item in &result_list {
-            let symbol = item["symbol"]
-                .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Symbol not found".to_string()))?;
+    Ok(ok_scopes(Venue::Mexc, "ticker_stats", results)?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+async fn fetch_spot_stats(
+    hub: &mut HttpHub<MexcLimiter>,
+) -> Result<super::super::TickerStatsMap, AdapterError> {
+    let exchange = exchange_from_market_type(MarketKind::Spot);
+    let url = format!("{FETCH_DOMAIN}/v3/ticker/24hr");
+    let result_list = hub.get_json::<Vec<Value>>(&url, 1).await?;
+
+    gather_items(
+        Venue::Mexc,
+        "ticker_stats (spot)",
+        result_list,
+        |item| -> Result<_, String> {
+            let symbol = item["symbol"].as_str().ok_or("Symbol not found")?;
 
             if !exchange.is_symbol_supported(symbol, false) {
-                continue;
+                return Ok(None);
             }
-
             if !symbol.ends_with("USDT") && !symbol.ends_with("USD") && !symbol.ends_with("USDC") {
-                continue;
+                return Ok(None);
             }
 
             let last_price = serde_util::value_as_f64(&item["lastPrice"])
-                .ok_or_else(|| AdapterError::ParseError("Last price not found".to_string()))?;
-
+                .ok_or_else(|| format!("Last price not found for {symbol}"))?;
             let price_change_percent = serde_util::value_as_f32(&item["priceChangePercent"])
-                .ok_or_else(|| {
-                    AdapterError::ParseError("Price change percent not found".to_string())
-                })?;
-
+                .ok_or_else(|| format!("Price change percent not found for {symbol}"))?;
             let volume = serde_util::value_as_f64(&item["volume"])
-                .ok_or_else(|| AdapterError::ParseError("Volume not found".to_string()))?;
+                .ok_or_else(|| format!("Volume not found for {symbol}"))?;
 
-            let volume_in_usd = if let Some(qv) = serde_util::value_as_f64(&item["quoteVolume"]) {
-                qv
-            } else {
-                volume * last_price
-            };
+            let volume_in_usd =
+                serde_util::value_as_f64(&item["quoteVolume"]).unwrap_or(volume * last_price);
 
-            let daily_price_chg = price_change_percent * 100.0;
+            Ok(Some((
+                Ticker::new(symbol, exchange),
+                TickerStats {
+                    mark_price: Price::from_f64(last_price),
+                    daily_price_chg: price_change_percent * 100.0,
+                    daily_volume: Qty::from_f64(volume_in_usd),
+                },
+            )))
+        },
+    )
+}
 
-            let ticker_stats = TickerStats {
-                mark_price: Price::from_f64(last_price),
-                daily_price_chg,
-                daily_volume: Qty::from_f64(volume_in_usd),
-            };
+async fn fetch_perps_stats(
+    hub: &mut HttpHub<MexcLimiter>,
+    markets: &[MarketKind],
+    contract_sizes: Option<&HashMap<Ticker, crate::unit::ContractSize>>,
+) -> Result<super::super::TickerStatsMap, AdapterError> {
+    let url = format!("{FETCH_DOMAIN}/v1/contract/ticker");
+    let result_list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
 
-            ticker_prices_map.insert(Ticker::new(symbol, exchange), ticker_stats);
-        }
-    }
-
-    if include_perps {
-        let url = format!("{FETCH_DOMAIN}/v1/contract/ticker");
-        let parsed_response: DataEnvelope<Value> = hub.get_json(&url, 1).await?;
-        let result_list = &parsed_response.data;
-
-        for item in result_list {
-            let symbol = item["symbol"]
-                .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Symbol not found".to_string()))?;
+    gather_items(
+        Venue::Mexc,
+        "ticker_stats (perps)",
+        result_list,
+        |item| -> Result<_, String> {
+            let symbol = item["symbol"].as_str().ok_or("Symbol not found")?;
 
             let Some(perps_market) = mexc_perps_market_from_symbol(symbol, contract_sizes) else {
-                continue;
+                return Ok(None);
             };
-
             if !markets.contains(&perps_market) {
-                continue;
+                return Ok(None);
             }
 
             let exchange = exchange_from_market_type(perps_market);
-
             if !exchange.is_symbol_supported(symbol, false) {
-                continue;
+                return Ok(None);
             }
 
             let ticker = Ticker::new(symbol, exchange);
-            let contract_size = contract_sizes.and_then(|sizes| sizes.get(&ticker)).copied();
-
-            let Some(cs) = contract_size else {
-                continue;
+            let Some(cs) = contract_sizes.and_then(|sizes| sizes.get(&ticker)).copied() else {
+                return Ok(None);
             };
 
             let last_price = serde_util::value_as_f64(&item["lastPrice"])
-                .ok_or_else(|| AdapterError::ParseError("Last price not found".to_string()))?;
-
+                .ok_or_else(|| format!("Last price not found for {symbol}"))?;
             let rise_fall_rate = serde_util::value_as_f32(&item["riseFallRate"])
-                .ok_or_else(|| AdapterError::ParseError("Missing riseFallRate".to_string()))?;
-
+                .ok_or_else(|| format!("Missing riseFallRate for {symbol}"))?;
             let volume_24 = serde_util::value_as_f64(&item["volume24"])
-                .ok_or_else(|| AdapterError::ParseError("Missing volume24".to_string()))?;
+                .ok_or_else(|| format!("Missing volume24 for {symbol}"))?;
 
             let volume_in_usd = if perps_market == MarketKind::InversePerps {
                 volume_24 * cs.as_f64()
@@ -336,19 +360,16 @@ pub(super) async fn fetch_ticker_stats(
                 volume_24 * cs.as_f64() * last_price
             };
 
-            let daily_price_chg = rise_fall_rate * 100.0;
-
-            let ticker_stats = TickerStats {
-                mark_price: Price::from_f64(last_price),
-                daily_price_chg,
-                daily_volume: Qty::from_f64(volume_in_usd),
-            };
-
-            ticker_prices_map.insert(ticker, ticker_stats);
-        }
-    }
-
-    Ok(ticker_prices_map)
+            Ok(Some((
+                ticker,
+                TickerStats {
+                    mark_price: Price::from_f64(last_price),
+                    daily_price_chg: rise_fall_rate * 100.0,
+                    daily_volume: Qty::from_f64(volume_in_usd),
+                },
+            )))
+        },
+    )
 }
 
 pub(super) async fn fetch_klines(

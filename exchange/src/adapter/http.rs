@@ -305,6 +305,7 @@ where
     let (sender, mut receiver) = tokio::sync::mpsc::channel(COMMAND_BUFFER_CAPACITY);
     tokio::spawn(async move {
         let venue = worker.venue();
+
         while let Some(command) = receiver.recv().await {
             match command {
                 FetchCommand::TickerMetadata {
@@ -312,14 +313,14 @@ where
                     reply,
                 } => {
                     let result = worker.fetch_ticker_metadata(market_scope).await;
-                    reply_logged(venue, "ticker_metadata", result, reply);
+                    let _ = reply.send(result);
                 }
                 FetchCommand::TickerStats {
                     market_scope,
                     reply,
                 } => {
                     let result = worker.fetch_ticker_stats(market_scope).await;
-                    reply_logged(venue, "ticker_stats", result, reply);
+                    let _ = reply.send(result);
                 }
                 FetchCommand::Klines {
                     ticker,
@@ -373,6 +374,85 @@ fn reply_logged<T>(
         log::error!("[{venue}] {operation} failed: {error}");
     }
     let _ = reply.send(result);
+}
+
+/// Parses items into a `HashMap`, skipping malformed items with a summary `log::warn!`.
+///
+/// Intentional filters should return `Ok(None)`. Returns `Err` if every parsed
+/// item failed (`out.is_empty() && skipped > 0`).
+pub(crate) fn gather_items<T, K, V, E>(
+    venue: Venue,
+    operation: &str,
+    items: impl IntoIterator<Item = T>,
+    mut parse: impl FnMut(T) -> Result<Option<(K, V)>, E>,
+) -> Result<HashMap<K, V>, AdapterError>
+where
+    K: Eq + std::hash::Hash,
+    E: std::fmt::Display,
+{
+    let mut out = HashMap::new();
+    let mut total = 0usize;
+    let mut skipped = 0usize;
+    let mut first_error = None;
+
+    for item in items {
+        total += 1;
+        match parse(item) {
+            Ok(Some((key, value))) => {
+                out.insert(key, value);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                skipped += 1;
+                if first_error.is_none() {
+                    first_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    if out.is_empty() && skipped > 0 {
+        return Err(AdapterError::ParseError(format!(
+            "[{venue}] {operation}: all {skipped} parsed items failed (first error: {})",
+            first_error.as_deref().unwrap_or("unknown")
+        )));
+    }
+
+    if skipped > 0 {
+        log::warn!(
+            "[{venue}] {operation}: skipped {skipped}/{total} items (first error: {})",
+            first_error.as_deref().unwrap_or("unknown")
+        );
+    }
+
+    Ok(out)
+}
+
+/// Collects per-scope results, warning on each failed scope.
+///
+/// Returns `Err` (the last error) only if every scope failed.
+pub(crate) fn ok_scopes<L: std::fmt::Display, T>(
+    venue: Venue,
+    operation: &str,
+    results: Vec<(L, Result<T, AdapterError>)>,
+) -> Result<Vec<T>, AdapterError> {
+    let mut oks = Vec::new();
+    let mut last_error = None;
+
+    for (scope, result) in results {
+        match result {
+            Ok(value) => oks.push(value),
+            Err(err) => {
+                log::warn!("[{venue}] {operation} ({scope}) failed: {err}");
+                last_error = Some(err);
+            }
+        }
+    }
+
+    match last_error {
+        Some(err) if oks.is_empty() => Err(err),
+        _ => Ok(oks),
+    }
 }
 
 pub(super) struct RequestPort<C> {

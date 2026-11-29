@@ -19,6 +19,7 @@ where
     T::Err: std::fmt::Display,
 {
     Option::<String>::deserialize(deserializer)?
+        .filter(|s| !s.is_empty())
         .map(|s| s.parse::<T>().map_err(D::Error::custom))
         .transpose()
 }

@@ -10,6 +10,8 @@ use super::{
     API_DOMAIN, HttpHub, HyperliquidLimiter, MAX_DECIMALS_PERP, SIG_FIG_LIMIT,
     raw_qty_unit_from_market_type,
 };
+use crate::adapter::Venue;
+use crate::adapter::http::{gather_items, ok_scopes};
 use crate::adapter::hub::AdapterError;
 use crate::adapter::{KlinePage, kline_page_end};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -25,6 +27,8 @@ struct HyperliquidAssetInfo {
     sz_decimals: u32,
     #[serde(default)]
     index: u32,
+    #[serde(rename = "isDelisted", default)]
+    is_delisted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -35,8 +39,8 @@ struct HyperliquidSpotPair {
 }
 
 #[derive(Debug, Deserialize)]
-struct HyperliquidPerpMeta {
-    universe: Vec<HyperliquidAssetInfo>,
+struct HyperliquidPerpMetaRaw {
+    universe: Vec<Value>,
     #[serde(rename = "collateralToken")]
     collateral_token: Option<u32>,
 }
@@ -151,7 +155,7 @@ async fn fetch_meta_for_dex(
         None => json!({ "type": "metaAndAssetCtxs" }),
     };
 
-    let (metadata, asset_contexts): (HyperliquidPerpMeta, Vec<HyperliquidAssetContext>) =
+    let (metadata, asset_contexts): (HyperliquidPerpMetaRaw, Vec<Value>) =
         post_info(hub, &body).await?;
 
     process_perp_assets(
@@ -181,24 +185,18 @@ async fn fetch_perps_metadata(
 
     let dex_names: Vec<Option<String>> = dexes.into_iter().map(|dex| dex.map(|d| d.name)).collect();
 
+    let mut results = Vec::with_capacity(dex_names.len());
+    for dex_name in dex_names {
+        let result =
+            fetch_meta_for_dex(hub, dex_name.as_deref(), spot_token_names_by_index.as_ref()).await;
+        results.push((dex_name.unwrap_or_else(|| "default".to_string()), result));
+    }
+
     let mut combined_info = HashMap::new();
     let mut combined_stats = HashMap::new();
-
-    for dex_name in dex_names {
-        match fetch_meta_for_dex(hub, dex_name.as_deref(), spot_token_names_by_index.as_ref()).await
-        {
-            Ok((info_map, stats_map)) => {
-                combined_info.extend(info_map);
-                combined_stats.extend(stats_map);
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to fetch metadata for DEX {:?}: {}",
-                    dex_name.as_deref().unwrap_or("default"),
-                    e
-                );
-            }
-        }
+    for (info_map, stats_map) in ok_scopes(Venue::Hyperliquid, "ticker_metadata", results)? {
+        combined_info.extend(info_map);
+        combined_stats.extend(stats_map);
     }
 
     Ok((combined_info, combined_stats))
@@ -222,40 +220,43 @@ async fn fetch_spot_metadata(
     hub: &mut HttpHub<HyperliquidLimiter>,
 ) -> Result<TickerMetadata, AdapterError> {
     let body = json!({"type": "spotMetaAndAssetCtxs"});
-    let (spot_meta, asset_contexts): (HyperliquidSpotMeta, Vec<HyperliquidAssetContext>) =
+    let (spot_meta, asset_contexts): (HyperliquidSpotMeta, Vec<Value>) =
         post_info(hub, &body).await?;
 
     process_spot_assets(&spot_meta, &asset_contexts, Exchange::HyperliquidSpot)
 }
 
-fn insert_ticker_from_ctx(
-    ticker: Ticker,
-    sz_decimals: u32,
-    ctx: &HyperliquidAssetContext,
-    ticker_info_map: &mut HashMap<Ticker, Option<TickerInfo>>,
-    ticker_stats_map: &mut HashMap<Ticker, TickerStats>,
-) {
-    let price = ctx.price();
-    if price <= 0.0 {
-        return;
+fn collect_ticker_metadata(
+    parsed: HashMap<Ticker, (u32, HyperliquidAssetContext)>,
+) -> TickerMetadata {
+    let mut ticker_info_map = HashMap::new();
+    let mut ticker_stats_map = HashMap::new();
+
+    for (ticker, (sz_decimals, ctx)) in parsed {
+        let price = ctx.price();
+        if price <= 0.0 {
+            continue;
+        }
+
+        let ticker_info = create_ticker_info(ticker, price, sz_decimals);
+        ticker_info_map.insert(ticker, Some(ticker_info));
+
+        ticker_stats_map.insert(
+            ticker,
+            TickerStats {
+                mark_price: Price::from_f64(ctx.mark_price),
+                daily_price_chg: daily_price_chg_pct(price, ctx.prev_day_price),
+                daily_volume: Qty::from_f64(ctx.day_notional_volume),
+            },
+        );
     }
 
-    let ticker_info = create_ticker_info(ticker, price, sz_decimals);
-    ticker_info_map.insert(ticker, Some(ticker_info));
-
-    ticker_stats_map.insert(
-        ticker,
-        TickerStats {
-            mark_price: Price::from_f64(ctx.mark_price),
-            daily_price_chg: daily_price_chg_pct(price, ctx.prev_day_price),
-            daily_volume: Qty::from_f64(ctx.day_notional_volume),
-        },
-    );
+    (ticker_info_map, ticker_stats_map)
 }
 
 fn process_perp_assets(
-    metadata: &HyperliquidPerpMeta,
-    asset_contexts: &[HyperliquidAssetContext],
+    metadata: &HyperliquidPerpMetaRaw,
+    asset_contexts: &[Value],
     exchange: Exchange,
     spot_token_names_by_index: Option<&HashMap<u32, String>>,
 ) -> Result<TickerMetadata, AdapterError> {
@@ -264,23 +265,30 @@ fn process_perp_assets(
         .and_then(|token| spot_token_names_by_index.and_then(|token_names| token_names.get(&token)))
         .map(String::as_str);
 
-    let mut ticker_info_map = HashMap::new();
-    let mut ticker_stats_map = HashMap::new();
-
-    for (index, asset_info) in metadata.universe.iter().enumerate() {
-        if let Some(ctx) = asset_contexts.get(index) {
+    let parsed = gather_items(
+        Venue::Hyperliquid,
+        "ticker_metadata (perp)",
+        metadata.universe.iter().enumerate(),
+        |(index, asset_val)| -> Result<_, String> {
+            let ctx_val = asset_contexts
+                .get(index)
+                .ok_or_else(|| format!("Missing asset context at index {index}"))?;
+            let asset_info: HyperliquidAssetInfo = serde_json::from_value(asset_val.clone())
+                .map_err(|e| format!("asset[{index}]: {e}"))?;
+            if asset_info.is_delisted {
+                return Ok(None);
+            }
+            let ctx: HyperliquidAssetContext = serde_json::from_value(ctx_val.clone())
+                .map_err(|e| format!("{}: {e}", asset_info.name))?;
+            if ctx.mid_price.is_none() {
+                return Ok(None);
+            }
             let ticker = create_perp_ticker(&asset_info.name, exchange, collateral_token_name);
-            insert_ticker_from_ctx(
-                ticker,
-                asset_info.sz_decimals,
-                ctx,
-                &mut ticker_info_map,
-                &mut ticker_stats_map,
-            );
-        }
-    }
+            Ok(Some((ticker, (asset_info.sz_decimals, ctx))))
+        },
+    )?;
 
-    Ok((ticker_info_map, ticker_stats_map))
+    Ok(collect_ticker_metadata(parsed))
 }
 
 fn create_perp_ticker(symbol: &str, exchange: Exchange, quote_symbol: Option<&str>) -> Ticker {
@@ -307,30 +315,34 @@ fn create_perp_ticker(symbol: &str, exchange: Exchange, quote_symbol: Option<&st
 
 fn process_spot_assets(
     spot_meta: &HyperliquidSpotMeta,
-    asset_contexts: &[HyperliquidAssetContext],
+    asset_contexts: &[Value],
     exchange: Exchange,
 ) -> Result<TickerMetadata, AdapterError> {
-    let mut ticker_info_map = HashMap::new();
-    let mut ticker_stats_map = HashMap::new();
-
-    for pair in &spot_meta.universe {
-        if let Some(ctx) = asset_contexts.get(pair.index as usize)
-            && let Some(base_token) = spot_meta.tokens.iter().find(|t| t.index == pair.tokens[0])
-        {
+    let parsed = gather_items(
+        Venue::Hyperliquid,
+        "ticker_metadata (spot)",
+        &spot_meta.universe,
+        |pair| -> Result<_, String> {
+            let ctx_val = asset_contexts
+                .get(pair.index as usize)
+                .ok_or_else(|| format!("Missing asset context for {}", pair.name))?;
+            let base_token = spot_meta
+                .tokens
+                .iter()
+                .find(|t| t.index == pair.tokens[0])
+                .ok_or_else(|| format!("Missing base token for {}", pair.name))?;
+            let ctx: HyperliquidAssetContext = serde_json::from_value(ctx_val.clone())
+                .map_err(|e| format!("{}: {e}", pair.name))?;
+            if ctx.mid_price.is_none() {
+                return Ok(None);
+            }
             let display_symbol = create_display_symbol(&pair.name, &spot_meta.tokens, &pair.tokens);
             let ticker = Ticker::new_with_display(&pair.name, exchange, Some(&display_symbol));
+            Ok(Some((ticker, (base_token.sz_decimals, ctx))))
+        },
+    )?;
 
-            insert_ticker_from_ctx(
-                ticker,
-                base_token.sz_decimals,
-                ctx,
-                &mut ticker_info_map,
-                &mut ticker_stats_map,
-            );
-        }
-    }
-
-    Ok((ticker_info_map, ticker_stats_map))
+    Ok(collect_ticker_metadata(parsed))
 }
 
 fn create_ticker_info(ticker: Ticker, price: f64, sz_decimals: u32) -> TickerInfo {

@@ -8,11 +8,12 @@ use super::{
     HttpHub, MarketKind, OkexLimiter, REST_API_BASE, exchange_from_market_type,
     raw_qty_unit_from_market_type, timeframe_to_okx_bar,
 };
+use crate::adapter::Venue;
+use crate::adapter::http::{gather_items, ok_scopes};
 use crate::adapter::hub::AdapterError;
 use crate::adapter::{KlinePage, kline_page_end};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
 
 #[derive(Deserialize)]
 struct DataEnvelope<T> {
@@ -34,112 +35,134 @@ pub(super) async fn fetch_ticker_metadata(
     hub: &mut HttpHub<OkexLimiter>,
     markets: &[MarketKind],
 ) -> Result<super::super::TickerMetadataMap, AdapterError> {
-    let mut map = HashMap::new();
-
     let include_spot = markets.contains(&MarketKind::Spot);
     let include_perps = markets
         .iter()
         .any(|m| matches!(m, MarketKind::LinearPerps | MarketKind::InversePerps));
 
+    let mut results = Vec::new();
     if include_spot {
-        let url = format!("{REST_API_BASE}/public/instruments?instType=SPOT");
+        results.push(("spot", fetch_spot_metadata(hub).await));
+    }
+    if include_perps {
+        results.push(("swap", fetch_swap_metadata(hub, markets).await));
+    }
 
-        let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
+    Ok(ok_scopes(Venue::Okex, "ticker_metadata", results)?
+        .into_iter()
+        .flatten()
+        .collect())
+}
 
-        let exchange = crate::Exchange::OkexSpot;
+async fn fetch_spot_metadata(
+    hub: &mut HttpHub<OkexLimiter>,
+) -> Result<super::super::TickerMetadataMap, AdapterError> {
+    let url = format!("{REST_API_BASE}/public/instruments?instType=SPOT");
+    let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
+    let exchange = crate::Exchange::OkexSpot;
 
-        for item in &list {
-            let symbol = item["instId"]
-                .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Missing instId".to_string()))?;
+    gather_items(
+        Venue::Okex,
+        "ticker_metadata (spot)",
+        list,
+        |item| -> Result<_, String> {
+            let symbol = item["instId"].as_str().ok_or("Missing instId")?;
 
             if item["state"].as_str().unwrap_or("") != "live" {
-                continue;
+                return Ok(None);
             }
-
             if item["quoteCcy"].as_str() != Some("USDT")
                 && item["quoteCcy"].as_str() != Some("USDC")
             {
-                continue;
+                return Ok(None);
             }
-
             if !exchange.is_symbol_supported(symbol, true) {
-                continue;
+                return Ok(None);
             }
 
             let min_ticksize = serde_util::value_as_f32(&item["tickSz"])
-                .ok_or_else(|| AdapterError::ParseError("Tick size not found".to_string()))?;
+                .ok_or_else(|| format!("Tick size not found for {symbol}"))?;
             let min_qty = serde_util::value_as_f32(&item["lotSz"])
-                .ok_or_else(|| AdapterError::ParseError("Lot size not found".to_string()))?;
+                .ok_or_else(|| format!("Lot size not found for {symbol}"))?;
 
             let ticker = Ticker::new(symbol, exchange);
-            let info = TickerInfo::new(ticker, min_ticksize, min_qty, None);
+            Ok(Some((
+                ticker,
+                Some(TickerInfo::new(ticker, min_ticksize, min_qty, None)),
+            )))
+        },
+    )
+}
 
-            map.insert(ticker, Some(info));
-        }
-    }
+async fn fetch_swap_metadata(
+    hub: &mut HttpHub<OkexLimiter>,
+    markets: &[MarketKind],
+) -> Result<super::super::TickerMetadataMap, AdapterError> {
+    let url = format!("{REST_API_BASE}/public/instruments?instType=SWAP");
+    let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
 
-    if include_perps {
-        let url = format!("{REST_API_BASE}/public/instruments?instType=SWAP");
-
-        let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
-
-        for item in &list {
-            let symbol = item["instId"]
-                .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Missing instId".to_string()))?;
+    gather_items(
+        Venue::Okex,
+        "ticker_metadata (swap)",
+        list,
+        |item| -> Result<_, String> {
+            let symbol = item["instId"].as_str().ok_or("Missing instId")?;
 
             if item["state"].as_str().unwrap_or("") != "live" {
-                continue;
+                return Ok(None);
             }
 
             let market_kind = match item["ctType"].as_str() {
                 Some("linear") => {
                     if item["settleCcy"].as_str() != Some("USDT") {
-                        continue;
+                        return Ok(None);
                     }
                     MarketKind::LinearPerps
                 }
                 Some("inverse") => MarketKind::InversePerps,
-                _ => continue,
+                _ => return Ok(None),
             };
 
             if !markets.contains(&market_kind) {
-                continue;
+                return Ok(None);
             }
 
             let exchange = exchange_from_market_type(market_kind);
-
             if !exchange.is_symbol_supported(symbol, true) {
-                continue;
+                return Ok(None);
             }
 
             let min_ticksize = serde_util::value_as_f32(&item["tickSz"])
-                .ok_or_else(|| AdapterError::ParseError("Tick size not found".to_string()))?;
+                .ok_or_else(|| format!("Tick size not found for {symbol}"))?;
             let min_qty = serde_util::value_as_f32(&item["lotSz"])
-                .ok_or_else(|| AdapterError::ParseError("Lot size not found".to_string()))?;
+                .ok_or_else(|| format!("Lot size not found for {symbol}"))?;
             let contract_size = serde_util::value_as_f32(&item["ctVal"]);
 
             let ticker = Ticker::new(symbol, exchange);
-            let info = TickerInfo::new(ticker, min_ticksize, min_qty, contract_size);
-
-            map.insert(ticker, Some(info));
-        }
-    }
-
-    Ok(map)
+            Ok(Some((
+                ticker,
+                Some(TickerInfo::new(
+                    ticker,
+                    min_ticksize,
+                    min_qty,
+                    contract_size,
+                )),
+            )))
+        },
+    )
 }
 
 fn parse_ticker_stats(
+    symbol: &str,
     item: &Value,
     scale_volume_by_price: bool,
-) -> Result<TickerStats, AdapterError> {
+) -> Result<TickerStats, String> {
     let last_price = serde_util::value_as_f64(&item["last"])
-        .ok_or_else(|| AdapterError::ParseError("Last price not found".to_string()))?;
+        .ok_or_else(|| format!("Missing last for {symbol}"))?;
     let previous_daily_open = serde_util::value_as_f64(&item["open24h"])
-        .ok_or_else(|| AdapterError::ParseError("Open 24h price not found".to_string()))?;
+        .ok_or_else(|| format!("Missing open24h for {symbol}"))?;
     let vol24h = serde_util::value_as_f64(&item["volCcy24h"])
-        .ok_or_else(|| AdapterError::ParseError("Volume 24h not found".to_string()))?;
+        .ok_or_else(|| format!("Missing volCcy24h for {symbol}"))?;
 
     let daily_price_chg = if previous_daily_open > 0.0 {
         ((last_price - previous_daily_open) / previous_daily_open * 100.0) as f32
@@ -163,75 +186,83 @@ pub(super) async fn fetch_ticker_stats(
     hub: &mut HttpHub<OkexLimiter>,
     markets: &[MarketKind],
 ) -> Result<super::super::TickerStatsMap, AdapterError> {
-    let mut map = HashMap::new();
-
     let include_spot = markets.contains(&MarketKind::Spot);
     let include_perps =
         markets.contains(&MarketKind::LinearPerps) || markets.contains(&MarketKind::InversePerps);
 
+    let mut results = Vec::new();
     if include_spot {
-        let url = format!("{REST_API_BASE}/market/tickers?instType=SPOT");
-
-        let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
-
-        let exchange = crate::Exchange::OkexSpot;
-
-        for item in &list {
-            let symbol = item["instId"]
-                .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Missing instId".to_string()))?;
-
-            if !exchange.is_symbol_supported(symbol, false) {
-                continue;
-            }
-
-            map.insert(
-                Ticker::new(symbol, exchange),
-                parse_ticker_stats(item, false)?,
-            );
-        }
+        results.push(("spot", fetch_spot_stats(hub).await));
+    }
+    if include_perps {
+        results.push(("swap", fetch_swap_stats(hub, markets).await));
     }
 
-    if include_perps {
-        let url = format!("{REST_API_BASE}/market/tickers?instType=SWAP");
+    Ok(ok_scopes(Venue::Okex, "ticker_stats", results)?
+        .into_iter()
+        .flatten()
+        .collect())
+}
 
-        let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
+async fn fetch_spot_stats(
+    hub: &mut HttpHub<OkexLimiter>,
+) -> Result<super::super::TickerStatsMap, AdapterError> {
+    let url = format!("{REST_API_BASE}/market/tickers?instType=SPOT");
+    let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
+    let exchange = crate::Exchange::OkexSpot;
 
-        for item in &list {
-            let symbol = item["instId"]
-                .as_str()
-                .ok_or_else(|| AdapterError::ParseError("Missing instId".to_string()))?;
+    gather_items(
+        Venue::Okex,
+        "ticker_stats (spot)",
+        list,
+        |item| -> Result<_, String> {
+            let symbol = item["instId"].as_str().ok_or("Missing instId")?;
 
-            let perps_market_symbol = if symbol.ends_with("-USDT-SWAP") {
-                Some(MarketKind::LinearPerps)
+            if !exchange.is_symbol_supported(symbol, false) {
+                return Ok(None);
+            }
+
+            let stats = parse_ticker_stats(symbol, &item, false)?;
+            Ok(Some((Ticker::new(symbol, exchange), stats)))
+        },
+    )
+}
+
+async fn fetch_swap_stats(
+    hub: &mut HttpHub<OkexLimiter>,
+    markets: &[MarketKind],
+) -> Result<super::super::TickerStatsMap, AdapterError> {
+    let url = format!("{REST_API_BASE}/market/tickers?instType=SWAP");
+    let list = hub.get_json::<DataEnvelope<Value>>(&url, 1).await?.data;
+
+    gather_items(
+        Venue::Okex,
+        "ticker_stats (swap)",
+        list,
+        |item| -> Result<_, String> {
+            let symbol = item["instId"].as_str().ok_or("Missing instId")?;
+
+            let perps_market = if symbol.ends_with("-USDT-SWAP") {
+                MarketKind::LinearPerps
             } else if symbol.ends_with("-USD-SWAP") {
-                Some(MarketKind::InversePerps)
+                MarketKind::InversePerps
             } else {
-                None
-            };
-
-            let Some(perps_market) = perps_market_symbol else {
-                continue;
+                return Ok(None);
             };
 
             if !markets.contains(&perps_market) {
-                continue;
+                return Ok(None);
             }
 
             let exchange = exchange_from_market_type(perps_market);
-
             if !exchange.is_symbol_supported(symbol, false) {
-                continue;
+                return Ok(None);
             }
 
-            map.insert(
-                Ticker::new(symbol, exchange),
-                parse_ticker_stats(item, true)?,
-            );
-        }
-    }
-
-    Ok(map)
+            let stats = parse_ticker_stats(symbol, &item, true)?;
+            Ok(Some((Ticker::new(symbol, exchange), stats)))
+        },
+    )
 }
 
 pub(super) async fn fetch_klines(

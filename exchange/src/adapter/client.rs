@@ -1,6 +1,7 @@
 use super::{
     AdapterError, Event, Exchange, KlinePage, MarketKind, StreamConfig, StreamKind, StreamTicksize,
     Venue,
+    http::ok_scopes,
     hub::{binance, bybit, hyperliquid, mexc, okex},
 };
 use crate::{
@@ -248,7 +249,7 @@ impl AdapterHandles {
     }
 
     /// Returns a map of tickers to their [`TickerInfo`].
-    /// If metadata for a ticker can't be fetched/parsed expectedly, it will still be included in the map as `None`.
+    /// Tickers whose metadata can't be parsed are skipped with a warning; the fetch fails only if nothing could be gathered.
     ///
     /// `Binance`, `Bybit`, and `Hyperliquid` are fetched per market, while
     /// `Okex` and `Mexc` handle market branching internally due to combined perps endpoints.
@@ -263,37 +264,30 @@ impl AdapterHandles {
                     return Err(Self::missing_venue_error(venue));
                 };
 
-                let mut out = HashMap::default();
-                for market in markets {
-                    out.extend(
-                        handle
-                            .fetch_ticker_metadata(binance::BinanceMarketScope::metadata(*market))
-                            .await?,
-                    );
-                }
-                Ok(out)
+                fetch_per_market(venue, "ticker_metadata", markets, |market| {
+                    handle.fetch_ticker_metadata(binance::BinanceMarketScope::metadata(market))
+                })
+                .await
             }
             Venue::Bybit => {
                 let Some(handle) = self.bybit.as_ref() else {
                     return Err(Self::missing_venue_error(venue));
                 };
 
-                let mut out = HashMap::default();
-                for market in markets {
-                    out.extend(handle.fetch_ticker_metadata(*market).await?);
-                }
-                Ok(out)
+                fetch_per_market(venue, "ticker_metadata", markets, |market| {
+                    handle.fetch_ticker_metadata(market)
+                })
+                .await
             }
             Venue::Hyperliquid => {
                 let Some(handle) = self.hyperliquid.as_ref() else {
                     return Err(Self::missing_venue_error(venue));
                 };
 
-                let mut out = HashMap::default();
-                for market in markets {
-                    out.extend(handle.fetch_ticker_metadata(*market).await?);
-                }
-                Ok(out)
+                fetch_per_market(venue, "ticker_metadata", markets, |market| {
+                    handle.fetch_ticker_metadata(market)
+                })
+                .await
             }
             Venue::Okex => {
                 let Some(handle) = self.okex.as_ref() else {
@@ -328,40 +322,33 @@ impl AdapterHandles {
                     return Err(Self::missing_venue_error(venue));
                 };
 
-                let mut out = HashMap::default();
-                for market in markets {
-                    out.extend(
-                        handle
-                            .fetch_ticker_stats(binance::BinanceMarketScope::stats(
-                                *market,
-                                contract_sizes.clone(),
-                            ))
-                            .await?,
-                    );
-                }
-                Ok(out)
+                fetch_per_market(venue, "ticker_stats", markets, |market| {
+                    handle.fetch_ticker_stats(binance::BinanceMarketScope::stats(
+                        market,
+                        contract_sizes.clone(),
+                    ))
+                })
+                .await
             }
             Venue::Bybit => {
                 let Some(handle) = self.bybit.as_ref() else {
                     return Err(Self::missing_venue_error(venue));
                 };
 
-                let mut out = HashMap::default();
-                for market in markets {
-                    out.extend(handle.fetch_ticker_stats(*market).await?);
-                }
-                Ok(out)
+                fetch_per_market(venue, "ticker_stats", markets, |market| {
+                    handle.fetch_ticker_stats(market)
+                })
+                .await
             }
             Venue::Hyperliquid => {
                 let Some(handle) = self.hyperliquid.as_ref() else {
                     return Err(Self::missing_venue_error(venue));
                 };
 
-                let mut out = HashMap::default();
-                for market in markets {
-                    out.extend(handle.fetch_ticker_stats(*market).await?);
-                }
-                Ok(out)
+                fetch_per_market(venue, "ticker_stats", markets, |market| {
+                    handle.fetch_ticker_stats(market)
+                })
+                .await
             }
             Venue::Okex => {
                 let Some(handle) = self.okex.as_ref() else {
@@ -498,4 +485,24 @@ impl std::hash::Hash for AdapterHandles {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::any::TypeId::of::<Self>().hash(state);
     }
+}
+
+async fn fetch_per_market<K, V, Fut>(
+    venue: Venue,
+    operation: &str,
+    markets: &[MarketKind],
+    fetch: impl Fn(MarketKind) -> Fut,
+) -> Result<HashMap<K, V>, AdapterError>
+where
+    K: Eq + std::hash::Hash,
+    Fut: std::future::Future<Output = Result<HashMap<K, V>, AdapterError>>,
+{
+    let mut results = Vec::with_capacity(markets.len());
+    for &market in markets {
+        results.push((market, fetch(market).await));
+    }
+    Ok(ok_scopes(venue, operation, results)?
+        .into_iter()
+        .flatten()
+        .collect())
 }
