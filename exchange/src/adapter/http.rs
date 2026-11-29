@@ -311,7 +311,54 @@ where
     let (sender, mut receiver) = tokio::sync::mpsc::channel(COMMAND_BUFFER_CAPACITY);
     tokio::spawn(async move {
         while let Some(command) = receiver.recv().await {
-            handle_fetch_command(&mut worker, command).await;
+            match command {
+                FetchCommand::TickerMetadata {
+                    market_scope,
+                    reply,
+                } => {
+                    let result = worker.fetch_ticker_metadata(market_scope).await;
+                    let _ = reply.send(result);
+                }
+                FetchCommand::TickerStats {
+                    market_scope,
+                    reply,
+                } => {
+                    let result = worker.fetch_ticker_stats(market_scope).await;
+                    let _ = reply.send(result);
+                }
+                FetchCommand::Klines {
+                    ticker,
+                    timeframe,
+                    from,
+                    to,
+                    reply,
+                } => {
+                    let result = worker.fetch_klines(ticker, timeframe, from, to).await;
+                    let _ = reply.send(result);
+                }
+                FetchCommand::OpenInterest {
+                    ticker,
+                    timeframe,
+                    range,
+                    reply,
+                } => {
+                    let result = worker.fetch_open_interest(ticker, timeframe, range).await;
+                    let _ = reply.send(result);
+                }
+                FetchCommand::DepthSnapshot { ticker, reply } => {
+                    let result = worker.fetch_depth_snapshot(ticker).await;
+                    let _ = reply.send(result);
+                }
+                FetchCommand::Trades {
+                    ticker,
+                    from_time,
+                    data_path,
+                    reply,
+                } => {
+                    let result = worker.fetch_trades(ticker, from_time, data_path).await;
+                    let _ = reply.send(result);
+                }
+            }
         }
     });
     RequestPort::new(sender)
@@ -319,60 +366,6 @@ where
 
 fn unsupported_fetch(feature: &'static str) -> AdapterError {
     AdapterError::InvalidRequest(format!("{feature} is not supported by this worker"))
-}
-
-async fn handle_fetch_command<H, M>(handler: &mut H, command: FetchCommand<M>)
-where
-    H: FetchCommandHandler<M>,
-{
-    match command {
-        FetchCommand::TickerMetadata {
-            market_scope,
-            reply,
-        } => {
-            let result = handler.fetch_ticker_metadata(market_scope).await;
-            let _ = reply.send(result);
-        }
-        FetchCommand::TickerStats {
-            market_scope,
-            reply,
-        } => {
-            let result = handler.fetch_ticker_stats(market_scope).await;
-            let _ = reply.send(result);
-        }
-        FetchCommand::Klines {
-            ticker,
-            timeframe,
-            from,
-            to,
-            reply,
-        } => {
-            let result = handler.fetch_klines(ticker, timeframe, from, to).await;
-            let _ = reply.send(result);
-        }
-        FetchCommand::OpenInterest {
-            ticker,
-            timeframe,
-            range,
-            reply,
-        } => {
-            let result = handler.fetch_open_interest(ticker, timeframe, range).await;
-            let _ = reply.send(result);
-        }
-        FetchCommand::DepthSnapshot { ticker, reply } => {
-            let result = handler.fetch_depth_snapshot(ticker).await;
-            let _ = reply.send(result);
-        }
-        FetchCommand::Trades {
-            ticker,
-            from_time,
-            data_path,
-            reply,
-        } => {
-            let result = handler.fetch_trades(ticker, from_time, data_path).await;
-            let _ = reply.send(result);
-        }
-    }
 }
 
 pub(super) struct RequestPort<C> {

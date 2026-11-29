@@ -25,34 +25,6 @@ pub struct AdapterHandles {
 }
 
 impl AdapterHandles {
-    pub fn spawn_venue(
-        &mut self,
-        client: &reqwest::Client,
-        venue: Venue,
-        proxy: Option<&super::proxy::Proxy>,
-    ) -> Result<(), AdapterError> {
-        match venue {
-            Venue::Binance => {
-                self.binance = Some(binance::BinanceHandle::new(client.clone(), proxy)?);
-            }
-            Venue::Bybit => {
-                self.bybit = Some(bybit::BybitHandle::new(client.clone(), proxy)?);
-            }
-            Venue::Hyperliquid => {
-                self.hyperliquid =
-                    Some(hyperliquid::HyperliquidHandle::new(client.clone(), proxy)?);
-            }
-            Venue::Okex => {
-                self.okex = Some(okex::OkexHandle::new(client.clone(), proxy)?);
-            }
-            Venue::Mexc => {
-                self.mexc = Some(mexc::MexcHandle::new(client.clone(), proxy)?);
-            }
-        }
-
-        Ok(())
-    }
-
     pub fn spawn_venues(
         client: &reqwest::Client,
         venues: impl IntoIterator<Item = Venue>,
@@ -67,7 +39,20 @@ impl AdapterHandles {
         };
 
         for venue in venues {
-            if let Err(err) = out.spawn_venue(client, venue, proxy) {
+            let result = match venue {
+                Venue::Binance => binance::BinanceHandle::new(client.clone(), proxy)
+                    .map(|handle| out.binance = Some(handle)),
+                Venue::Bybit => bybit::BybitHandle::new(client.clone(), proxy)
+                    .map(|handle| out.bybit = Some(handle)),
+                Venue::Hyperliquid => hyperliquid::HyperliquidHandle::new(client.clone(), proxy)
+                    .map(|handle| out.hyperliquid = Some(handle)),
+                Venue::Okex => okex::OkexHandle::new(client.clone(), proxy)
+                    .map(|handle| out.okex = Some(handle)),
+                Venue::Mexc => mexc::MexcHandle::new(client.clone(), proxy)
+                    .map(|handle| out.mexc = Some(handle)),
+            };
+
+            if let Err(err) = result {
                 log::error!("Failed to spawn {venue} adapter: {err}");
             }
         }
@@ -88,39 +73,11 @@ impl AdapterHandles {
         AdapterError::unavailable(venue, err)
     }
 
-    fn depth_scope(config: &StreamConfig<TickerInfo>) -> Arc<[StreamKind]> {
-        let ticker_info = config.id;
-        let depth_aggr = if config.exchange.is_depth_client_aggr() {
-            StreamTicksize::Client
-        } else {
-            StreamTicksize::ServerSide(config.tick_mltp.unwrap_or(TickMultiplier(1)))
-        };
-
-        Arc::from(
-            vec![StreamKind::Depth {
-                ticker_info,
-                depth_aggr,
-                push_freq: config.push_freq,
-            }]
-            .into_boxed_slice(),
-        )
-    }
-
-    fn trade_scope(config: &StreamConfig<Vec<TickerInfo>>) -> Arc<[StreamKind]> {
-        Arc::from(
-            config
-                .id
-                .iter()
-                .map(|ticker_info| StreamKind::Trades {
-                    ticker_info: *ticker_info,
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        )
-    }
-
-    fn kline_scope(config: &StreamConfig<Vec<(TickerInfo, Timeframe)>>) -> Arc<[StreamKind]> {
-        Arc::from(
+    pub fn kline_stream(
+        &self,
+        config: &StreamConfig<Vec<(TickerInfo, Timeframe)>>,
+    ) -> BoxStream<'static, Event> {
+        let stream_scope: Arc<[StreamKind]> = Arc::from(
             config
                 .id
                 .iter()
@@ -130,14 +87,7 @@ impl AdapterHandles {
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-        )
-    }
-
-    pub fn kline_stream(
-        &self,
-        config: &StreamConfig<Vec<(TickerInfo, Timeframe)>>,
-    ) -> BoxStream<'static, Event> {
-        let stream_scope = Self::kline_scope(config);
+        );
         let streams = config.id.clone();
         let market_kind = config.exchange.market_type();
 
@@ -182,7 +132,16 @@ impl AdapterHandles {
         &self,
         config: &StreamConfig<Vec<TickerInfo>>,
     ) -> BoxStream<'static, Event> {
-        let stream_scope = Self::trade_scope(config);
+        let stream_scope: Arc<[StreamKind]> = Arc::from(
+            config
+                .id
+                .iter()
+                .map(|ticker_info| StreamKind::Trades {
+                    ticker_info: *ticker_info,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
         let streams = config.id.clone();
         let market_kind = config.exchange.market_type();
 
@@ -224,7 +183,6 @@ impl AdapterHandles {
     }
 
     pub fn depth_stream(&self, config: &StreamConfig<TickerInfo>) -> BoxStream<'static, Event> {
-        let stream_scope = Self::depth_scope(config);
         let ticker_info = config.id;
         let push_freq = config.push_freq;
         let depth_aggr = if config.exchange.is_depth_client_aggr() {
@@ -232,6 +190,14 @@ impl AdapterHandles {
         } else {
             StreamTicksize::ServerSide(config.tick_mltp.unwrap_or(TickMultiplier(1)))
         };
+        let stream_scope: Arc<[StreamKind]> = Arc::from(
+            vec![StreamKind::Depth {
+                ticker_info,
+                depth_aggr,
+                push_freq,
+            }]
+            .into_boxed_slice(),
+        );
 
         let missing_venue_stream =
             || Self::missing_venue_stream(config.exchange, stream_scope.clone());
