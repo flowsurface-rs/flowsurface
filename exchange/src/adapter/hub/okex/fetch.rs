@@ -264,8 +264,10 @@ pub(super) async fn fetch_klines(
     hub: &mut HttpHub<OkexLimiter>,
     ticker_info: TickerInfo,
     timeframe: Timeframe,
-    range: Option<(UnixMs, UnixMs)>,
-) -> Result<Vec<Kline>, AdapterError> {
+    from: UnixMs,
+    to: UnixMs,
+) -> Result<KlinePage, AdapterError> {
+    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
     let ticker = ticker_info.ticker;
 
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
@@ -274,27 +276,18 @@ pub(super) async fn fetch_klines(
         AdapterError::InvalidRequest(format!("Unsupported timeframe: {timeframe}"))
     })?;
 
-    let mut url = format!(
-        "{REST_API_BASE}/market/history-candles?instId={}&bar={}&limit={}",
+    let limit = (page_to.as_u64() - from.as_u64())
+        .div_ceil(timeframe.to_milliseconds())
+        .clamp(1, MAX_KLINE_BARS);
+
+    let url = format!(
+        "{REST_API_BASE}/market/history-candles?instId={}&bar={}&limit={}&before={}&after={}",
         symbol_str,
         bar,
-        match range {
-            Some((start, end)) => {
-                (end.as_u64() - start.as_u64())
-                    .div_ceil(timeframe.to_milliseconds())
-                    .clamp(1, MAX_KLINE_BARS)
-            }
-            None => MAX_KLINE_BARS,
-        }
+        limit,
+        from.as_u64().saturating_sub(1),
+        page_to.as_u64()
     );
-
-    if let Some((start, end)) = range {
-        url.push_str(&format!(
-            "&before={}&after={}",
-            start.as_u64().saturating_sub(1),
-            end.as_u64()
-        ));
-    }
 
     let doc: Value = hub.http_json_with_limiter(&url, 1, None, None).await?;
 
@@ -349,20 +342,7 @@ pub(super) async fn fetch_klines(
         klines.push(kline);
     }
 
-    klines.sort_by_key(|k| k.time);
-    Ok(klines)
-}
-
-pub(super) async fn fetch_klines_page(
-    hub: &mut HttpHub<OkexLimiter>,
-    ticker_info: TickerInfo,
-    timeframe: Timeframe,
-    from: UnixMs,
-    to: UnixMs,
-) -> Result<KlinePage, AdapterError> {
-    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
-    let data = fetch_klines(hub, ticker_info, timeframe, Some((from, page_to))).await?;
-    Ok(KlinePage::new(data, from, page_to))
+    Ok(KlinePage::new(klines, from, page_to))
 }
 
 pub(super) async fn fetch_historical_oi(

@@ -188,8 +188,10 @@ pub(super) async fn fetch_klines(
     hub: &mut HttpHub<BybitLimiter>,
     ticker_info: TickerInfo,
     timeframe: Timeframe,
-    range: Option<(UnixMs, UnixMs)>,
-) -> Result<Vec<Kline>, AdapterError> {
+    from: UnixMs,
+    to: UnixMs,
+) -> Result<KlinePage, AdapterError> {
+    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
     let ticker = ticker_info.ticker;
 
     let (symbol_str, market_type) = &ticker.to_full_symbol_and_type();
@@ -214,14 +216,12 @@ pub(super) async fn fetch_klines(
         timeframe_str
     );
 
-    if let Some((start, end)) = range {
-        let start = start.as_u64();
-        let end = end.as_u64();
-        let interval_ms = timeframe.to_milliseconds();
-        let num_intervals = ((end - start) / interval_ms + 1).min(MAX_KLINE_BARS);
+    let start = from.as_u64();
+    let end = page_to.saturating_sub(1).as_u64();
+    let interval_ms = timeframe.to_milliseconds();
+    let num_intervals = ((end - start) / interval_ms + 1).min(MAX_KLINE_BARS);
 
-        url.push_str(&format!("&start={start}&end={end}&limit={num_intervals}"));
-    }
+    url.push_str(&format!("&start={start}&end={end}&limit={num_intervals}"));
 
     let response: ApiResponse = hub.http_json_with_limiter(&url, 1, None, None).await?;
 
@@ -239,7 +239,7 @@ pub(super) async fn fetch_klines(
         raw_qty_unit_from_market_type(*market_type),
     );
 
-    let klines: Result<Vec<Kline>, AdapterError> = response
+    let klines: Vec<Kline> = response
         .result
         .list
         .iter()
@@ -272,27 +272,9 @@ pub(super) async fn fetch_klines(
 
             Ok(kline)
         })
-        .collect();
+        .collect::<Result<Vec<Kline>, AdapterError>>()?;
 
-    klines
-}
-
-pub(super) async fn fetch_klines_page(
-    hub: &mut HttpHub<BybitLimiter>,
-    ticker_info: TickerInfo,
-    timeframe: Timeframe,
-    from: UnixMs,
-    to: UnixMs,
-) -> Result<KlinePage, AdapterError> {
-    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
-    let data = fetch_klines(
-        hub,
-        ticker_info,
-        timeframe,
-        Some((from, page_to.saturating_sub(1))),
-    )
-    .await?;
-    Ok(KlinePage::new(data, from, page_to))
+    Ok(KlinePage::new(klines, from, page_to))
 }
 
 pub(super) async fn fetch_historical_oi(

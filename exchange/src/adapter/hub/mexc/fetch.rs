@@ -372,18 +372,14 @@ pub(super) async fn fetch_klines(
     hub: &mut HttpHub<MexcLimiter>,
     ticker_info: TickerInfo,
     timeframe: Timeframe,
-    range: Option<(UnixMs, UnixMs)>,
-) -> Result<Vec<Kline>, AdapterError> {
-    fetch_klines_with_limit(hub, ticker_info, timeframe, range, None).await
-}
-
-async fn fetch_klines_with_limit(
-    hub: &mut HttpHub<MexcLimiter>,
-    ticker_info: TickerInfo,
-    timeframe: Timeframe,
-    range: Option<(UnixMs, UnixMs)>,
-    limit: Option<u64>,
-) -> Result<Vec<Kline>, AdapterError> {
+    from: UnixMs,
+    to: UnixMs,
+) -> Result<KlinePage, AdapterError> {
+    let max_bars = match ticker_info.market_type() {
+        MarketKind::Spot => MAX_SPOT_KLINE_BARS,
+        MarketKind::LinearPerps | MarketKind::InversePerps => MAX_PERP_KLINE_BARS,
+    };
+    let page_to = kline_page_end(from, to, timeframe, max_bars)?;
     let ticker = ticker_info.ticker;
 
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
@@ -402,7 +398,7 @@ async fn fetch_klines_with_limit(
 
     let mut url = match market_type {
         MarketKind::Spot => format!(
-            "{FETCH_DOMAIN}/v3/klines?symbol={}&interval={}",
+            "{FETCH_DOMAIN}/v3/klines?symbol={}&interval={}&limit={max_bars}",
             symbol_str.to_uppercase(),
             timeframe_str
         ),
@@ -413,24 +409,16 @@ async fn fetch_klines_with_limit(
         ),
     };
 
-    if market_type == MarketKind::Spot
-        && let Some(limit) = limit
-    {
-        url.push_str(&format!("&limit={limit}"));
-    }
-
-    if let Some((start_ms, end_ms)) = range {
-        let start_ms = start_ms.as_u64();
-        let end_ms = end_ms.as_u64();
-        match market_type {
-            MarketKind::Spot => {
-                url.push_str(&format!("&startTime={}&endTime={}", start_ms, end_ms));
-            }
-            MarketKind::LinearPerps | MarketKind::InversePerps => {
-                let start_sec = start_ms / 1000;
-                let end_sec = end_ms / 1000;
-                url.push_str(&format!("&start={}&end={}", start_sec, end_sec));
-            }
+    let start_ms = from.as_u64();
+    let end_ms = page_to.saturating_sub(1).as_u64();
+    match market_type {
+        MarketKind::Spot => {
+            url.push_str(&format!("&startTime={}&endTime={}", start_ms, end_ms));
+        }
+        MarketKind::LinearPerps | MarketKind::InversePerps => {
+            let start_sec = start_ms / 1000;
+            let end_sec = end_ms / 1000;
+            url.push_str(&format!("&start={}&end={}", start_sec, end_sec));
         }
     }
 
@@ -540,29 +528,5 @@ async fn fetch_klines_with_limit(
         }
     };
 
-    klines_result
-}
-
-pub(super) async fn fetch_klines_page(
-    hub: &mut HttpHub<MexcLimiter>,
-    ticker_info: TickerInfo,
-    timeframe: Timeframe,
-    from: UnixMs,
-    to: UnixMs,
-) -> Result<KlinePage, AdapterError> {
-    let max_bars = match ticker_info.market_type() {
-        MarketKind::Spot => MAX_SPOT_KLINE_BARS,
-        MarketKind::LinearPerps | MarketKind::InversePerps => MAX_PERP_KLINE_BARS,
-    };
-    let page_to = kline_page_end(from, to, timeframe, max_bars)?;
-    let limit = (ticker_info.market_type() == MarketKind::Spot).then_some(max_bars);
-    let data = fetch_klines_with_limit(
-        hub,
-        ticker_info,
-        timeframe,
-        Some((from, page_to.saturating_sub(1))),
-        limit,
-    )
-    .await?;
-    Ok(KlinePage::new(data, from, page_to))
+    Ok(KlinePage::new(klines_result?, from, page_to))
 }

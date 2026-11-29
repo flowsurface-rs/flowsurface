@@ -1,5 +1,5 @@
 use crate::{
-    Event, Kline, OpenInterest, PushFrequency, Ticker, TickerInfo, Timeframe, Trade, UnixMs,
+    Event, OpenInterest, PushFrequency, Ticker, TickerInfo, Timeframe, Trade, UnixMs,
     adapter::{Exchange, KlinePage, MarketKind, StreamTicksize, limiter::DynamicRateLimiterConfig},
     depth::DepthPayload,
     unit::{ContractSize, qty::RawQtyUnit},
@@ -147,22 +147,6 @@ impl BinanceHandle {
             .await
     }
 
-    pub async fn fetch_klines(
-        &self,
-        ticker: TickerInfo,
-        timeframe: Timeframe,
-        range: Option<(UnixMs, UnixMs)>,
-    ) -> Result<Vec<Kline>, AdapterError> {
-        self.request_port
-            .request(move |reply| BinanceCommand::Klines {
-                ticker,
-                timeframe,
-                range,
-                reply,
-            })
-            .await
-    }
-
     pub async fn fetch_klines_page(
         &self,
         ticker: TickerInfo,
@@ -171,7 +155,7 @@ impl BinanceHandle {
         to: UnixMs,
     ) -> Result<KlinePage, AdapterError> {
         self.request_port
-            .request(move |reply| BinanceCommand::KlinePage {
+            .request(move |reply| BinanceCommand::Klines {
                 ticker,
                 timeframe,
                 from,
@@ -315,24 +299,12 @@ impl super::FetchCommandHandler<BinanceMarketScope> for Worker {
         &mut self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
-        range: Option<(UnixMs, UnixMs)>,
-    ) -> futures::future::BoxFuture<'_, Result<Vec<Kline>, AdapterError>> {
-        let market = ticker_info.market_type();
-        Box::pin(async move {
-            fetch::fetch_klines(self.hub_for_market(market), ticker_info, timeframe, range).await
-        })
-    }
-
-    fn fetch_klines_page(
-        &mut self,
-        ticker_info: TickerInfo,
-        timeframe: Timeframe,
         from: UnixMs,
         to: UnixMs,
     ) -> futures::future::BoxFuture<'_, Result<KlinePage, AdapterError>> {
         let market = ticker_info.market_type();
         Box::pin(async move {
-            fetch::fetch_klines_page(
+            fetch::fetch_klines(
                 self.hub_for_market(market),
                 ticker_info,
                 timeframe,

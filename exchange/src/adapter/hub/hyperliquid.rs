@@ -1,5 +1,5 @@
 use crate::{
-    Event, Kline, PushFrequency, TickerInfo, Timeframe, UnixMs,
+    Event, PushFrequency, TickerInfo, Timeframe, UnixMs,
     adapter::limiter::FixedWindowRateLimiterConfig,
     adapter::{KlinePage, MarketKind, StreamTicksize},
     depth::DepthPayload,
@@ -124,22 +124,6 @@ impl HyperliquidHandle {
             .await
     }
 
-    pub async fn fetch_klines(
-        &self,
-        ticker: TickerInfo,
-        timeframe: Timeframe,
-        range: Option<(UnixMs, UnixMs)>,
-    ) -> Result<Vec<Kline>, AdapterError> {
-        self.request_port
-            .request(move |reply| HyperliquidCommand::Klines {
-                ticker,
-                timeframe,
-                range,
-                reply,
-            })
-            .await
-    }
-
     pub async fn fetch_klines_page(
         &self,
         ticker: TickerInfo,
@@ -148,7 +132,7 @@ impl HyperliquidHandle {
         to: UnixMs,
     ) -> Result<KlinePage, AdapterError> {
         self.request_port
-            .request(move |reply| HyperliquidCommand::KlinePage {
+            .request(move |reply| HyperliquidCommand::Klines {
                 ticker,
                 timeframe,
                 from,
@@ -228,22 +212,11 @@ impl super::FetchCommandHandler<MarketKind> for Worker {
         &mut self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
-        range: Option<(UnixMs, UnixMs)>,
-    ) -> futures::future::BoxFuture<'_, Result<Vec<Kline>, AdapterError>> {
-        Box::pin(
-            async move { fetch::fetch_klines(&mut self.hub, ticker_info, timeframe, range).await },
-        )
-    }
-
-    fn fetch_klines_page(
-        &mut self,
-        ticker_info: TickerInfo,
-        timeframe: Timeframe,
         from: UnixMs,
         to: UnixMs,
     ) -> futures::future::BoxFuture<'_, Result<KlinePage, AdapterError>> {
         Box::pin(async move {
-            fetch::fetch_klines_page(&mut self.hub, ticker_info, timeframe, from, to).await
+            fetch::fetch_klines(&mut self.hub, ticker_info, timeframe, from, to).await
         })
     }
 

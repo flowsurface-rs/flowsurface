@@ -1,5 +1,5 @@
 use crate::{
-    Event, Kline, PushFrequency, Ticker, TickerInfo, Timeframe, UnixMs,
+    Event, PushFrequency, Ticker, TickerInfo, Timeframe, UnixMs,
     adapter::{
         Exchange, KlinePage, MarketKind, StreamTicksize, limiter::FixedWindowRateLimiterConfig,
     },
@@ -203,22 +203,6 @@ impl MexcHandle {
             .await
     }
 
-    pub async fn fetch_klines(
-        &self,
-        ticker: TickerInfo,
-        timeframe: Timeframe,
-        range: Option<(UnixMs, UnixMs)>,
-    ) -> Result<Vec<Kline>, AdapterError> {
-        self.request_port
-            .request(move |reply| MexcCommand::Klines {
-                ticker,
-                timeframe,
-                range,
-                reply,
-            })
-            .await
-    }
-
     pub async fn fetch_klines_page(
         &self,
         ticker: TickerInfo,
@@ -227,7 +211,7 @@ impl MexcHandle {
         to: UnixMs,
     ) -> Result<KlinePage, AdapterError> {
         self.request_port
-            .request(move |reply| MexcCommand::KlinePage {
+            .request(move |reply| MexcCommand::Klines {
                 ticker,
                 timeframe,
                 from,
@@ -313,22 +297,11 @@ impl super::FetchCommandHandler<MexcMarketScope> for Worker {
         &mut self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
-        range: Option<(UnixMs, UnixMs)>,
-    ) -> futures::future::BoxFuture<'_, Result<Vec<Kline>, AdapterError>> {
-        Box::pin(
-            async move { fetch::fetch_klines(&mut self.hub, ticker_info, timeframe, range).await },
-        )
-    }
-
-    fn fetch_klines_page(
-        &mut self,
-        ticker_info: TickerInfo,
-        timeframe: Timeframe,
         from: UnixMs,
         to: UnixMs,
     ) -> futures::future::BoxFuture<'_, Result<KlinePage, AdapterError>> {
         Box::pin(async move {
-            fetch::fetch_klines_page(&mut self.hub, ticker_info, timeframe, from, to).await
+            fetch::fetch_klines(&mut self.hub, ticker_info, timeframe, from, to).await
         })
     }
 

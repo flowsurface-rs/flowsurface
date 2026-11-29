@@ -349,8 +349,10 @@ pub(super) async fn fetch_klines(
     hub: &mut HttpHub<BinanceLimiter>,
     ticker_info: TickerInfo,
     timeframe: Timeframe,
-    range: Option<(UnixMs, UnixMs)>,
-) -> Result<Vec<Kline>, AdapterError> {
+    from: UnixMs,
+    to: UnixMs,
+) -> Result<KlinePage, AdapterError> {
+    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
     let ticker = ticker_info.ticker;
 
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
@@ -364,30 +366,24 @@ pub(super) async fn fetch_klines(
 
     let mut url = format!("{base_url}?symbol={symbol_str}&interval={timeframe_str}");
 
-    let limit_param = if let Some((start, end)) = range {
-        let start = start.as_u64();
-        let end = end.as_u64();
-        let interval_ms = timeframe.to_milliseconds();
-        let num_intervals = ((end - start) / interval_ms + 1).min(MAX_KLINE_BARS);
+    let start = from.as_u64();
+    let end = page_to.saturating_sub(1).as_u64();
+    let interval_ms = timeframe.to_milliseconds();
+    let num_intervals = ((end - start) / interval_ms + 1).min(MAX_KLINE_BARS);
 
-        if num_intervals < 3 {
-            let new_start = start.saturating_sub(interval_ms * 5);
-            let new_end = end.saturating_add(interval_ms * 5);
-            let num_intervals = ((new_end - new_start) / interval_ms + 1).min(MAX_KLINE_BARS);
+    let limit_param = if num_intervals < 3 {
+        let new_start = start.saturating_sub(interval_ms * 5);
+        let new_end = end.saturating_add(interval_ms * 5);
+        let num_intervals = ((new_end - new_start) / interval_ms + 1).min(MAX_KLINE_BARS);
 
-            url.push_str(&format!(
-                "&startTime={new_start}&endTime={new_end}&limit={num_intervals}"
-            ));
-            num_intervals
-        } else {
-            url.push_str(&format!(
-                "&startTime={start}&endTime={end}&limit={num_intervals}"
-            ));
-            num_intervals
-        }
+        url.push_str(&format!(
+            "&startTime={new_start}&endTime={new_end}&limit={num_intervals}"
+        ));
+        num_intervals
     } else {
-        let num_intervals = 400;
-        url.push_str(&format!("&limit={num_intervals}"));
+        url.push_str(&format!(
+            "&startTime={start}&endTime={end}&limit={num_intervals}"
+        ));
         num_intervals
     };
 
@@ -453,25 +449,7 @@ pub(super) async fn fetch_klines(
         })
         .collect();
 
-    Ok(klines)
-}
-
-pub(super) async fn fetch_klines_page(
-    hub: &mut HttpHub<BinanceLimiter>,
-    ticker_info: TickerInfo,
-    timeframe: Timeframe,
-    from: UnixMs,
-    to: UnixMs,
-) -> Result<KlinePage, AdapterError> {
-    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
-    let data = fetch_klines(
-        hub,
-        ticker_info,
-        timeframe,
-        Some((from, page_to.saturating_sub(1))),
-    )
-    .await?;
-    Ok(KlinePage::new(data, from, page_to))
+    Ok(KlinePage::new(klines, from, page_to))
 }
 
 pub(super) async fn fetch_historical_oi(
