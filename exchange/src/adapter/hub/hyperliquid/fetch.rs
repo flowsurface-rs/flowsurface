@@ -7,7 +7,7 @@ use crate::{
 };
 
 use super::{
-    API_DOMAIN, HttpHub, HyperliquidLimiter, MAX_DECIMALS_PERP, SIG_FIG_LIMIT,
+    API_DOMAIN, HttpHub, HyperliquidLimiter, MAX_DECIMALS_PERP, MAX_DECIMALS_SPOT, SIG_FIG_LIMIT,
     raw_qty_unit_from_market_type,
 };
 use crate::adapter::Venue;
@@ -387,7 +387,7 @@ fn compute_tick_size(price: f64, sz_decimals: u32, market: MarketKind) -> f32 {
     }
 
     let max_system_decimals = match market {
-        MarketKind::LinearPerps => MAX_DECIMALS_PERP as i32,
+        MarketKind::Spot => MAX_DECIMALS_SPOT as i32,
         _ => MAX_DECIMALS_PERP as i32,
     };
     let decimal_cap = (max_system_decimals - sz_decimals as i32).max(0);
@@ -533,4 +533,40 @@ pub(super) async fn fetch_klines(
         .collect();
 
     Ok(KlinePage::new(klines, from, page_to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Hyperliquid "Tick and lot size": prices have at most 5 significant figures and
+    // at most MAX_DECIMALS - szDecimals decimals, where MAX_DECIMALS is 6 for perps
+    // and 8 for spot.
+    #[test]
+    fn spot_tick_size_uses_spot_max_decimals() {
+        assert_eq!(
+            compute_tick_size(0.0001234, 0, MarketKind::Spot),
+            10_f32.powi(-8)
+        );
+        assert_eq!(
+            compute_tick_size(0.0001234, 1, MarketKind::Spot),
+            10_f32.powi(-7)
+        );
+        assert_eq!(
+            compute_tick_size(0.0001234, 2, MarketKind::Spot),
+            10_f32.powi(-6)
+        );
+    }
+
+    #[test]
+    fn perp_tick_size_uses_perp_max_decimals() {
+        assert_eq!(
+            compute_tick_size(0.0012345, 0, MarketKind::LinearPerps),
+            10_f32.powi(-6)
+        );
+        assert_eq!(
+            compute_tick_size(1234.56, 0, MarketKind::LinearPerps),
+            10_f32.powi(-1)
+        );
+    }
 }
