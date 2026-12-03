@@ -1,19 +1,14 @@
+use super::{ORIGIN, read_bounded};
 use data::chart::kline::indicators::{
     self, IndicatorId,
     manifest::{Catalog, Entry, FetchError},
 };
 use std::time::Duration;
 
-const API_ORIGIN: &str = "https://api.flowsurface.com";
 const MAX_CATALOG_BYTES: usize = 4 << 20;
 
 pub async fn fetch(client: reqwest::Client) -> Result<Catalog, FetchError> {
-    let bytes = download(
-        format!("{API_ORIGIN}/v1/indicators"),
-        MAX_CATALOG_BYTES,
-        client,
-    )
-    .await?;
+    let bytes = download(format!("{ORIGIN}/v1/indicators"), MAX_CATALOG_BYTES, client).await?;
 
     Catalog::parse(&bytes).map_err(FetchError::from)
 }
@@ -23,7 +18,7 @@ pub async fn install(
     base: String,
     client: reqwest::Client,
 ) -> Result<(), FetchError> {
-    let mut url = url::Url::parse(API_ORIGIN).map_err(|error| error.to_string())?;
+    let mut url = url::Url::parse(ORIGIN).map_err(|error| error.to_string())?;
     url.set_path(&base);
     url.path_segments_mut()
         .map_err(|()| "Invalid source URL".to_owned())?
@@ -102,19 +97,7 @@ async fn download(
         return Err(format!("Indicator server returned {}", response.status()).into());
     }
 
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err("Server response exceeds the allowed size".to_owned().into());
-    }
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err("Server response exceeds the allowed size".to_owned().into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    read_bounded(&mut response, limit)
+        .await
+        .map_err(FetchError::from)
 }

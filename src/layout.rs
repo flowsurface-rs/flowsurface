@@ -1,4 +1,4 @@
-use crate::connector::catalog;
+use crate::connector::api::catalog;
 use crate::modal::layout_manager::LayoutManager;
 use crate::screen::dashboard::{Dashboard, pane};
 use data::{
@@ -56,14 +56,11 @@ impl SharedChartResources {
     pub fn update(
         &mut self,
         message: CatalogMessage,
-        catalog_http: &reqwest::Client,
+        api_http: &reqwest::Client,
     ) -> Task<CatalogMessage> {
         let fetch = |started: bool| {
             if started {
-                Task::perform(
-                    catalog::fetch(catalog_http.clone()),
-                    CatalogMessage::Fetched,
-                )
+                Task::perform(catalog::fetch(api_http.clone()), CatalogMessage::Fetched)
             } else {
                 Task::none()
             }
@@ -85,7 +82,7 @@ impl SharedChartResources {
                 Some(SourceAction::Install { entry, base }) => {
                     let id = entry.id.clone();
                     Task::perform(
-                        catalog::install(entry, base, catalog_http.clone()),
+                        catalog::install(entry, base, api_http.clone()),
                         move |result| CatalogMessage::SourceChanged {
                             id,
                             change: SourceChange::Installed,

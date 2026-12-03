@@ -11,7 +11,7 @@ use exchange::proxy::Proxy;
 
 #[derive(Clone)]
 pub struct DataSources {
-    pub catalog_http: reqwest::Client,
+    pub api_http: reqwest::Client,
     pub exchange: AdapterHandles,
     pub server: Option<ServerClient>,
 }
@@ -26,7 +26,7 @@ impl DataSources {
         let server_http = http_client("server", proxy, |builder| {
             builder.danger_accept_invalid_certs(true)
         });
-        let catalog_http = http_client("indicator catalog", proxy, |builder| {
+        let api_http = http_client("flowsurface api", proxy, |builder| {
             builder
                 .user_agent(concat!(
                     env!("CARGO_PKG_NAME"),
@@ -42,7 +42,7 @@ impl DataSources {
         Self {
             exchange,
             server,
-            catalog_http,
+            api_http,
         }
     }
 }

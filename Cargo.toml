@@ -71,6 +71,7 @@ fern = "0.7.1"
 reqwest.workspace = true
 tokio.workspace = true
 rodio = { version = "0.22.2", default-features = false, features = [ "playback", "wav" ]}
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 
 bytemuck = "1.25.0"
 iced_wgpu = "0.14.0"

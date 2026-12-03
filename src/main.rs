@@ -838,7 +838,7 @@ impl Flowsurface {
 
     fn update_shared_chart_resources(&mut self, message: manifest::Message) -> Task<Message> {
         self.layout_manager
-            .update_chart_resources(message, &self.data_sources.catalog_http)
+            .update_chart_resources(message, &self.data_sources.api_http)
             .map(Message::SharedChartResources)
     }
 
