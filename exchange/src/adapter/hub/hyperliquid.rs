@@ -21,7 +21,7 @@ const LIMIT: usize = 1200;
 const REFILL_RATE: Duration = Duration::from_secs(60);
 const LIMITER_BUFFER_PCT: f32 = 0.05;
 
-const _MAX_DECIMALS_SPOT: u8 = 8;
+const MAX_DECIMALS_SPOT: u8 = 8;
 
 const MULTS_OVERFLOW: &[u16] = &[1, 10, 20, 50, 100, 1000, 10000];
 const MULTS_FRACTIONAL: &[u16] = &[1, 2, 5, 10, 100, 1000];
