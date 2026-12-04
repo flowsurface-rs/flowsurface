@@ -13,6 +13,7 @@ use iced::{
 };
 use rustc_hash::FxHashMap;
 
+mod sparklines;
 pub mod tickers_table;
 
 #[derive(Debug, Clone)]
@@ -41,14 +42,15 @@ impl Sidebar {
         sidebar_state: &data::Sidebar,
         cache_market_metadata: bool,
         handles: exchange::adapter::AdapterHandles,
+        api_http: reqwest::Client,
     ) -> (Self, Task<Message>) {
         let metadata = data::MarketMetadata::with_cache_enabled(cache_market_metadata);
 
         let (tickers_table, initial_fetch) =
             if let Some(settings) = sidebar_state.tickers_table.as_ref() {
-                TickersTable::new_with_settings(settings, handles.clone(), metadata)
+                TickersTable::new_with_settings(settings, handles.clone(), metadata, api_http)
             } else {
-                TickersTable::new(handles, metadata)
+                TickersTable::new(handles, metadata, api_http)
             };
 
         (

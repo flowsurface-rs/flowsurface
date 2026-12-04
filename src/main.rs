@@ -148,6 +148,7 @@ impl Flowsurface {
             &saved_state.sidebar,
             saved_state.cache_market_metadata,
             data_sources.exchange.clone(),
+            data_sources.api_http.clone(),
         );
 
         let (audio_stream, audio_init_err) = AudioStream::new(saved_state.audio_cfg);
