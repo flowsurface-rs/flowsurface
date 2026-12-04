@@ -877,6 +877,7 @@ impl Flowsurface {
         let main_window = self.main_window.id;
         self.active_dashboard_mut()
             .theme_updated(main_window, &theme);
+        self.sidebar.theme_updated();
     }
 
     fn handle_window_event(&mut self, event: window::Event) -> Task<Message> {

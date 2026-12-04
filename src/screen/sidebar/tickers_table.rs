@@ -77,6 +77,7 @@ const fn sort_and_filter_height() -> f32 {
 const SORT_AND_FILTER_HEIGHT: f32 = sort_and_filter_height();
 
 const COMPACT_ROW_HEIGHT: f32 = 28.0;
+const DEFAULT_VIEWPORT_HEIGHT: f32 = 800.0;
 
 const EXCHANGE_UNAVAILABLE_TOOLTIP: &str = "Metadata unavailable.\nCheck logs for details.";
 
@@ -132,6 +133,7 @@ pub struct TickersTable {
     display_cache: FxHashMap<Ticker, TickerDisplayData>,
     pub expand_ticker_card: Option<Ticker>,
     scroll_offset: AbsoluteOffset,
+    viewport_height: f32,
     pub is_shown: bool,
     unavailable_exchanges: FxHashSet<Venue>,
     selected_exchanges: FxHashSet<Venue>,
@@ -163,7 +165,6 @@ impl TickersTable {
         api_http: reqwest::Client,
     ) -> (Self, Task<Message>) {
         let selected_exchanges = settings.selected_exchanges.to_vec();
-        let sparklines = SparklineStore::new(api_http);
 
         let mut startup_tasks = selected_exchanges
             .iter()
@@ -173,43 +174,35 @@ impl TickersTable {
             })
             .collect::<Vec<_>>();
 
-        let selected_sparklines = selected_exchanges.iter().copied().flat_map(|venue| {
-            available_markets(venue)
-                .iter()
-                .copied()
-                .filter(|market| settings.selected_markets.contains(market))
-                .map(move |market| (venue, market))
-        });
-        startup_tasks.push(
-            sparklines
-                .init_task(selected_sparklines)
-                .map(Message::Sparklines),
-        );
+        let mut table = Self {
+            metadata,
+            ticker_rows: Vec::new(),
+            display_cache: FxHashMap::default(),
+            favorited_tickers: settings.favorited_tickers.iter().cloned().collect(),
+            search_query: String::new(),
+            show_sort_options: false,
+            selected_sort_option: settings.selected_sort_option,
+            expand_ticker_card: None,
+            scroll_offset: AbsoluteOffset::default(),
+            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+            is_shown: false,
+            unavailable_exchanges: FxHashSet::default(),
+            selected_exchanges: settings.selected_exchanges.iter().cloned().collect(),
+            selected_markets: settings.selected_markets.iter().cloned().collect(),
+            show_favorites: settings.show_favorites,
+            row_index: FxHashMap::default(),
+            metadata_fetch_state: MetadataFetchState::default(),
+            stats_fetch_state: StatsFetchState::default(),
+            sparklines: SparklineStore::new(api_http),
+            handles,
+        };
 
-        (
-            Self {
-                metadata,
-                ticker_rows: Vec::new(),
-                display_cache: FxHashMap::default(),
-                favorited_tickers: settings.favorited_tickers.iter().cloned().collect(),
-                search_query: String::new(),
-                show_sort_options: false,
-                selected_sort_option: settings.selected_sort_option,
-                expand_ticker_card: None,
-                scroll_offset: AbsoluteOffset::default(),
-                is_shown: false,
-                unavailable_exchanges: FxHashSet::default(),
-                selected_exchanges: settings.selected_exchanges.iter().cloned().collect(),
-                selected_markets: settings.selected_markets.iter().cloned().collect(),
-                show_favorites: settings.show_favorites,
-                row_index: FxHashMap::default(),
-                metadata_fetch_state: MetadataFetchState::default(),
-                stats_fetch_state: StatsFetchState::default(),
-                sparklines,
-                handles,
-            },
-            Task::batch(startup_tasks),
-        )
+        let targets = table.sparkline_targets();
+        if let Some(task) = table.sparklines.fetch_stale(targets) {
+            startup_tasks.push(task.map(Message::Sparklines));
+        }
+
+        (table, Task::batch(startup_tasks))
     }
 
     pub fn settings(&self) -> Settings {
@@ -226,41 +219,42 @@ impl TickersTable {
         match message {
             Message::UpdateSearchQuery(query) => {
                 self.search_query = query.to_uppercase();
+                self.sync_visible_sparkline_scale();
             }
             Message::ChangeSortOption(option) => {
                 self.change_sort_option(option);
+                self.sync_visible_sparkline_scale();
             }
             Message::ShowSortingOptions => {
                 self.show_sort_options = !self.show_sort_options;
+                self.sync_visible_sparkline_scale();
             }
             Message::ExpandTickerCard(is_ticker) => {
-                self.expand_ticker_card = is_ticker;
+                if self.expand_ticker_card != is_ticker {
+                    self.expand_ticker_card = is_ticker;
+                    self.sparklines.clear_expanded_cache();
+                    self.sync_visible_sparkline_scale();
+                }
             }
             Message::FavoriteTicker(ticker) => {
                 self.favorite_ticker(ticker);
+                self.sync_visible_sparkline_scale();
             }
             Message::Scrolled(viewport) => {
                 self.scroll_offset = viewport.absolute_offset();
+                self.viewport_height = viewport.bounds().height;
+                self.sync_visible_sparkline_scale();
             }
             Message::ToggleMarketFilter(market) => {
                 if self.selected_markets.contains(&market) {
                     self.selected_markets.remove(&market);
+                    self.sync_visible_sparkline_scale();
                 } else {
                     self.selected_markets.insert(market);
-                    let tasks: Vec<_> = self
-                        .sparklines
-                        .fetch_missing(
-                            self.selected_exchanges
-                                .iter()
-                                .copied()
-                                .filter(|venue| available_markets(*venue).contains(&market))
-                                .map(|venue| (venue, market)),
-                        )
-                        .into_iter()
-                        .map(|t| t.map(Message::Sparklines))
-                        .collect();
-                    if !tasks.is_empty() {
-                        return Some(Action::Fetch(Task::batch(tasks)));
+                    self.sync_visible_sparkline_scale();
+                    let targets = self.sparkline_targets();
+                    if let Some(task) = self.sparklines.fetch_stale(targets) {
+                        return Some(Action::Fetch(task.map(Message::Sparklines)));
                     }
                 }
             }
@@ -274,21 +268,16 @@ impl TickersTable {
                 if was_selected {
                     self.selected_exchanges.remove(&exch);
                     self.stats_fetch_state.on_exchange_disabled(exch);
+                    self.sync_visible_sparkline_scale();
                 } else {
                     self.selected_exchanges.insert(exch);
+                    self.sync_visible_sparkline_scale();
 
-                    let mut tasks: Vec<_> = self
-                        .sparklines
-                        .fetch_missing(
-                            available_markets(exch)
-                                .iter()
-                                .copied()
-                                .filter(|market| self.selected_markets.contains(market))
-                                .map(|market| (exch, market)),
-                        )
-                        .into_iter()
-                        .map(|t| t.map(Message::Sparklines))
-                        .collect();
+                    let mut tasks = Vec::new();
+                    let targets = self.sparkline_targets();
+                    if let Some(task) = self.sparklines.fetch_stale(targets) {
+                        tasks.push(task.map(Message::Sparklines));
+                    }
 
                     if self.metadata.needs_fetch(exch) {
                         if self.metadata.begin_fetch(exch) {
@@ -325,6 +314,7 @@ impl TickersTable {
             }
             Message::ToggleFavorites => {
                 self.show_favorites = !self.show_favorites;
+                self.sync_visible_sparkline_scale();
             }
             Message::TickerSelected(ticker, content) => {
                 let ticker_info = self.metadata.tickers().get(&ticker).cloned().flatten();
@@ -356,7 +346,19 @@ impl TickersTable {
                         );
                     }
 
+                    self.sync_visible_sparkline_scale();
+
+                    let targets = self.sparkline_targets();
+                    if let Some(task) = self.sparklines.fetch_stale(targets) {
+                        return Some(Action::Fetch(Task::batch([
+                            iced::widget::operation::focus("full_ticker_search_box"),
+                            task.map(Message::Sparklines),
+                        ])));
+                    }
+
                     return Some(Action::FocusWidget("full_ticker_search_box".into()));
+                } else {
+                    self.sparklines.clear_all_caches();
                 }
             }
             Message::FetchStats => {
@@ -377,6 +379,7 @@ impl TickersTable {
                 if can_sort {
                     self.sort_ticker_rows();
                 }
+                self.sync_visible_sparkline_scale();
             }
             Message::StatsFetchFailed(venue, err) => {
                 let can_sort = self.stats_fetch_state.complete_venue(venue);
@@ -402,8 +405,16 @@ impl TickersTable {
 
                 if self.selected_exchanges.contains(&venue) {
                     let venues = std::iter::once(venue).collect::<FxHashSet<_>>();
+                    let mut tasks = Vec::new();
                     if let Some(task) = self.build_stats_fetch_task(venues) {
-                        return Some(Action::Fetch(task));
+                        tasks.push(task);
+                    }
+                    let targets = self.sparkline_targets();
+                    if let Some(task) = self.sparklines.fetch_stale(targets) {
+                        tasks.push(task.map(Message::Sparklines));
+                    }
+                    if !tasks.is_empty() {
+                        return Some(Action::Fetch(Task::batch(tasks)));
                     }
                 }
             }
@@ -421,19 +432,10 @@ impl TickersTable {
                 );
             }
             Message::Sparklines(msg) => {
-                let selected: Vec<_> = self
-                    .selected_exchanges
-                    .iter()
-                    .copied()
-                    .flat_map(|venue| {
-                        available_markets(venue)
-                            .iter()
-                            .copied()
-                            .filter(|market| self.selected_markets.contains(market))
-                            .map(move |market| (venue, market))
-                    })
-                    .collect();
-                if let Some(task) = self.sparklines.update(msg, selected) {
+                let selected = self.sparkline_targets();
+                let task = self.sparklines.update(msg, selected);
+                self.sync_visible_sparkline_scale();
+                if let Some(task) = task {
                     return Some(Action::Fetch(task.map(Message::Sparklines)));
                 }
             }
@@ -453,9 +455,143 @@ impl TickersTable {
             iced::time::every(Duration::from_millis(EXCHANGE_TOGGLE_DEBOUNCE_TICK_MS))
                 .map(|_| Message::DebounceExchangeFetchTick);
 
-        let sparklines_fetch = SparklineStore::subscription().map(Message::Sparklines);
+        let mut subs = vec![stats_fetch, debounce_tick];
+        if self.is_shown {
+            subs.push(SparklineStore::subscription().map(Message::Sparklines));
+        }
 
-        Subscription::batch([stats_fetch, debounce_tick, sparklines_fetch])
+        Subscription::batch(subs)
+    }
+
+    fn sparkline_targets(&self) -> Vec<(Venue, MarketKind)> {
+        self.selected_exchanges
+            .iter()
+            .copied()
+            .filter(|venue| !self.unavailable_exchanges.contains(venue))
+            .flat_map(|venue| {
+                available_markets(venue)
+                    .iter()
+                    .copied()
+                    .filter(|market| self.selected_markets.contains(market))
+                    .map(move |market| (venue, market))
+            })
+            .collect()
+    }
+
+    pub fn theme_updated(&mut self) {
+        self.sparklines.clear_bg_caches();
+        self.sparklines.clear_expanded_cache();
+    }
+
+    pub fn collapse_or_hide(&mut self) -> bool {
+        if self.expand_ticker_card.take().is_some() {
+            self.sparklines.clear_expanded_cache();
+            self.sync_visible_sparkline_scale();
+            true
+        } else if self.is_shown {
+            self.is_shown = false;
+            self.sparklines.clear_all_caches();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_visible_sparkline_scale(&mut self) {
+        if !self.is_shown {
+            return;
+        }
+
+        self.sparklines.sync_time_buckets();
+
+        let (new_max, window_tickers) = {
+            let (fav_rows, rest_rows) = self.filtered_rows(&self.search_query, None);
+            let fav_n = fav_rows.len();
+            let total_rows = fav_n + rest_rows.len();
+            let sep_block_height = self.separator_height(fav_n);
+            let now_secs = self.sparklines.now_secs();
+            let vcfg =
+                self.build_virtual_list_config(&fav_rows, &rest_rows, sep_block_height, now_secs);
+            let win = vcfg.window(self.scroll_offset.y, self.viewport_height, total_rows);
+
+            let row_at = |data_idx: usize| {
+                if data_idx < fav_n {
+                    fav_rows[data_idx]
+                } else {
+                    rest_rows[data_idx - fav_n]
+                }
+            };
+
+            let window_tickers = (win.first..win.last)
+                .filter_map(|idx| match vcfg.virtual_to_item(idx) {
+                    VirtualItemIndex::Row(data_idx) => Some(row_at(data_idx).ticker),
+                    VirtualItemIndex::Gap => None,
+                })
+                .collect::<Vec<_>>();
+
+            let max_rel_range = (win.visible_first..win.visible_last)
+                .filter_map(|idx| match vcfg.virtual_to_item(idx) {
+                    VirtualItemIndex::Row(data_idx) => self
+                        .sparklines
+                        .visible_slice(&row_at(data_idx).ticker, now_secs)
+                        .map(|s| s.rel_range),
+                    VirtualItemIndex::Gap => None,
+                })
+                .fold(0.0_f32, f32::max);
+
+            (max_rel_range, window_tickers)
+        };
+
+        self.sparklines.sync_visible_window(&window_tickers, new_max);
+    }
+
+    fn build_virtual_list_config(
+        &self,
+        fav_rows: &[&TickerRowData],
+        rest_rows: &[&TickerRowData],
+        sep_block_height: f32,
+        now_secs: u64,
+    ) -> VirtualListConfig {
+        let fav_n = fav_rows.len();
+        let gap = if self.show_favorites {
+            Some((fav_n, sep_block_height + CARD_SPACING))
+        } else {
+            None
+        };
+        let expanded = self.expand_ticker_card.and_then(|expanded_ticker| {
+            let data_idx = fav_rows
+                .iter()
+                .position(|r| r.ticker == expanded_ticker)
+                .or_else(|| {
+                    rest_rows
+                        .iter()
+                        .position(|r| r.ticker == expanded_ticker)
+                        .map(|i| fav_n + i)
+                })?;
+            let virt_idx = match gap {
+                Some((gap_idx, _)) if data_idx >= gap_idx => data_idx + 1,
+                _ => data_idx,
+            };
+            let has_sparkline = self
+                .sparklines
+                .visible_slice(&expanded_ticker, now_secs)
+                .is_some();
+            let body_h = EXPANDED_CARD_BODY_HEIGHT
+                + if has_sparkline {
+                    EXPANDED_CARD_SPARKLINE_EXTRA
+                } else {
+                    0.0
+                };
+            Some((virt_idx, body_h + CARD_SPACING))
+        });
+
+        VirtualListConfig {
+            row_height: TICKER_CARD_HEIGHT,
+            header_offset: self.header_offset(),
+            overscan: OVERSCAN_BUFFER as usize,
+            gap,
+            expanded,
+        }
     }
 
     pub fn is_metadata_loading(&self) -> bool {
@@ -572,10 +708,15 @@ impl TickersTable {
                 row.previous_stats = Some(row.stats);
                 row.stats = new_stats;
 
-                self.display_cache.insert(
-                    ticker,
-                    compute_display_data(&ticker, &row.stats, previous_price, precision),
-                );
+                let new_display =
+                    compute_display_data(&ticker, &row.stats, previous_price, precision);
+                let new_positive = new_display.card_color_alpha >= 0.0;
+                if let Some(old_display) = self.display_cache.insert(ticker, new_display)
+                    && (old_display.card_color_alpha >= 0.0) != new_positive
+                {
+                    self.sparklines
+                        .clear_ticker_cache(&ticker, self.expand_ticker_card == Some(ticker));
+                }
             } else {
                 let new_row = TickerRowData {
                     exchange: ticker.exchange,
@@ -622,48 +763,9 @@ impl TickersTable {
         let sort_and_filter = self.sort_and_filter_col(fav_n, rest_n);
 
         let sep_block_height = self.separator_height(fav_n);
-        let header_offset = self.header_offset();
-        let now_secs = sparklines::unix_now_secs();
-
-        let gap = if self.show_favorites {
-            Some((fav_n, sep_block_height + CARD_SPACING))
-        } else {
-            None
-        };
-        let expanded = self.expand_ticker_card.and_then(|expanded_ticker| {
-            let data_idx = fav_rows
-                .iter()
-                .position(|r| r.ticker == expanded_ticker)
-                .or_else(|| {
-                    rest_rows
-                        .iter()
-                        .position(|r| r.ticker == expanded_ticker)
-                        .map(|i| fav_n + i)
-                })?;
-            let virt_idx = match gap {
-                Some((gap_idx, _)) if data_idx >= gap_idx => data_idx + 1,
-                _ => data_idx,
-            };
-            let has_sparkline = self
-                .sparklines
-                .visible_slice(&expanded_ticker, now_secs)
-                .is_some();
-            let body_h = EXPANDED_CARD_BODY_HEIGHT
-                + if has_sparkline {
-                    EXPANDED_CARD_SPARKLINE_EXTRA
-                } else {
-                    0.0
-                };
-            Some((virt_idx, body_h + CARD_SPACING))
-        });
-
-        let virtual_list_cfg = VirtualListConfig {
-            row_height: TICKER_CARD_HEIGHT,
-            header_offset,
-            overscan: OVERSCAN_BUFFER as usize,
-            gap,
-            expanded,
-        };
+        let now_secs = self.sparklines.now_secs();
+        let virtual_list_cfg =
+            self.build_virtual_list_config(&fav_rows, &rest_rows, sep_block_height, now_secs);
         let total_rows = fav_n + rest_n;
         let win = virtual_list_cfg.window(self.scroll_offset.y, bounds.height, total_rows);
 
@@ -711,22 +813,6 @@ impl TickersTable {
     ) -> Element<'a, Message> {
         let fav_n = fav_rows.len();
 
-        let max_visible_rel_range = (win.visible_first..win.visible_last)
-            .filter_map(|idx| match vcfg.virtual_to_item(idx) {
-                VirtualItemIndex::Row(data_idx) => {
-                    let row_ref = if data_idx < fav_n {
-                        fav_rows[data_idx]
-                    } else {
-                        rest_rows[data_idx - fav_n]
-                    };
-                    self.sparklines
-                        .visible_slice(&row_ref.ticker, now_secs)
-                        .map(|s| s.rel_range)
-                }
-                VirtualItemIndex::Gap => None,
-            })
-            .fold(0.0_f32, f32::max);
-
         let mut cards = column![].spacing(CARD_SPACING);
         if win.top_space > 0.0 {
             cards = cards.push(
@@ -758,7 +844,7 @@ impl TickersTable {
                             display_data,
                             row_ref.is_favorited,
                             now_secs,
-                            max_visible_rel_range,
+                            self.sparklines.max_rel_range(),
                         ));
                     }
                 }
@@ -1106,6 +1192,25 @@ impl TickersTable {
         let matches_exchange =
             |row: &TickerRowData| self.selected_exchanges.contains(&row.exchange.venue());
 
+        if search_upper.is_empty() {
+            let mut fav_rows = Vec::new();
+            let mut rest_rows = Vec::new();
+            for row in &self.ticker_rows {
+                if excluded.is_some_and(|ex| ex.contains(&row.ticker))
+                    || !matches_market(row)
+                    || !matches_exchange(row)
+                {
+                    continue;
+                }
+                if self.show_favorites && row.is_favorited {
+                    fav_rows.push(row);
+                } else {
+                    rest_rows.push(row);
+                }
+            }
+            return (fav_rows, rest_rows);
+        }
+
         // Collect fav_rows with search ranks
         let mut fav_rows: Vec<_> = if self.show_favorites {
             self.ticker_rows
@@ -1167,31 +1272,30 @@ impl TickersTable {
         now_secs: u64,
         max_rel_range: f32,
     ) -> Element<'a, Message> {
-        let sparkline = self.sparklines.visible_slice(ticker, now_secs);
-
         if let Some(selected_ticker) = &self.expand_ticker_card {
             let selected_exchange = selected_ticker.exchange;
             if ticker == selected_ticker && exchange == selected_exchange {
-                container(Self::expanded_ticker_card(
+                let sparkline = self.sparklines.visible_slice(ticker, now_secs);
+                return container(self.expanded_ticker_card(
                     ticker,
                     display_data,
                     is_fav,
                     sparkline,
                 ))
                 .style(style::ticker_card)
-                .into()
-            } else {
-                Self::ticker_card(ticker, display_data, sparkline, max_rel_range)
+                .into();
             }
-        } else {
-            Self::ticker_card(ticker, display_data, sparkline, max_rel_range)
         }
+        let sparkline = self.sparklines.visible_slice(ticker, now_secs);
+        let bg_cache = self.sparklines.bg_cache(ticker);
+        Self::ticker_card(ticker, display_data, sparkline, bg_cache, max_rel_range)
     }
 
     fn ticker_card<'a>(
         ticker: &Ticker,
         display_data: &'a TickerDisplayData,
         sparkline: Option<SparklineSlice<'a>>,
+        bg_cache: Option<&'a iced::widget::canvas::Cache>,
         max_rel_range: f32,
     ) -> Element<'a, Message> {
         let color_column = container(column![])
@@ -1263,8 +1367,9 @@ impl TickersTable {
 
         let body_content: Element<'a, Message> = match sparkline {
             Some(slice) => {
-                let sparkline_bg = sparklines::canvas_bg(
+                let sparkline_bg = SparklineStore::canvas_bg(
                     slice,
+                    bg_cache,
                     max_rel_range,
                     display_data.card_color_alpha >= 0.0,
                 );
@@ -1297,6 +1402,7 @@ impl TickersTable {
     }
 
     fn expanded_ticker_card<'a>(
+        &'a self,
         ticker: &Ticker,
         display_data: &'a TickerDisplayData,
         is_fav: bool,
@@ -1351,10 +1457,10 @@ impl TickersTable {
             };
 
         if let Some(slice) = sparkline {
-            content = content.push(sparklines::canvas_expanded(
-                slice,
-                display_data.card_color_alpha >= 0.0,
-            ));
+            content = content.push(
+                self.sparklines
+                    .canvas_expanded(slice, display_data.card_color_alpha >= 0.0),
+            );
         }
 
         container(

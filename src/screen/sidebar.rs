@@ -214,17 +214,11 @@ impl Sidebar {
     }
 
     pub fn hide_tickers_table(&mut self) -> bool {
-        let table = &mut self.tickers_table;
+        self.tickers_table.collapse_or_hide()
+    }
 
-        if table.expand_ticker_card.is_some() {
-            table.expand_ticker_card = None;
-            return true;
-        } else if table.is_shown {
-            table.is_shown = false;
-            return true;
-        }
-
-        false
+    pub fn theme_updated(&mut self) {
+        self.tickers_table.theme_updated();
     }
 
     pub fn is_menu_active(&self, menu: sidebar::Menu) -> bool {
