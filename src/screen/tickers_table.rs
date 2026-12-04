@@ -1,15 +1,29 @@
-use super::sparklines::{self, SparklineSlice, SparklineStore};
+mod fetch;
+mod layout;
+mod sparklines;
+
+use self::fetch::{
+    ACTIVE_UPDATE_INTERVAL, EXCHANGE_TOGGLE_DEBOUNCE_TICK_MS, INACTIVE_UPDATE_INTERVAL, VenueFeeds,
+    VenueStatus, available_markets,
+};
+use self::layout::{
+    CARD_SPACING, CONTENT_SPACING, EXCHANGE_FILTER_SPACING, ListLayout, OVERSCAN_BUFFER,
+    SORT_AND_FILTER_HEIGHT, SORT_FILTER_BTN_HEIGHT, SORT_FILTER_SPACING,
+    SORT_FILTER_SUMMARY_HEIGHT, TICKER_CARD_BODY_HEIGHT, TOP_BAR_HEIGHT, VirtualItemIndex,
+    VirtualListConfig, VirtualWindow,
+};
+use self::sparklines::{SparklineSlice, SparklineStore};
 use crate::{
     modal::pane::mini_tickers_list::RowSelection,
     style::{self, Icon, icon_text},
     widget::tooltip_with_delay,
 };
 use data::{
-    InternalError, MarketMetadata, MetadataSource,
+    MarketMetadata, MetadataSource,
     layout::pane::ContentKind,
     tickers_table::{
-        PriceChange, Settings, SortOptions, TickerDisplayData, TickerRowData, calc_search_rank,
-        compare_ticker_rows_by_sort, compute_display_data, market_suffix,
+        FilteredRows, Preferences, PriceChange, Settings, SortOptions, TickerDisplayData,
+        TickerRows, market_suffix,
     },
 };
 use exchange::{
@@ -26,70 +40,12 @@ use iced::{
         space, stack, text, text_input,
     },
 };
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
-
-/// How often to refresh stats while the ticker table is visible (seconds).
-const ACTIVE_UPDATE_INTERVAL: u64 = 13;
-
-/// How often to refresh stats while the ticker table is hidden (seconds).
-const INACTIVE_UPDATE_INTERVAL: u64 = 300;
-
-/// Wait this long after exchange toggles before firing one merged stats fetch (milliseconds).
-const EXCHANGE_TOGGLE_DEBOUNCE_MS: u64 = 1_000;
-
-/// Internal tick for debounce checks and loading-dot animation updates (milliseconds).
-const EXCHANGE_TOGGLE_DEBOUNCE_TICK_MS: u64 = 200;
-
-/// Number of extra cards to render for visibility during scrolling
-const OVERSCAN_BUFFER: isize = 3;
-const CARD_SPACING: f32 = 4.0;
-const TICKER_CARD_BODY_HEIGHT: f32 = 56.0;
-const TICKER_CARD_HEIGHT: f32 = TICKER_CARD_BODY_HEIGHT + CARD_SPACING;
-
-const EXPANDED_CARD_BODY_HEIGHT: f32 = 260.0;
-const EXPANDED_CARD_SPARKLINE_EXTRA: f32 = 92.0;
-
-const FAVORITES_SEPARATOR_HEIGHT: f32 = 12.0;
-const FAVORITES_EMPTY_HINT_HEIGHT: f32 = 32.0;
-
-const CONTENT_SPACING: f32 = 8.0;
-const TOP_BAR_HEIGHT: f32 = 32.0;
-const SORT_FILTER_SPACING: f32 = 8.0;
-const SORT_FILTER_BTN_HEIGHT: f32 = 28.0;
-const EXCHANGE_FILTER_SPACING: f32 = 4.0;
-const SORT_FILTER_SUMMARY_HEIGHT: f32 = 34.0;
-
-const fn sort_and_filter_height() -> f32 {
-    let venue_count = Venue::ALL.len() as f32;
-    let exchange_filters_h =
-        venue_count * SORT_FILTER_BTN_HEIGHT + (venue_count - 1.0) * EXCHANGE_FILTER_SPACING;
-    // 2 thick rules (2px), 3 thin rules (1px), sort row, market row, exchange filters, summary
-    let rules_h = 2.0 * 2.0 + 3.0 * 1.0;
-    let rows_h = SORT_FILTER_BTN_HEIGHT * 2.0 + exchange_filters_h + SORT_FILTER_SUMMARY_HEIGHT;
-    // 9 children => 8 gaps of SORT_FILTER_SPACING
-    rules_h + rows_h + 8.0 * SORT_FILTER_SPACING
-}
-
-const SORT_AND_FILTER_HEIGHT: f32 = sort_and_filter_height();
+use rustc_hash::FxHashSet;
+use std::{collections::HashMap, time::Duration};
 
 const COMPACT_ROW_HEIGHT: f32 = 28.0;
-const DEFAULT_VIEWPORT_HEIGHT: f32 = 800.0;
 
 const EXCHANGE_UNAVAILABLE_TOOLTIP: &str = "Metadata unavailable.\nCheck logs for details.";
-
-fn available_markets(venue: Venue) -> &'static [MarketKind] {
-    match venue {
-        Venue::Binance | Venue::Bybit | Venue::Okex => &MarketKind::ALL,
-        Venue::Hyperliquid => &[MarketKind::Spot, MarketKind::LinearPerps],
-        // Skip metadata fetch for Mexc spot as it requires protobuf for websocket
-        // TODO: include after protobuf implementation and Mexc spot markets ready to stream
-        Venue::Mexc => &[MarketKind::LinearPerps, MarketKind::InversePerps],
-    }
-}
 
 pub enum Action {
     TickerSelected(TickerInfo, Option<ContentKind>),
@@ -113,11 +69,9 @@ pub enum Message {
     ToggleTable,
     ToggleFavorites,
     FetchStats,
-    /// Metadata for a venue, tagged with its origin. A fresh network result
-    /// is always applied; a cache seed carries the venue's on-disk freshness
-    /// stamp and is applied only if nothing newer has landed. A stale seed is
-    /// served immediately; the queued background refresh replaces it when it
-    /// lands.
+    /// Venue metadata tagged with its origin. Network results always apply;
+    /// cache seeds carry an on-disk freshness stamp and apply only if nothing
+    /// newer has landed (stale seeds serve immediately until refreshed).
     UpdateMetadata(Venue, HashMap<Ticker, Option<TickerInfo>>, MetadataSource),
     UpdateStats(Venue, HashMap<Ticker, TickerStats>),
     RetryMetadataFetch(Venue),
@@ -127,26 +81,13 @@ pub enum Message {
 }
 
 pub struct TickersTable {
-    pub metadata: MarketMetadata,
-    ticker_rows: Vec<TickerRowData>,
-    pub favorited_tickers: FxHashSet<Ticker>,
-    display_cache: FxHashMap<Ticker, TickerDisplayData>,
-    pub expand_ticker_card: Option<Ticker>,
-    scroll_offset: AbsoluteOffset,
-    viewport_height: f32,
-    pub is_shown: bool,
-    unavailable_exchanges: FxHashSet<Venue>,
-    selected_exchanges: FxHashSet<Venue>,
-    selected_markets: FxHashSet<MarketKind>,
+    feeds: VenueFeeds,
+    rows: TickerRows,
+    preferences: Preferences,
+    layout: ListLayout,
+    is_shown: bool,
     search_query: String,
-    selected_sort_option: SortOptions,
-    show_favorites: bool,
-    show_sort_options: bool,
-    row_index: FxHashMap<Ticker, usize>,
-    metadata_fetch_state: MetadataFetchState,
-    stats_fetch_state: StatsFetchState,
     sparklines: SparklineStore,
-    handles: AdapterHandles,
 }
 
 impl TickersTable {
@@ -161,135 +102,104 @@ impl TickersTable {
     pub fn new_with_settings(
         settings: &Settings,
         handles: AdapterHandles,
-        mut metadata: MarketMetadata,
+        metadata: MarketMetadata,
         api_http: reqwest::Client,
     ) -> (Self, Task<Message>) {
-        let selected_exchanges = settings.selected_exchanges.to_vec();
-
-        let mut startup_tasks = selected_exchanges
-            .iter()
-            .map(|venue: &Venue| {
-                metadata.begin_fetch(*venue);
-                fetch_metadata_task_with_cache(&handles, &metadata, *venue)
-            })
-            .collect::<Vec<_>>();
+        let mut feeds = VenueFeeds::new(handles, metadata);
+        let mut startup_tasks =
+            feeds.start_metadata_fetches(settings.selected_exchanges.iter().copied());
 
         let mut table = Self {
-            metadata,
-            ticker_rows: Vec::new(),
-            display_cache: FxHashMap::default(),
-            favorited_tickers: settings.favorited_tickers.iter().cloned().collect(),
+            feeds,
+            rows: TickerRows::default(),
+            preferences: Preferences::from(settings),
+            layout: ListLayout::default(),
             search_query: String::new(),
-            show_sort_options: false,
-            selected_sort_option: settings.selected_sort_option,
-            expand_ticker_card: None,
-            scroll_offset: AbsoluteOffset::default(),
-            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             is_shown: false,
-            unavailable_exchanges: FxHashSet::default(),
-            selected_exchanges: settings.selected_exchanges.iter().cloned().collect(),
-            selected_markets: settings.selected_markets.iter().cloned().collect(),
-            show_favorites: settings.show_favorites,
-            row_index: FxHashMap::default(),
-            metadata_fetch_state: MetadataFetchState::default(),
-            stats_fetch_state: StatsFetchState::default(),
             sparklines: SparklineStore::new(api_http),
-            handles,
         };
 
-        let targets = table.sparkline_targets();
-        if let Some(task) = table.sparklines.fetch_stale(targets) {
-            startup_tasks.push(task.map(Message::Sparklines));
+        if let Some(task) = table.fetch_stale_sparklines() {
+            startup_tasks.push(task);
         }
 
         (table, Task::batch(startup_tasks))
     }
 
+    pub fn is_shown(&self) -> bool {
+        self.is_shown
+    }
+
+    pub fn metadata(&self) -> &MarketMetadata {
+        self.feeds.metadata()
+    }
+
+    pub fn metadata_mut(&mut self) -> &mut MarketMetadata {
+        self.feeds.metadata_mut()
+    }
+
     pub fn settings(&self) -> Settings {
-        Settings {
-            favorited_tickers: self.favorited_tickers.iter().copied().collect(),
-            show_favorites: self.show_favorites,
-            selected_sort_option: self.selected_sort_option,
-            selected_exchanges: self.selected_exchanges.iter().cloned().collect(),
-            selected_markets: self.selected_markets.iter().cloned().collect(),
-        }
+        self.preferences.to_settings()
     }
 
     pub fn update(&mut self, message: Message) -> Option<Action> {
+        let action = self.apply(message);
+        self.sync_visible_sparkline_scale();
+        action
+    }
+
+    fn apply(&mut self, message: Message) -> Option<Action> {
         match message {
             Message::UpdateSearchQuery(query) => {
                 self.search_query = query.to_uppercase();
-                self.sync_visible_sparkline_scale();
             }
             Message::ChangeSortOption(option) => {
-                self.change_sort_option(option);
-                self.sync_visible_sparkline_scale();
+                self.preferences.cycle_sort(option);
+                self.rows.sort(self.preferences.sort());
             }
             Message::ShowSortingOptions => {
-                self.show_sort_options = !self.show_sort_options;
-                self.sync_visible_sparkline_scale();
+                self.layout.toggle_sort_options();
             }
             Message::ExpandTickerCard(is_ticker) => {
-                if self.expand_ticker_card != is_ticker {
-                    self.expand_ticker_card = is_ticker;
+                if self.layout.expand(is_ticker) {
                     self.sparklines.clear_expanded_cache();
-                    self.sync_visible_sparkline_scale();
                 }
             }
             Message::FavoriteTicker(ticker) => {
-                self.favorite_ticker(ticker);
-                self.sync_visible_sparkline_scale();
+                if self.rows.contains(&ticker) {
+                    self.preferences.toggle_favorite(ticker);
+                }
             }
             Message::Scrolled(viewport) => {
-                self.scroll_offset = viewport.absolute_offset();
-                self.viewport_height = viewport.bounds().height;
-                self.sync_visible_sparkline_scale();
+                self.layout.scrolled(viewport);
             }
             Message::ToggleMarketFilter(market) => {
-                if self.selected_markets.contains(&market) {
-                    self.selected_markets.remove(&market);
-                    self.sync_visible_sparkline_scale();
-                } else {
-                    self.selected_markets.insert(market);
-                    self.sync_visible_sparkline_scale();
-                    let targets = self.sparkline_targets();
-                    if let Some(task) = self.sparklines.fetch_stale(targets) {
-                        return Some(Action::Fetch(task.map(Message::Sparklines)));
-                    }
+                if self.preferences.toggle_market(market)
+                    && let Some(task) = self.fetch_stale_sparklines()
+                {
+                    return Some(Action::Fetch(task));
                 }
             }
             Message::ToggleExchangeFilter(exch) => {
-                if self.unavailable_exchanges.contains(&exch) {
+                if !self.feeds.is_available(exch) {
                     return None;
                 }
 
-                let was_selected = self.selected_exchanges.contains(&exch);
+                let was_selected = self.preferences.is_exchange_selected(&exch);
 
                 if was_selected {
-                    self.selected_exchanges.remove(&exch);
-                    self.stats_fetch_state.on_exchange_disabled(exch);
-                    self.sync_visible_sparkline_scale();
+                    self.preferences.deselect_exchange(exch);
+                    self.feeds.exchange_disabled(exch);
                 } else {
-                    self.selected_exchanges.insert(exch);
-                    self.sync_visible_sparkline_scale();
+                    self.preferences.select_exchange(exch);
 
                     let mut tasks = Vec::new();
-                    let targets = self.sparkline_targets();
-                    if let Some(task) = self.sparklines.fetch_stale(targets) {
-                        tasks.push(task.map(Message::Sparklines));
+                    if let Some(task) = self.fetch_stale_sparklines() {
+                        tasks.push(task);
                     }
 
-                    if self.metadata.needs_fetch(exch) {
-                        if self.metadata.begin_fetch(exch) {
-                            tasks.push(fetch_metadata_task_with_cache(
-                                &self.handles,
-                                &self.metadata,
-                                exch,
-                            ));
-                        }
-                    } else {
-                        self.stats_fetch_state
-                            .on_exchange_enabled(exch, Instant::now());
+                    if let Some(task) = self.feeds.fetch_metadata_if_needed(exch) {
+                        tasks.push(task);
                     }
 
                     if !tasks.is_empty() {
@@ -298,26 +208,27 @@ impl TickersTable {
                 }
             }
             Message::DebounceExchangeFetchTick => {
-                self.metadata_fetch_state
-                    .tick_loading_phase(self.metadata.any_in_flight());
-                self.stats_fetch_state.tick_loading_phase();
+                self.feeds.tick_loading();
 
-                if !self.stats_fetch_state.debounce_is_ready(Instant::now()) {
+                if !self.feeds.debounce_ready_take() {
                     return None;
                 }
-
-                self.stats_fetch_state.clear_debounce();
 
                 if let Some(task) = self.selected_stats_fetch_task() {
                     return Some(Action::Fetch(task));
                 }
             }
             Message::ToggleFavorites => {
-                self.show_favorites = !self.show_favorites;
-                self.sync_visible_sparkline_scale();
+                self.preferences.toggle_show_favorites();
             }
             Message::TickerSelected(ticker, content) => {
-                let ticker_info = self.metadata.tickers().get(&ticker).cloned().flatten();
+                let ticker_info = self
+                    .feeds
+                    .metadata()
+                    .tickers()
+                    .get(&ticker)
+                    .cloned()
+                    .flatten();
 
                 if let Some(ticker_info) = ticker_info {
                     return Some(Action::TickerSelected(ticker_info, content));
@@ -332,27 +243,12 @@ impl TickersTable {
                 self.is_shown = !self.is_shown;
 
                 if self.is_shown {
-                    self.display_cache.clear();
-                    for row in self.ticker_rows.iter_mut() {
-                        row.previous_stats = None;
-                        let precision = self
-                            .metadata
-                            .tickers()
-                            .get(&row.ticker)
-                            .and_then(|info| info.as_ref().map(|ti| ti.min_ticksize));
-                        self.display_cache.insert(
-                            row.ticker,
-                            compute_display_data(&row.ticker, &row.stats, None, precision),
-                        );
-                    }
+                    self.rows.reset_price_flash(self.feeds.metadata());
 
-                    self.sync_visible_sparkline_scale();
-
-                    let targets = self.sparkline_targets();
-                    if let Some(task) = self.sparklines.fetch_stale(targets) {
+                    if let Some(task) = self.fetch_stale_sparklines() {
                         return Some(Action::Fetch(Task::batch([
                             iced::widget::operation::focus("full_ticker_search_box"),
-                            task.map(Message::Sparklines),
+                            task,
                         ])));
                     }
 
@@ -367,51 +263,42 @@ impl TickersTable {
                 }
             }
             Message::RetryMetadataFetch(venue) => {
-                if self.unavailable_exchanges.contains(&venue) && self.metadata.begin_fetch(venue) {
-                    self.selected_exchanges.insert(venue);
-                    return Some(Action::Fetch(fetch_metadata_task(&self.handles, venue)));
+                if let Some(task) = self.feeds.retry(venue) {
+                    self.preferences.select_exchange(venue);
+                    return Some(Action::Fetch(task));
                 }
             }
             Message::UpdateStats(venue, stats) => {
-                let can_sort = self.stats_fetch_state.complete_venue(venue);
-                self.update_ticker_rows(venue, stats);
+                let can_sort = self.feeds.complete_stats(venue);
+                for ticker in self.rows.ingest(venue, stats, self.feeds.metadata()) {
+                    self.sparklines
+                        .clear_ticker_cache(&ticker, self.layout.expanded() == Some(ticker));
+                }
 
                 if can_sort {
-                    self.sort_ticker_rows();
+                    self.rows.sort(self.preferences.sort());
                 }
-                self.sync_visible_sparkline_scale();
             }
             Message::StatsFetchFailed(venue, err) => {
-                let can_sort = self.stats_fetch_state.complete_venue(venue);
+                let can_sort = self.feeds.complete_stats(venue);
 
                 if can_sort {
-                    self.sort_ticker_rows();
+                    self.rows.sort(self.preferences.sort());
                 }
 
                 return Some(Action::ErrorOccurred(err));
             }
             Message::UpdateMetadata(venue, info, source) => {
-                self.metadata.ingest(venue, &info, source);
+                self.feeds.ingest_metadata(venue, &info, source);
 
-                if !matches!(
-                    source,
-                    MetadataSource::Cached {
-                        refresh_pending: true,
-                        ..
-                    }
-                ) {
-                    self.complete_metadata_fetch(venue);
-                }
-
-                if self.selected_exchanges.contains(&venue) {
+                if self.preferences.is_exchange_selected(&venue) {
                     let venues = std::iter::once(venue).collect::<FxHashSet<_>>();
                     let mut tasks = Vec::new();
-                    if let Some(task) = self.build_stats_fetch_task(venues) {
+                    if let Some(task) = self.feeds.stats_task(venues) {
                         tasks.push(task);
                     }
-                    let targets = self.sparkline_targets();
-                    if let Some(task) = self.sparklines.fetch_stale(targets) {
-                        tasks.push(task.map(Message::Sparklines));
+                    if let Some(task) = self.fetch_stale_sparklines() {
+                        tasks.push(task);
                     }
                     if !tasks.is_empty() {
                         return Some(Action::Fetch(Task::batch(tasks)));
@@ -419,23 +306,13 @@ impl TickersTable {
                 }
             }
             Message::MetadataFetchFailed(venue, err) => {
-                self.metadata.complete_fetch(venue);
-
-                if self.metadata.usable_entries_for(venue).is_empty() {
-                    self.unavailable_exchanges.insert(venue);
-                    self.stats_fetch_state.on_exchange_disabled(venue);
+                if self.feeds.metadata_failed(venue, &err) {
                     return Some(Action::ErrorOccurred(err));
                 }
-
-                log::warn!(
-                    "Ticker metadata refresh failed for {venue:?}, continuing with cached data: {err}"
-                );
             }
             Message::Sparklines(msg) => {
                 let selected = self.sparkline_targets();
-                let task = self.sparklines.update(msg, selected);
-                self.sync_visible_sparkline_scale();
-                if let Some(task) = task {
+                if let Some(task) = self.sparklines.update(msg, selected) {
                     return Some(Action::Fetch(task.map(Message::Sparklines)));
                 }
             }
@@ -463,19 +340,31 @@ impl TickersTable {
         Subscription::batch(subs)
     }
 
-    fn sparkline_targets(&self) -> Vec<(Venue, MarketKind)> {
-        self.selected_exchanges
+    fn active_venues(&self) -> impl Iterator<Item = Venue> + '_ {
+        self.preferences
+            .selected_exchanges()
             .iter()
             .copied()
-            .filter(|venue| !self.unavailable_exchanges.contains(venue))
+            .filter(|venue| self.feeds.is_available(*venue))
+    }
+
+    fn sparkline_targets(&self) -> Vec<(Venue, MarketKind)> {
+        self.active_venues()
             .flat_map(|venue| {
                 available_markets(venue)
                     .iter()
                     .copied()
-                    .filter(|market| self.selected_markets.contains(market))
+                    .filter(|market| self.preferences.is_market_selected(market))
                     .map(move |market| (venue, market))
             })
             .collect()
+    }
+
+    fn fetch_stale_sparklines(&mut self) -> Option<Task<Message>> {
+        let targets = self.sparkline_targets();
+        self.sparklines
+            .fetch_stale(targets)
+            .map(|task| task.map(Message::Sparklines))
     }
 
     pub fn theme_updated(&mut self) {
@@ -484,7 +373,7 @@ impl TickersTable {
     }
 
     pub fn collapse_or_hide(&mut self) -> bool {
-        if self.expand_ticker_card.take().is_some() {
+        if self.layout.collapse() {
             self.sparklines.clear_expanded_cache();
             self.sync_visible_sparkline_scale();
             true
@@ -505,26 +394,24 @@ impl TickersTable {
         self.sparklines.sync_time_buckets();
 
         let (new_max, window_tickers) = {
-            let (fav_rows, rest_rows) = self.filtered_rows(&self.search_query, None);
-            let fav_n = fav_rows.len();
-            let total_rows = fav_n + rest_rows.len();
-            let sep_block_height = self.separator_height(fav_n);
+            let filtered = self
+                .preferences
+                .filter_rows(&self.rows, &self.search_query, None);
             let now_secs = self.sparklines.now_secs();
             let vcfg =
-                self.build_virtual_list_config(&fav_rows, &rest_rows, sep_block_height, now_secs);
-            let win = vcfg.window(self.scroll_offset.y, self.viewport_height, total_rows);
-
-            let row_at = |data_idx: usize| {
-                if data_idx < fav_n {
-                    fav_rows[data_idx]
-                } else {
-                    rest_rows[data_idx - fav_n]
-                }
-            };
+                self.layout
+                    .virtual_list(&filtered, self.preferences.show_favorites(), |ticker| {
+                        self.sparklines.visible_slice(ticker, now_secs).is_some()
+                    });
+            let win = vcfg.window(
+                self.layout.scroll_y(),
+                self.layout.viewport_height(),
+                filtered.len(),
+            );
 
             let window_tickers = (win.first..win.last)
                 .filter_map(|idx| match vcfg.virtual_to_item(idx) {
-                    VirtualItemIndex::Row(data_idx) => Some(row_at(data_idx).ticker),
+                    VirtualItemIndex::Row(data_idx) => Some(filtered.get(data_idx).ticker),
                     VirtualItemIndex::Gap => None,
                 })
                 .collect::<Vec<_>>();
@@ -533,7 +420,7 @@ impl TickersTable {
                 .filter_map(|idx| match vcfg.virtual_to_item(idx) {
                     VirtualItemIndex::Row(data_idx) => self
                         .sparklines
-                        .visible_slice(&row_at(data_idx).ticker, now_secs)
+                        .visible_slice(&filtered.get(data_idx).ticker, now_secs)
                         .map(|s| s.rel_range),
                     VirtualItemIndex::Gap => None,
                 })
@@ -542,238 +429,72 @@ impl TickersTable {
             (max_rel_range, window_tickers)
         };
 
-        self.sparklines.sync_visible_window(&window_tickers, new_max);
-    }
-
-    fn build_virtual_list_config(
-        &self,
-        fav_rows: &[&TickerRowData],
-        rest_rows: &[&TickerRowData],
-        sep_block_height: f32,
-        now_secs: u64,
-    ) -> VirtualListConfig {
-        let fav_n = fav_rows.len();
-        let gap = if self.show_favorites {
-            Some((fav_n, sep_block_height + CARD_SPACING))
-        } else {
-            None
-        };
-        let expanded = self.expand_ticker_card.and_then(|expanded_ticker| {
-            let data_idx = fav_rows
-                .iter()
-                .position(|r| r.ticker == expanded_ticker)
-                .or_else(|| {
-                    rest_rows
-                        .iter()
-                        .position(|r| r.ticker == expanded_ticker)
-                        .map(|i| fav_n + i)
-                })?;
-            let virt_idx = match gap {
-                Some((gap_idx, _)) if data_idx >= gap_idx => data_idx + 1,
-                _ => data_idx,
-            };
-            let has_sparkline = self
-                .sparklines
-                .visible_slice(&expanded_ticker, now_secs)
-                .is_some();
-            let body_h = EXPANDED_CARD_BODY_HEIGHT
-                + if has_sparkline {
-                    EXPANDED_CARD_SPARKLINE_EXTRA
-                } else {
-                    0.0
-                };
-            Some((virt_idx, body_h + CARD_SPACING))
-        });
-
-        VirtualListConfig {
-            row_height: TICKER_CARD_HEIGHT,
-            header_offset: self.header_offset(),
-            overscan: OVERSCAN_BUFFER as usize,
-            gap,
-            expanded,
-        }
+        self.sparklines
+            .sync_visible_window(&window_tickers, new_max);
     }
 
     pub fn is_metadata_loading(&self) -> bool {
-        self.metadata.any_in_flight()
+        self.feeds.metadata().any_in_flight()
     }
 
     /// The most recent metadata freshness stamp across the selected venues.
     pub fn last_metadata_update(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.metadata.latest_update_for(&self.selected_exchanges)
+        self.feeds
+            .metadata()
+            .latest_update_for(self.preferences.selected_exchanges())
     }
 
     /// Refetch metadata for all selected venues now, bypassing the cache.
     /// Venues already being fetched are skipped; results merge in and stamp
     /// freshness, so the on-disk cache is refreshed on shutdown.
     pub fn force_refresh_metadata(&mut self) -> Option<Task<Message>> {
-        let tasks = self
-            .selected_exchanges
-            .iter()
-            .copied()
-            .filter(|venue| self.metadata.begin_fetch(*venue))
-            .map(|venue| fetch_metadata_task(&self.handles, venue))
-            .collect::<Vec<_>>();
-
-        (!tasks.is_empty()).then(|| Task::batch(tasks))
-    }
-
-    fn complete_metadata_fetch(&mut self, venue: Venue) {
-        self.metadata.complete_fetch(venue);
-        self.unavailable_exchanges.remove(&venue);
+        self.feeds
+            .force_refresh(self.preferences.selected_exchanges())
     }
 
     fn selected_stats_fetch_task(&mut self) -> Option<Task<Message>> {
+        let active: FxHashSet<Venue> = self.active_venues().collect();
         let selected_venues = self
-            .metadata
+            .feeds
+            .metadata()
             .tickers()
             .keys()
             .map(|t| t.exchange.venue())
-            .filter(|venue| {
-                self.selected_exchanges.contains(venue)
-                    && !self.unavailable_exchanges.contains(venue)
-            })
+            .filter(|venue| active.contains(venue))
             .collect::<FxHashSet<_>>();
 
-        self.build_stats_fetch_task(selected_venues)
-    }
-
-    fn build_stats_fetch_task(&mut self, venues: FxHashSet<Venue>) -> Option<Task<Message>> {
-        if venues.is_empty() {
-            return None;
-        }
-
-        let now = Instant::now();
-        let min_interval = Duration::from_secs(ACTIVE_UPDATE_INTERVAL);
-
-        let scheduled = self
-            .stats_fetch_state
-            .schedule_venues(venues, now, min_interval);
-
-        if scheduled.is_empty() {
-            return None;
-        }
-
-        let fetch_tasks = scheduled
-            .into_iter()
-            .map(|venue| fetch_ticker_stats_task(&self.handles, venue, self.metadata.tickers()))
-            .collect::<Vec<Task<Message>>>();
-
-        Some(Task::batch(fetch_tasks))
-    }
-
-    fn change_sort_option(&mut self, option: SortOptions) {
-        if self.selected_sort_option == option {
-            self.selected_sort_option = match self.selected_sort_option {
-                SortOptions::VolumeDesc => SortOptions::VolumeAsc,
-                SortOptions::VolumeAsc => SortOptions::VolumeDesc,
-                SortOptions::ChangeDesc => SortOptions::ChangeAsc,
-                SortOptions::ChangeAsc => SortOptions::ChangeDesc,
-            };
-        } else {
-            self.selected_sort_option = option;
-        }
-
-        self.sort_ticker_rows();
-    }
-
-    fn favorite_ticker(&mut self, ticker: Ticker) {
-        if let Some(&idx) = self.row_index.get(&ticker) {
-            let row = &mut self.ticker_rows[idx];
-            row.is_favorited = !row.is_favorited;
-
-            if row.is_favorited {
-                self.favorited_tickers.insert(ticker);
-            } else {
-                self.favorited_tickers.remove(&ticker);
-            }
-        }
-    }
-
-    fn update_ticker_rows(&mut self, venue: Venue, stats: HashMap<Ticker, TickerStats>) {
-        let iter = stats.into_iter().filter(|(t, _)| {
-            self.metadata.tickers().contains_key(t) && t.exchange.venue() == venue
-        });
-
-        for (ticker, new_stats) in iter {
-            let precision = self
-                .metadata
-                .tickers()
-                .get(&ticker)
-                .and_then(|info| info.as_ref().map(|ti| ti.min_ticksize));
-
-            if let Some(&idx) = self.row_index.get(&ticker) {
-                let row = &mut self.ticker_rows[idx];
-                let previous_price = Some(row.stats.mark_price);
-                row.previous_stats = Some(row.stats);
-                row.stats = new_stats;
-
-                let new_display =
-                    compute_display_data(&ticker, &row.stats, previous_price, precision);
-                let new_positive = new_display.card_color_alpha >= 0.0;
-                if let Some(old_display) = self.display_cache.insert(ticker, new_display)
-                    && (old_display.card_color_alpha >= 0.0) != new_positive
-                {
-                    self.sparklines
-                        .clear_ticker_cache(&ticker, self.expand_ticker_card == Some(ticker));
-                }
-            } else {
-                let new_row = TickerRowData {
-                    exchange: ticker.exchange,
-                    ticker,
-                    stats: new_stats,
-                    previous_stats: None,
-                    is_favorited: self.favorited_tickers.contains(&ticker),
-                };
-                self.ticker_rows.push(new_row);
-                let idx = self.ticker_rows.len() - 1;
-                self.row_index.insert(ticker, idx);
-
-                self.display_cache.insert(
-                    ticker,
-                    compute_display_data(&ticker, &self.ticker_rows[idx].stats, None, precision),
-                );
-            }
-        }
-    }
-
-    fn sort_ticker_rows(&mut self) {
-        self.ticker_rows
-            .sort_unstable_by(|a, b| compare_ticker_rows_by_sort(a, b, self.selected_sort_option));
-        self.rebuild_index();
-    }
-
-    fn rebuild_index(&mut self) {
-        self.row_index.clear();
-        for (i, row) in self.ticker_rows.iter().enumerate() {
-            self.row_index.insert(row.ticker, i);
-        }
+        self.feeds.stats_task(selected_venues)
     }
 }
 
 impl TickersTable {
     /// Full table view with search, sorting, and filtering options.
     pub fn view(&self, bounds: Size) -> Element<'_, Message> {
-        let (fav_rows, rest_rows) = self.filtered_rows(&self.search_query, None);
-        let fav_n = fav_rows.len();
-        let rest_n = rest_rows.len();
-        let has_any_favorites = !self.favorited_tickers.is_empty();
+        let filtered = self
+            .preferences
+            .filter_rows(&self.rows, &self.search_query, None);
+        let fav_n = filtered.favorites_len();
+        let total_rows = filtered.len();
+        let has_any_favorites = self.preferences.has_favorites();
 
         let top_bar = self.top_bar();
-        let sort_and_filter = self.sort_and_filter_col(fav_n, rest_n);
+        let sort_and_filter = self.sort_and_filter_col(total_rows);
 
-        let sep_block_height = self.separator_height(fav_n);
+        let sep_block_height = self
+            .layout
+            .separator_height(self.preferences.show_favorites(), fav_n);
         let now_secs = self.sparklines.now_secs();
         let virtual_list_cfg =
-            self.build_virtual_list_config(&fav_rows, &rest_rows, sep_block_height, now_secs);
-        let total_rows = fav_n + rest_n;
-        let win = virtual_list_cfg.window(self.scroll_offset.y, bounds.height, total_rows);
+            self.layout
+                .virtual_list(&filtered, self.preferences.show_favorites(), |ticker| {
+                    self.sparklines.visible_slice(ticker, now_secs).is_some()
+                });
+        let win = virtual_list_cfg.window(self.layout.scroll_y(), bounds.height, total_rows);
 
         let list = self.virtual_list(
             &virtual_list_cfg,
             win,
-            &fav_rows,
-            &rest_rows,
+            &filtered,
             sep_block_height,
             has_any_favorites,
             now_secs,
@@ -784,7 +505,7 @@ impl TickersTable {
             .padding(padding::right(8))
             .width(Length::Fill);
 
-        if self.show_sort_options {
+        if self.layout.show_sort_options() {
             content = content.push(sort_and_filter);
         }
         content = content.push(list);
@@ -800,18 +521,16 @@ impl TickersTable {
         .into()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn virtual_list<'a>(
         &'a self,
         vcfg: &VirtualListConfig,
         win: VirtualWindow,
-        fav_rows: &[&'a TickerRowData],
-        rest_rows: &[&'a TickerRowData],
+        filtered: &FilteredRows<'a>,
         sep_block_height: f32,
         has_any_favorites: bool,
         now_secs: u64,
     ) -> Element<'a, Message> {
-        let fav_n = fav_rows.len();
+        let fav_n = filtered.favorites_len();
 
         let mut cards = column![].spacing(CARD_SPACING);
         if win.top_space > 0.0 {
@@ -832,17 +551,11 @@ impl TickersTable {
                     ));
                 }
                 VirtualItemIndex::Row(data_idx) => {
-                    let row_ref = if data_idx < fav_n {
-                        fav_rows[data_idx]
-                    } else {
-                        rest_rows[data_idx - fav_n]
-                    };
-                    if let Some(display_data) = self.display_cache.get(&row_ref.ticker) {
+                    let row_ref = filtered.get(data_idx);
+                    if let Some(display_data) = self.rows.display(&row_ref.ticker) {
                         cards = cards.push(self.ticker_card_container(
-                            row_ref.exchange,
                             &row_ref.ticker,
                             display_data,
-                            row_ref.is_favorited,
                             now_secs,
                             self.sparklines.max_rel_range(),
                         ));
@@ -862,7 +575,7 @@ impl TickersTable {
     }
 
     fn market_filter_btn<'a>(&'a self, label: &'a str, market: MarketKind) -> Button<'a, Message> {
-        let selected = self.selected_markets.contains(&market);
+        let selected = self.preferences.is_market_selected(&market);
 
         button(text(label).align_x(Alignment::Center))
             .on_press(Message::ToggleMarketFilter(market))
@@ -870,10 +583,10 @@ impl TickersTable {
     }
 
     fn exchange_filter_btn<'a>(&'a self, venue: Venue) -> Element<'a, Message> {
-        let unavailable = self.unavailable_exchanges.contains(&venue);
-        let selected = self.selected_exchanges.contains(&venue);
-        let stats_loading = self.stats_fetch_state.is_in_flight(venue);
-        let metadata_loading = self.metadata.is_in_flight(venue);
+        let status = self.feeds.venue_status(venue);
+        let unavailable = !self.feeds.is_available(venue);
+        let selected = self.preferences.is_exchange_selected(&venue);
+        let metadata_loading = self.feeds.is_metadata_in_flight(venue);
 
         let mut content = row![
             icon_text(style::venue_icon(venue), 12).align_x(Alignment::Center),
@@ -883,18 +596,20 @@ impl TickersTable {
         .width(Length::Fill)
         .align_y(Vertical::Center);
 
-        if metadata_loading {
-            content = content.push(text(self.metadata_fetch_state.loading_dots()));
-        } else if stats_loading {
-            content = content.push(text(self.stats_fetch_state.loading_dots()));
-        } else if unavailable {
-            let unavailable_mark = text("!").style(move |theme: &Theme| {
-                let palette = theme.extended_palette();
-                iced::widget::text::Style {
-                    color: Some(palette.danger.base.color),
-                }
-            });
-            content = content.push(unavailable_mark);
+        match status {
+            VenueStatus::Loading(dots) => {
+                content = content.push(text(dots));
+            }
+            VenueStatus::Unavailable => {
+                let unavailable_mark = text("!").style(move |theme: &Theme| {
+                    let palette = theme.extended_palette();
+                    iced::widget::text::Style {
+                        color: Some(palette.danger.base.color),
+                    }
+                });
+                content = content.push(unavailable_mark);
+            }
+            VenueStatus::Ready => {}
         }
 
         if selected && !unavailable {
@@ -954,19 +669,6 @@ impl TickersTable {
             .into()
     }
 
-    fn separator_height(&self, fav_n: usize) -> f32 {
-        if self.show_favorites {
-            FAVORITES_SEPARATOR_HEIGHT
-                + if fav_n == 0 {
-                    FAVORITES_EMPTY_HINT_HEIGHT
-                } else {
-                    0.0
-                }
-        } else {
-            0.0
-        }
-    }
-
     fn favorites_block_separator<'a>(
         fav_n: usize,
         sep_block_height: f32,
@@ -999,14 +701,15 @@ impl TickersTable {
             .into()
     }
 
-    fn sort_and_filter_col(&self, fav_n: usize, rest_n: usize) -> Element<'_, Message> {
+    fn sort_and_filter_col(&self, total: usize) -> Element<'_, Message> {
+        let current_sort = self.preferences.sort();
         let volume_sort_button = self.sort_btn("Volume", SortOptions::VolumeAsc);
         let volume_sort = volume_sort_button.style(move |theme, status| {
             style::button::transparent(
                 theme,
                 status,
                 matches!(
-                    self.selected_sort_option,
+                    current_sort,
                     SortOptions::VolumeAsc | SortOptions::VolumeDesc
                 ),
             )
@@ -1018,7 +721,7 @@ impl TickersTable {
                 theme,
                 status,
                 matches!(
-                    self.selected_sort_option,
+                    current_sort,
                     SortOptions::ChangeAsc | SortOptions::ChangeDesc
                 ),
             )
@@ -1036,23 +739,12 @@ impl TickersTable {
             col.spacing(EXCHANGE_FILTER_SPACING)
         };
 
-        let total = rest_n + fav_n;
-
         let summary = container(
             text(if total == 0 {
                 "No tickers match filters".to_string()
             } else {
                 let ticker_str = if total == 1 { "ticker" } else { "tickers" };
-                let exchanges = self.selected_exchanges.len();
-                let exchange_str = if exchanges == 1 {
-                    "exchange"
-                } else {
-                    "exchanges"
-                };
-                format!(
-                    "Showing {} {} from {} {}",
-                    total, ticker_str, exchanges, exchange_str
-                )
+                format!("Listing {} {}", total, ticker_str)
             })
             .align_x(Alignment::Center),
         )
@@ -1119,7 +811,7 @@ impl TickersTable {
             row![
                 text(label),
                 icon_text(
-                    if self.selected_sort_option == desc_variant {
+                    if self.preferences.sort() == desc_variant {
                         Icon::SortDesc
                     } else {
                         Icon::SortAsc
@@ -1131,16 +823,6 @@ impl TickersTable {
             .align_y(Vertical::Center),
         )
         .on_press(Message::ChangeSortOption(asc_variant))
-    }
-
-    fn header_offset(&self) -> f32 {
-        TOP_BAR_HEIGHT
-            + CONTENT_SPACING
-            + if self.show_sort_options {
-                SORT_AND_FILTER_HEIGHT + CONTENT_SPACING
-            } else {
-                0.0
-            }
     }
 
     fn top_bar(&self) -> Element<'_, Message> {
@@ -1162,7 +844,7 @@ impl TickersTable {
             .style(move |theme, status| style::button::transparent(
                 theme,
                 status,
-                self.show_sort_options
+                self.layout.show_sort_options()
             )),
             button(
                 icon_text(Icon::StarFilled, 12)
@@ -1173,7 +855,7 @@ impl TickersTable {
             .height(28)
             .on_press(Message::ToggleFavorites)
             .style(move |theme, status| {
-                style::button::transparent(theme, status, self.show_favorites)
+                style::button::transparent(theme, status, self.preferences.show_favorites())
             })
         ]
         .align_y(Vertical::Center)
@@ -1182,109 +864,23 @@ impl TickersTable {
         .into()
     }
 
-    fn filtered_rows<'a>(
-        &'a self,
-        search_upper: &str,
-        excluded: Option<&FxHashSet<Ticker>>,
-    ) -> (Vec<&'a TickerRowData>, Vec<&'a TickerRowData>) {
-        let matches_market =
-            |row: &TickerRowData| self.selected_markets.contains(&row.ticker.market_type());
-        let matches_exchange =
-            |row: &TickerRowData| self.selected_exchanges.contains(&row.exchange.venue());
-
-        if search_upper.is_empty() {
-            let mut fav_rows = Vec::new();
-            let mut rest_rows = Vec::new();
-            for row in &self.ticker_rows {
-                if excluded.is_some_and(|ex| ex.contains(&row.ticker))
-                    || !matches_market(row)
-                    || !matches_exchange(row)
-                {
-                    continue;
-                }
-                if self.show_favorites && row.is_favorited {
-                    fav_rows.push(row);
-                } else {
-                    rest_rows.push(row);
-                }
-            }
-            return (fav_rows, rest_rows);
-        }
-
-        // Collect fav_rows with search ranks
-        let mut fav_rows: Vec<_> = if self.show_favorites {
-            self.ticker_rows
-                .iter()
-                .filter(|row| {
-                    row.is_favorited
-                        && !excluded.is_some_and(|ex| ex.contains(&row.ticker))
-                        && matches_market(row)
-                        && matches_exchange(row)
-                })
-                .filter_map(|row| {
-                    calc_search_rank(&row.ticker, search_upper).map(|rank| (row, rank))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Sort by (match bucket/pos), then selected sort, then length as last resort
-        fav_rows.sort_by(|(a, ra), (b, rb)| {
-            (ra.bucket, ra.pos)
-                .cmp(&(rb.bucket, rb.pos))
-                .then_with(|| compare_ticker_rows_by_sort(a, b, self.selected_sort_option))
-                .then_with(|| ra.len.cmp(&rb.len))
-        });
-        let fav_rows: Vec<&TickerRowData> = fav_rows.into_iter().map(|(row, _)| row).collect();
-
-        // Collect rest_rows with search ranks
-        let mut rest_rows: Vec<_> = self
-            .ticker_rows
-            .iter()
-            .filter(|row| {
-                (!self.show_favorites || !row.is_favorited)
-                    && !excluded.is_some_and(|ex| ex.contains(&row.ticker))
-                    && matches_market(row)
-                    && matches_exchange(row)
-            })
-            .filter_map(|row| calc_search_rank(&row.ticker, search_upper).map(|rank| (row, rank)))
-            .collect();
-
-        // Sort by (match bucket/pos), then selected sort, then length as last resort
-        rest_rows.sort_by(|(a, ra), (b, rb)| {
-            (ra.bucket, ra.pos)
-                .cmp(&(rb.bucket, rb.pos))
-                .then_with(|| compare_ticker_rows_by_sort(a, b, self.selected_sort_option))
-                .then_with(|| ra.len.cmp(&rb.len))
-        });
-        let rest_rows: Vec<&TickerRowData> = rest_rows.into_iter().map(|(row, _)| row).collect();
-
-        (fav_rows, rest_rows)
-    }
-
     fn ticker_card_container<'a>(
         &'a self,
-        exchange: Exchange,
         ticker: &'a Ticker,
         display_data: &'a TickerDisplayData,
-        is_fav: bool,
         now_secs: u64,
         max_rel_range: f32,
     ) -> Element<'a, Message> {
-        if let Some(selected_ticker) = &self.expand_ticker_card {
-            let selected_exchange = selected_ticker.exchange;
-            if ticker == selected_ticker && exchange == selected_exchange {
-                let sparkline = self.sparklines.visible_slice(ticker, now_secs);
-                return container(self.expanded_ticker_card(
-                    ticker,
-                    display_data,
-                    is_fav,
-                    sparkline,
-                ))
-                .style(style::ticker_card)
-                .into();
-            }
+        if self.layout.expanded() == Some(*ticker) {
+            let sparkline = self.sparklines.visible_slice(ticker, now_secs);
+            return container(self.expanded_ticker_card(
+                ticker,
+                display_data,
+                self.preferences.is_favorite(ticker),
+                sparkline,
+            ))
+            .style(style::ticker_card)
+            .into();
         }
         let sparkline = self.sparklines.visible_slice(ticker, now_secs);
         let bg_cache = self.sparklines.bg_cache(ticker);
@@ -1449,12 +1045,7 @@ impl TickersTable {
         .padding(padding::top(8).right(16).left(16).bottom(16))
         .spacing(12);
 
-        let expanded_h = EXPANDED_CARD_BODY_HEIGHT
-            + if sparkline.is_some() {
-                EXPANDED_CARD_SPARKLINE_EXTRA
-            } else {
-                0.0
-            };
+        let expanded_h = ListLayout::expanded_card_height(sparkline.is_some());
 
         if let Some(slice) = sparkline {
             content = content.push(
@@ -1545,7 +1136,9 @@ impl TickersTable {
             selected_set.insert(bt.ticker);
         }
 
-        let (fav_rows, rest_rows) = self.filtered_rows_compact(&injected_q, &selected_set);
+        let filtered = self
+            .preferences
+            .filter_rows(&self.rows, &injected_q, Some(&selected_set));
 
         let base_ticker_id = base_ticker.map(|bt| bt.ticker);
         let selected_count = selected_tickers.clone().map_or(0, |tickers| {
@@ -1557,25 +1150,18 @@ impl TickersTable {
         let virtual_list = VirtualListConfig {
             row_height: COMPACT_ROW_HEIGHT,
             header_offset: self.header_offset_compact(selected_count),
-            overscan: OVERSCAN_BUFFER as usize,
+            overscan: OVERSCAN_BUFFER,
             gap: None,
             expanded: None,
         };
-        let total_n = fav_rows.len() + rest_rows.len();
-        let win = virtual_list.window(scroll_offset.y, bounds.height, total_n);
+        let win = virtual_list.window(scroll_offset.y, bounds.height, filtered.len());
 
         let top_bar = self.compact_top_bar(search_query, search_box_id, on_search);
         let selected_section =
             self.compact_selected_section(base_ticker, selected_tickers, on_select, selected_count);
 
-        let list = self.compact_virtual_list(
-            &virtual_list,
-            win,
-            &fav_rows,
-            &rest_rows,
-            on_select,
-            selection_enabled,
-        );
+        let list =
+            self.compact_virtual_list(&virtual_list, win, &filtered, on_select, selection_enabled);
 
         let mut content = column![top_bar]
             .spacing(8)
@@ -1603,8 +1189,7 @@ impl TickersTable {
         &'a self,
         vcfg: &VirtualListConfig,
         win: VirtualWindow,
-        fav_rows: &[&'a TickerRowData],
-        rest_rows: &[&'a TickerRowData],
+        filtered: &FilteredRows<'a>,
         on_select: FSelect,
         selection_enabled: bool,
     ) -> Element<'a, M>
@@ -1624,15 +1209,12 @@ impl TickersTable {
             let VirtualItemIndex::Row(data_idx) = vcfg.virtual_to_item(idx) else {
                 continue;
             };
-            let row_ref = if data_idx < fav_rows.len() {
-                fav_rows[data_idx]
-            } else {
-                rest_rows[data_idx - fav_rows.len()]
-            };
+            let row_ref = filtered.get(data_idx);
 
             let label = self.label_with_suffix(row_ref.ticker);
             let info_opt: Option<TickerInfo> = self
-                .metadata
+                .feeds
+                .metadata()
                 .tickers()
                 .get(&row_ref.ticker)
                 .cloned()
@@ -1648,7 +1230,7 @@ impl TickersTable {
             };
 
             let row_el = Self::mini_ticker_card(
-                row_ref.exchange,
+                row_ref.ticker.exchange,
                 label,
                 left_action,
                 right_action,
@@ -1735,7 +1317,7 @@ impl TickersTable {
     }
 
     fn label_with_suffix(&self, ticker: Ticker) -> String {
-        let mut s = if let Some(dd) = self.display_cache.get(&ticker) {
+        let mut s = if let Some(dd) = self.rows.display(&ticker) {
             dd.display_ticker.clone()
         } else {
             let (s, _) = ticker.display_symbol_and_type();
@@ -1744,14 +1326,6 @@ impl TickersTable {
 
         s.push_str(market_suffix(ticker.market_type()));
         s
-    }
-
-    fn filtered_rows_compact<'a>(
-        &'a self,
-        injected_q: &str,
-        excluded: &FxHashSet<Ticker>,
-    ) -> (Vec<&'a TickerRowData>, Vec<&'a TickerRowData>) {
-        self.filtered_rows(injected_q, Some(excluded))
     }
 
     fn header_offset_compact(&self, selected_count: usize) -> f32 {
@@ -1845,384 +1419,5 @@ impl TickersTable {
             .height(Length::Fixed(COMPACT_ROW_HEIGHT))
             .width(Length::Fill)
             .into()
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct VirtualListConfig {
-    row_height: f32,
-    header_offset: f32,
-    overscan: usize,
-    /// Optional gap inserted at a specific virtual index (`usize`=idx), with a fixed height(`f32`).
-    /// Used for the “favorites” separator in the full view. None for compact view.
-    gap: Option<(usize, f32)>,
-    /// Optional (virtual_index, height) for an expanded ticker card.
-    expanded: Option<(usize, f32)>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VirtualItemIndex {
-    Row(usize),
-    Gap,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct VirtualWindow {
-    first: usize,
-    last: usize,
-    visible_first: usize,
-    visible_last: usize,
-    top_space: f32,
-    bottom_space: f32,
-}
-
-impl VirtualListConfig {
-    fn virtual_count(&self, total_rows: usize) -> usize {
-        total_rows + self.gap.map(|_| 1).unwrap_or(0)
-    }
-
-    fn item_height(&self, idx: usize) -> f32 {
-        if let Some((gap_idx, gap_h)) = self.gap
-            && idx == gap_idx
-        {
-            return gap_h;
-        }
-        if let Some((exp_idx, exp_h)) = self.expanded
-            && idx == exp_idx
-        {
-            return exp_h;
-        }
-        self.row_height
-    }
-
-    fn total_height(&self, total_rows: usize) -> f32 {
-        self.index_start_y(self.virtual_count(total_rows))
-    }
-
-    fn index_start_y(&self, idx: usize) -> f32 {
-        let mut y = (idx as f32) * self.row_height;
-        if let Some((gap_idx, gap_h)) = self.gap
-            && idx > gap_idx
-        {
-            y += gap_h - self.row_height;
-        }
-        if let Some((exp_idx, exp_h)) = self.expanded
-            && idx > exp_idx
-        {
-            y += exp_h - self.row_height;
-        }
-        y
-    }
-
-    fn pos_to_index(&self, y_abs: f32, vcount: usize) -> usize {
-        let y = (y_abs - self.header_offset).max(0.0);
-        let (mut lo, mut hi) = (0usize, vcount);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.index_start_y(mid + 1) <= y {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    }
-
-    fn virtual_to_item(&self, idx: usize) -> VirtualItemIndex {
-        if let Some((gap_idx, _)) = self.gap {
-            if idx == gap_idx {
-                VirtualItemIndex::Gap
-            } else if idx < gap_idx {
-                VirtualItemIndex::Row(idx)
-            } else {
-                VirtualItemIndex::Row(idx - 1)
-            }
-        } else {
-            VirtualItemIndex::Row(idx)
-        }
-    }
-
-    fn window(&self, scroll_y: f32, viewport_h: f32, total_rows: usize) -> VirtualWindow {
-        let vcount = self.virtual_count(total_rows);
-        let scroll_y = scroll_y.max(0.0);
-        let scroll_bottom = scroll_y + viewport_h;
-
-        let raw_first = self.pos_to_index(scroll_y, vcount).min(vcount);
-        let raw_last = (self.pos_to_index(scroll_bottom, vcount) + 1).min(vcount);
-
-        let first = raw_first.saturating_sub(self.overscan);
-        let last = (raw_last + self.overscan).min(vcount);
-
-        let mut visible_first = None;
-        let mut visible_last = 0usize;
-        for idx in first..last {
-            let item_top = self.header_offset + self.index_start_y(idx);
-            let item_h = self.item_height(idx);
-            let item_bottom = item_top + item_h;
-            let overlap = (item_bottom.min(scroll_bottom) - item_top.max(scroll_y)).max(0.0);
-            if overlap >= item_h * 0.5 {
-                if visible_first.is_none() {
-                    visible_first = Some(idx);
-                }
-                visible_last = idx + 1;
-            }
-        }
-        let visible_first = visible_first.unwrap_or(0);
-
-        let total_h = self.total_height(total_rows);
-        let top_space = self.index_start_y(first);
-        let bottom_space = (total_h - self.index_start_y(last)).max(0.0);
-
-        VirtualWindow {
-            first,
-            last,
-            visible_first,
-            visible_last,
-            top_space,
-            bottom_space,
-        }
-    }
-}
-
-/// Small timer state for exchange-toggle debouncing.
-#[derive(Debug)]
-enum DebounceState {
-    /// No debounce pending.
-    Idle,
-    /// Fetch is delayed until deadline.
-    Waiting { deadline: Instant },
-}
-
-/// Tracks only the loading-dot animation; in-flight state lives in
-/// [`MarketMetadata`], so fetch tracking has a single owner.
-#[derive(Debug, Default)]
-struct MetadataFetchState {
-    loading_phase: u8,
-}
-
-impl MetadataFetchState {
-    fn tick_loading_phase(&mut self, any_in_flight: bool) {
-        if !any_in_flight {
-            self.loading_phase = 0;
-            return;
-        }
-
-        self.loading_phase = (self.loading_phase + 1) % 3;
-    }
-
-    fn loading_dots(&self) -> &'static str {
-        match self.loading_phase {
-            0 => ".",
-            1 => "..",
-            _ => "...",
-        }
-    }
-}
-
-fn fetch_ticker_stats_task(
-    handles: &AdapterHandles,
-    venue: Venue,
-    tickers_info: &FxHashMap<Ticker, Option<TickerInfo>>,
-) -> Task<Message> {
-    let markets_to_fetch = available_markets(venue);
-    let requires_contract_sizes = matches!(venue, Venue::Binance | Venue::Mexc);
-
-    let contract_sizes = requires_contract_sizes.then(|| {
-        tickers_info
-            .iter()
-            .filter_map(|(ticker, info)| {
-                (ticker.exchange.venue() == venue).then_some(())?;
-                let contract_size = info.as_ref()?.contract_size?;
-                Some((*ticker, contract_size))
-            })
-            .collect()
-    });
-
-    let handles = handles.clone();
-    let fetch = async move {
-        handles
-            .fetch_ticker_stats(venue, markets_to_fetch, contract_sizes)
-            .await
-    };
-
-    Task::perform(fetch, move |result| match result {
-        Ok(ticker_rows) => Message::UpdateStats(venue, ticker_rows),
-        Err(err) => {
-            log::error!("Ticker stats fetch failed for {venue:?}: {err}");
-            Message::StatsFetchFailed(
-                venue,
-                InternalError::Fetch(format!("{venue:?}: {}", err.ui_message())),
-            )
-        }
-    })
-}
-
-/// Metadata for a venue: served from the on-disk cache when it is enabled and
-/// populated, with a background network refresh queued when the cache is
-/// stale. Without a cache, the metadata is fetched from the network.
-fn fetch_metadata_task_with_cache(
-    handles: &AdapterHandles,
-    metadata: &MarketMetadata,
-    venue: Venue,
-) -> Task<Message> {
-    if metadata.cache_enabled() {
-        let cached = metadata.usable_entries_for(venue);
-        if !cached.is_empty() {
-            let refresh_pending = metadata.needs_fetch(venue);
-            let source = MetadataSource::Cached {
-                fetched_at: metadata.last_updated_for(venue).unwrap_or_default(),
-                refresh_pending,
-            };
-            let seed = Task::done(Message::UpdateMetadata(venue, cached, source));
-            if refresh_pending {
-                return Task::batch([seed, fetch_metadata_task(handles, venue)]);
-            }
-            return seed;
-        }
-    }
-    fetch_metadata_task(handles, venue)
-}
-
-fn fetch_metadata_task(handles: &AdapterHandles, venue: Venue) -> Task<Message> {
-    let markets_to_fetch = available_markets(venue);
-    let handles = handles.clone();
-    let fetch = async move { handles.fetch_ticker_metadata(venue, markets_to_fetch).await };
-
-    Task::perform(fetch, move |result| match result {
-        Ok(ticker_info) => Message::UpdateMetadata(venue, ticker_info, MetadataSource::Fresh),
-        Err(err) => {
-            log::error!("Ticker metadata fetch failed for {venue:?}: {err}");
-            Message::MetadataFetchFailed(
-                venue,
-                InternalError::Fetch(format!("{venue:?}: {}", err.ui_message())),
-            )
-        }
-    })
-}
-
-/// Keeps ticker-stats fetch behavior predictable and spam-safe.
-///
-/// - `debounce`: wait a short time after exchange toggles before fetching.
-/// - `in_flight_venues`: exchanges currently being fetched (avoid duplicates).
-/// - `last_started_at`: last fetch start times (enforce cooldown/rate-limit).
-/// - `force_refresh_venues`: one-time cooldown bypass for first enable.
-/// - `loading_phase`: simple frame counter for `.`, `..`, `...` indicator.
-#[derive(Debug)]
-struct StatsFetchState {
-    debounce: DebounceState,
-    in_flight_venues: FxHashSet<Venue>,
-    last_started_at: FxHashMap<Venue, Instant>,
-    force_refresh_venues: FxHashSet<Venue>,
-    loading_phase: u8,
-}
-
-impl Default for StatsFetchState {
-    fn default() -> Self {
-        Self {
-            debounce: DebounceState::Idle,
-            in_flight_venues: FxHashSet::default(),
-            last_started_at: FxHashMap::default(),
-            force_refresh_venues: FxHashSet::default(),
-            loading_phase: 0,
-        }
-    }
-}
-
-impl StatsFetchState {
-    /// Called when user enables an exchange filter.
-    /// Starts/restarts debounce and marks first-time venues for one immediate refresh.
-    fn on_exchange_enabled(&mut self, venue: Venue, now: Instant) {
-        // Allow one cooldown bypass when enabling a venue for the first time in-session.
-        if !self.last_started_at.contains_key(&venue) {
-            self.force_refresh_venues.insert(venue);
-        }
-
-        self.debounce = DebounceState::Waiting {
-            deadline: now + Duration::from_millis(EXCHANGE_TOGGLE_DEBOUNCE_MS),
-        };
-    }
-
-    fn on_exchange_disabled(&mut self, venue: Venue) {
-        self.force_refresh_venues.remove(&venue);
-    }
-
-    /// Returns true when the pending debounce delay has elapsed.
-    fn debounce_is_ready(&self, now: Instant) -> bool {
-        matches!(self.debounce, DebounceState::Waiting { deadline } if now >= deadline)
-    }
-
-    /// Clears pending debounce after a debounced fetch attempt.
-    fn clear_debounce(&mut self) {
-        self.debounce = DebounceState::Idle;
-    }
-
-    /// Picks venues that are allowed to fetch now and marks them as started/in-flight.
-    fn schedule_venues(
-        &mut self,
-        venues: FxHashSet<Venue>,
-        now: Instant,
-        min_interval: Duration,
-    ) -> Vec<Venue> {
-        let mut scheduled = Vec::new();
-
-        for venue in venues.into_iter() {
-            if self.in_flight_venues.contains(&venue) {
-                continue;
-            }
-
-            let force_refresh = self.force_refresh_venues.contains(&venue);
-            let within_cooldown = self
-                .last_started_at
-                .get(&venue)
-                .is_some_and(|last| now.duration_since(*last) < min_interval);
-
-            if within_cooldown && !force_refresh {
-                continue;
-            }
-
-            scheduled.push(venue);
-        }
-
-        for venue in scheduled.iter().copied() {
-            self.in_flight_venues.insert(venue);
-            self.last_started_at.insert(venue, now);
-            self.force_refresh_venues.remove(&venue);
-        }
-
-        scheduled
-    }
-
-    /// Marks a venue request as completed and returns true when no fetches are in-flight.
-    fn complete_venue(&mut self, venue: Venue) -> bool {
-        self.in_flight_venues.remove(&venue);
-        let empty = self.in_flight_venues.is_empty();
-        if empty {
-            self.loading_phase = 0;
-        }
-        empty
-    }
-
-    /// Returns true when this venue currently has a running stats fetch.
-    fn is_in_flight(&self, venue: Venue) -> bool {
-        self.in_flight_venues.contains(&venue)
-    }
-
-    /// Advances loading animation while any venue is in-flight.
-    fn tick_loading_phase(&mut self) {
-        if self.in_flight_venues.is_empty() {
-            self.loading_phase = 0;
-            return;
-        }
-
-        self.loading_phase = (self.loading_phase + 1) % 3;
-    }
-
-    /// Returns loading indicator frame: `.`, `..`, `...`.
-    fn loading_dots(&self) -> &'static str {
-        match self.loading_phase {
-            0 => ".",
-            1 => "..",
-            _ => "...",
-        }
     }
 }

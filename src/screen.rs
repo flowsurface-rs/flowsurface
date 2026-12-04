@@ -1,5 +1,6 @@
 pub mod dashboard;
 pub mod sidebar;
+pub mod tickers_table;
 
 #[derive(thiserror::Error, Debug, Clone)]
 pub enum DashboardError {

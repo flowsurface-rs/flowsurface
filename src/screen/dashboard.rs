@@ -8,7 +8,7 @@ use crate::{
         fetcher::{self, FetchSpec, FetchedData},
         stream::ResolvedStream,
     },
-    screen::sidebar::tickers_table::TickersTable,
+    screen::tickers_table::TickersTable,
     style,
     theme::ThemeState,
     widget::toast::Toast,

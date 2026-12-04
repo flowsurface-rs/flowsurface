@@ -1,10 +1,12 @@
+use crate::MarketMetadata;
 use exchange::{
     Ticker, TickerStats,
-    adapter::{Exchange, MarketKind, Venue},
+    adapter::{MarketKind, Venue},
     unit::{MinTicksize, price::Price},
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -44,11 +46,306 @@ pub enum PriceChange {
 
 #[derive(Clone, Copy)]
 pub struct TickerRowData {
-    pub exchange: Exchange,
     pub ticker: Ticker,
     pub stats: TickerStats,
-    pub previous_stats: Option<TickerStats>,
-    pub is_favorited: bool,
+}
+
+#[derive(Default)]
+pub struct TickerRows {
+    rows: Vec<TickerRowData>,
+    index: FxHashMap<Ticker, usize>,
+    display: FxHashMap<Ticker, TickerDisplayData>,
+}
+
+impl TickerRows {
+    pub fn ingest(
+        &mut self,
+        venue: Venue,
+        stats: HashMap<Ticker, TickerStats>,
+        metadata: &MarketMetadata,
+    ) -> Vec<Ticker> {
+        let mut sign_flipped = Vec::new();
+        let tickers = metadata.tickers();
+
+        for (ticker, new_stats) in stats
+            .into_iter()
+            .filter(|(t, _)| tickers.contains_key(t) && t.exchange.venue() == venue)
+        {
+            let precision = tickers
+                .get(&ticker)
+                .and_then(|info| info.as_ref().map(|ti| ti.min_ticksize));
+
+            if let Some(&idx) = self.index.get(&ticker) {
+                let row = &mut self.rows[idx];
+                let previous_price = Some(row.stats.mark_price);
+                row.stats = new_stats;
+
+                let new_display =
+                    compute_display_data(&ticker, &row.stats, previous_price, precision);
+                let new_positive = new_display.card_color_alpha >= 0.0;
+                if let Some(old_display) = self.display.insert(ticker, new_display)
+                    && (old_display.card_color_alpha >= 0.0) != new_positive
+                {
+                    sign_flipped.push(ticker);
+                }
+            } else {
+                let idx = self.rows.len();
+                self.rows.push(TickerRowData {
+                    ticker,
+                    stats: new_stats,
+                });
+                self.index.insert(ticker, idx);
+
+                self.display.insert(
+                    ticker,
+                    compute_display_data(&ticker, &self.rows[idx].stats, None, precision),
+                );
+            }
+        }
+
+        sign_flipped
+    }
+
+    pub fn sort(&mut self, option: SortOptions) {
+        self.rows
+            .sort_unstable_by(|a, b| compare_ticker_rows_by_sort(a, b, option));
+        self.rebuild_index();
+    }
+
+    pub fn reset_price_flash(&mut self, metadata: &MarketMetadata) {
+        self.display.clear();
+        let tickers = metadata.tickers();
+
+        for row in &self.rows {
+            let precision = tickers
+                .get(&row.ticker)
+                .and_then(|info| info.as_ref().map(|ti| ti.min_ticksize));
+            self.display.insert(
+                row.ticker,
+                compute_display_data(&row.ticker, &row.stats, None, precision),
+            );
+        }
+    }
+
+    pub fn display(&self, ticker: &Ticker) -> Option<&TickerDisplayData> {
+        self.display.get(ticker)
+    }
+
+    pub fn contains(&self, ticker: &Ticker) -> bool {
+        self.index.contains_key(ticker)
+    }
+
+    pub fn as_slice(&self) -> &[TickerRowData] {
+        &self.rows
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        for (i, row) in self.rows.iter().enumerate() {
+            self.index.insert(row.ticker, i);
+        }
+    }
+}
+
+pub struct Preferences {
+    favorites: FxHashSet<Ticker>,
+    exchanges: FxHashSet<Venue>,
+    markets: FxHashSet<MarketKind>,
+    sort: SortOptions,
+    show_favorites: bool,
+}
+
+impl From<&Settings> for Preferences {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            favorites: settings.favorited_tickers.iter().copied().collect(),
+            exchanges: settings.selected_exchanges.iter().copied().collect(),
+            markets: settings.selected_markets.iter().copied().collect(),
+            sort: settings.selected_sort_option,
+            show_favorites: settings.show_favorites,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn to_settings(&self) -> Settings {
+        Settings {
+            favorited_tickers: self.favorites.iter().copied().collect(),
+            show_favorites: self.show_favorites,
+            selected_sort_option: self.sort,
+            selected_exchanges: self.exchanges.iter().copied().collect(),
+            selected_markets: self.markets.iter().copied().collect(),
+        }
+    }
+
+    pub fn toggle_favorite(&mut self, ticker: Ticker) {
+        if !self.favorites.remove(&ticker) {
+            self.favorites.insert(ticker);
+        }
+    }
+
+    pub fn is_favorite(&self, ticker: &Ticker) -> bool {
+        self.favorites.contains(ticker)
+    }
+
+    pub fn has_favorites(&self) -> bool {
+        !self.favorites.is_empty()
+    }
+
+    pub fn toggle_show_favorites(&mut self) {
+        self.show_favorites = !self.show_favorites;
+    }
+
+    pub fn show_favorites(&self) -> bool {
+        self.show_favorites
+    }
+
+    pub fn cycle_sort(&mut self, option: SortOptions) {
+        if self.sort == option {
+            self.sort = match self.sort {
+                SortOptions::VolumeDesc => SortOptions::VolumeAsc,
+                SortOptions::VolumeAsc => SortOptions::VolumeDesc,
+                SortOptions::ChangeDesc => SortOptions::ChangeAsc,
+                SortOptions::ChangeAsc => SortOptions::ChangeDesc,
+            };
+        } else {
+            self.sort = option;
+        }
+    }
+
+    pub fn sort(&self) -> SortOptions {
+        self.sort
+    }
+
+    pub fn toggle_market(&mut self, market: MarketKind) -> bool {
+        if self.markets.remove(&market) {
+            false
+        } else {
+            self.markets.insert(market);
+            true
+        }
+    }
+
+    pub fn is_market_selected(&self, market: &MarketKind) -> bool {
+        self.markets.contains(market)
+    }
+
+    pub fn select_exchange(&mut self, venue: Venue) {
+        self.exchanges.insert(venue);
+    }
+
+    pub fn deselect_exchange(&mut self, venue: Venue) {
+        self.exchanges.remove(&venue);
+    }
+
+    pub fn is_exchange_selected(&self, venue: &Venue) -> bool {
+        self.exchanges.contains(venue)
+    }
+
+    pub fn selected_exchanges(&self) -> &FxHashSet<Venue> {
+        &self.exchanges
+    }
+
+    pub fn filter_rows<'a>(
+        &self,
+        rows: &'a TickerRows,
+        search_upper: &str,
+        excluded: Option<&FxHashSet<Ticker>>,
+    ) -> FilteredRows<'a> {
+        let matches = |row: &TickerRowData| {
+            !excluded.is_some_and(|ex| ex.contains(&row.ticker))
+                && self.markets.contains(&row.ticker.market_type())
+                && self.exchanges.contains(&row.ticker.exchange.venue())
+        };
+
+        if search_upper.is_empty() {
+            let mut favorites = Vec::new();
+            let mut rest = Vec::new();
+
+            for row in rows.as_slice() {
+                if !matches(row) {
+                    continue;
+                }
+                if self.show_favorites && self.favorites.contains(&row.ticker) {
+                    favorites.push(row);
+                } else {
+                    rest.push(row);
+                }
+            }
+
+            return FilteredRows { favorites, rest };
+        }
+
+        let rank_and_sort = |predicate: &dyn Fn(&TickerRowData) -> bool| -> Vec<&'a TickerRowData> {
+            let mut ranked: Vec<_> = rows
+                .as_slice()
+                .iter()
+                .filter(|row| predicate(row) && matches(row))
+                .filter_map(|row| {
+                    calc_search_rank(&row.ticker, search_upper).map(|rank| (row, rank))
+                })
+                .collect();
+
+            ranked.sort_by(|(a, ra), (b, rb)| {
+                (ra.bucket, ra.pos)
+                    .cmp(&(rb.bucket, rb.pos))
+                    .then_with(|| compare_ticker_rows_by_sort(a, b, self.sort))
+                    .then_with(|| ra.len.cmp(&rb.len))
+            });
+
+            ranked.into_iter().map(|(row, _)| row).collect()
+        };
+
+        let favorites = if self.show_favorites {
+            rank_and_sort(&|row| self.favorites.contains(&row.ticker))
+        } else {
+            Vec::new()
+        };
+
+        let rest =
+            rank_and_sort(&|row| !self.show_favorites || !self.favorites.contains(&row.ticker));
+
+        FilteredRows { favorites, rest }
+    }
+}
+
+pub struct FilteredRows<'a> {
+    favorites: Vec<&'a TickerRowData>,
+    rest: Vec<&'a TickerRowData>,
+}
+
+impl<'a> FilteredRows<'a> {
+    pub fn len(&self) -> usize {
+        self.favorites.len() + self.rest.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.favorites.is_empty() && self.rest.is_empty()
+    }
+
+    pub fn favorites_len(&self) -> usize {
+        self.favorites.len()
+    }
+
+    pub fn get(&self, idx: usize) -> &'a TickerRowData {
+        if idx < self.favorites.len() {
+            self.favorites[idx]
+        } else {
+            self.rest[idx - self.favorites.len()]
+        }
+    }
+
+    pub fn position(&self, ticker: &Ticker) -> Option<usize> {
+        self.favorites
+            .iter()
+            .position(|r| r.ticker == *ticker)
+            .or_else(|| {
+                self.rest
+                    .iter()
+                    .position(|r| r.ticker == *ticker)
+                    .map(|i| self.favorites.len() + i)
+            })
+    }
 }
 
 #[derive(Clone)]
