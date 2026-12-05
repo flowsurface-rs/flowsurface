@@ -349,7 +349,9 @@ async fn fetch_perps_stats(
 
             let last_price = serde_util::value_as_f64(&item["lastPrice"])
                 .ok_or_else(|| format!("Last price not found for {symbol}"))?;
-            let rise_fall_rate = serde_util::value_as_f32(&item["riseFallRate"])
+            // riseFallRatesOfTimezone[0] is rolling 24h; riseFallRate is UTC+8 daily.
+            let rise_fall_rate = serde_util::value_as_f32(&item["riseFallRatesOfTimezone"][0])
+                .or_else(|| serde_util::value_as_f32(&item["riseFallRate"]))
                 .ok_or_else(|| format!("Missing riseFallRate for {symbol}"))?;
             let volume_24 = serde_util::value_as_f64(&item["volume24"])
                 .ok_or_else(|| format!("Missing volume24 for {symbol}"))?;
