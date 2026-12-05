@@ -260,12 +260,17 @@ impl Preferences {
         &self.exchanges
     }
 
-    pub fn filter_rows<'a>(
+    pub fn filter_indices_into(
         &self,
-        rows: &'a TickerRows,
+        rows: &TickerRows,
         search_upper: &str,
         excluded: Option<&FxHashSet<Ticker>>,
-    ) -> FilteredRows<'a> {
+        out: &mut FilteredIndices,
+    ) {
+        out.favorites.clear();
+        out.rest.clear();
+
+        let slice = rows.as_slice();
         let matches = |row: &TickerRowData| {
             !excluded.is_some_and(|ex| ex.contains(&row.ticker))
                 && self.markets.contains(&row.ticker.market_type())
@@ -273,59 +278,78 @@ impl Preferences {
         };
 
         if search_upper.is_empty() {
-            let mut favorites = Vec::new();
-            let mut rest = Vec::new();
+            if self.show_favorites {
+                out.favorites.reserve(self.favorites.len());
+            }
+            out.rest.reserve(slice.len());
 
-            for row in rows.as_slice() {
+            for (idx, row) in slice.iter().enumerate() {
                 if !matches(row) {
                     continue;
                 }
                 if self.show_favorites && self.favorites.contains(&row.ticker) {
-                    favorites.push(row);
+                    out.favorites.push(idx);
                 } else {
-                    rest.push(row);
+                    out.rest.push(idx);
                 }
             }
-
-            return FilteredRows { favorites, rest };
+            return;
         }
 
-        let rank_and_sort = |predicate: &dyn Fn(&TickerRowData) -> bool| -> Vec<&'a TickerRowData> {
-            let mut ranked: Vec<_> = rows
-                .as_slice()
-                .iter()
-                .filter(|row| predicate(row) && matches(row))
-                .filter_map(|row| {
-                    calc_search_rank(&row.ticker, search_upper).map(|rank| (row, rank))
-                })
-                .collect();
+        let mut fav_ranked: Vec<(usize, SearchRank)> = Vec::new();
+        let mut rest_ranked: Vec<(usize, SearchRank)> = Vec::new();
 
-            ranked.sort_by(|(a, ra), (b, rb)| {
-                (ra.bucket, ra.pos)
-                    .cmp(&(rb.bucket, rb.pos))
-                    .then_with(|| compare_ticker_rows_by_sort(a, b, self.sort))
-                    .then_with(|| ra.len.cmp(&rb.len))
-            });
+        for (idx, row) in slice.iter().enumerate() {
+            if !matches(row) {
+                continue;
+            }
+            let Some(rank) = calc_search_rank(&row.ticker, search_upper) else {
+                continue;
+            };
+            if self.show_favorites && self.favorites.contains(&row.ticker) {
+                fav_ranked.push((idx, rank));
+            } else {
+                rest_ranked.push((idx, rank));
+            }
+        }
 
-            ranked.into_iter().map(|(row, _)| row).collect()
+        let cmp_ranked = |&(ia, ra): &(usize, SearchRank), &(ib, rb): &(usize, SearchRank)| {
+            (ra.bucket, ra.pos)
+                .cmp(&(rb.bucket, rb.pos))
+                .then_with(|| compare_ticker_rows_by_sort(&slice[ia], &slice[ib], self.sort))
+                .then_with(|| ra.len.cmp(&rb.len))
         };
 
-        let favorites = if self.show_favorites {
-            rank_and_sort(&|row| self.favorites.contains(&row.ticker))
-        } else {
-            Vec::new()
-        };
+        fav_ranked.sort_by(cmp_ranked);
+        rest_ranked.sort_by(cmp_ranked);
 
-        let rest =
-            rank_and_sort(&|row| !self.show_favorites || !self.favorites.contains(&row.ticker));
+        out.favorites.reserve(fav_ranked.len());
+        out.favorites.extend(fav_ranked.into_iter().map(|(i, _)| i));
+        out.rest.reserve(rest_ranked.len());
+        out.rest.extend(rest_ranked.into_iter().map(|(i, _)| i));
+    }
+}
 
-        FilteredRows { favorites, rest }
+#[derive(Default)]
+pub struct FilteredIndices {
+    favorites: Vec<usize>,
+    rest: Vec<usize>,
+}
+
+impl FilteredIndices {
+    pub fn as_rows<'a>(&'a self, rows: &'a [TickerRowData]) -> FilteredRows<'a> {
+        FilteredRows {
+            rows,
+            favorites: &self.favorites,
+            rest: &self.rest,
+        }
     }
 }
 
 pub struct FilteredRows<'a> {
-    favorites: Vec<&'a TickerRowData>,
-    rest: Vec<&'a TickerRowData>,
+    rows: &'a [TickerRowData],
+    favorites: &'a [usize],
+    rest: &'a [usize],
 }
 
 impl<'a> FilteredRows<'a> {
@@ -343,22 +367,149 @@ impl<'a> FilteredRows<'a> {
 
     pub fn get(&self, idx: usize) -> &'a TickerRowData {
         if idx < self.favorites.len() {
-            self.favorites[idx]
+            &self.rows[self.favorites[idx]]
         } else {
-            self.rest[idx - self.favorites.len()]
+            &self.rows[self.rest[idx - self.favorites.len()]]
         }
     }
 
     pub fn position(&self, ticker: &Ticker) -> Option<usize> {
         self.favorites
             .iter()
-            .position(|r| r.ticker == *ticker)
+            .position(|&i| self.rows[i].ticker == *ticker)
             .or_else(|| {
                 self.rest
                     .iter()
-                    .position(|r| r.ticker == *ticker)
+                    .position(|&i| self.rows[i].ticker == *ticker)
                     .map(|i| self.favorites.len() + i)
             })
+    }
+}
+
+pub struct TickerCatalog {
+    rows: TickerRows,
+    preferences: Preferences,
+    search_query: String,
+    filtered: FilteredIndices,
+}
+
+impl TickerCatalog {
+    pub fn new(settings: &Settings) -> Self {
+        Self {
+            rows: TickerRows::default(),
+            preferences: Preferences::from(settings),
+            search_query: String::new(),
+            filtered: FilteredIndices::default(),
+        }
+    }
+
+    fn rebuild_filtered(&mut self) {
+        self.preferences.filter_indices_into(
+            &self.rows,
+            &self.search_query,
+            None,
+            &mut self.filtered,
+        );
+    }
+
+    pub fn filtered(&self) -> FilteredRows<'_> {
+        self.filtered.as_rows(self.rows.as_slice())
+    }
+
+    pub fn filter_with(
+        &self,
+        search_upper: &str,
+        excluded: Option<&FxHashSet<Ticker>>,
+    ) -> FilteredIndices {
+        let mut out = FilteredIndices::default();
+        self.preferences
+            .filter_indices_into(&self.rows, search_upper, excluded, &mut out);
+        out
+    }
+
+    pub fn rows_slice(&self) -> &[TickerRowData] {
+        self.rows.as_slice()
+    }
+
+    pub fn display(&self, ticker: &Ticker) -> Option<&TickerDisplayData> {
+        self.rows.display(ticker)
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    pub fn preferences(&self) -> &Preferences {
+        &self.preferences
+    }
+
+    pub fn set_search_query(&mut self, query: &str) {
+        self.search_query = query.to_uppercase();
+        self.rebuild_filtered();
+    }
+
+    pub fn cycle_sort(&mut self, option: SortOptions) {
+        self.preferences.cycle_sort(option);
+        self.rows.sort(self.preferences.sort());
+        self.rebuild_filtered();
+    }
+
+    pub fn toggle_favorite(&mut self, ticker: Ticker) {
+        if self.rows.contains(&ticker) {
+            self.preferences.toggle_favorite(ticker);
+            if self.preferences.show_favorites() {
+                self.rebuild_filtered();
+            }
+        }
+    }
+
+    pub fn toggle_show_favorites(&mut self) {
+        self.preferences.toggle_show_favorites();
+        self.rebuild_filtered();
+    }
+
+    pub fn toggle_market(&mut self, market: MarketKind) -> bool {
+        let selected = self.preferences.toggle_market(market);
+        self.rebuild_filtered();
+        selected
+    }
+
+    pub fn select_exchange(&mut self, venue: Venue) {
+        self.preferences.select_exchange(venue);
+        self.rebuild_filtered();
+    }
+
+    pub fn deselect_exchange(&mut self, venue: Venue) {
+        self.preferences.deselect_exchange(venue);
+        self.rebuild_filtered();
+    }
+
+    pub fn ingest_stats(
+        &mut self,
+        venue: Venue,
+        stats: HashMap<Ticker, TickerStats>,
+        metadata: &MarketMetadata,
+        sort: bool,
+    ) -> Vec<Ticker> {
+        let sign_flipped = self.rows.ingest(venue, stats, metadata);
+        if sort {
+            self.rows.sort(self.preferences.sort());
+        }
+        self.rebuild_filtered();
+        sign_flipped
+    }
+
+    pub fn sort_rows(&mut self) {
+        self.rows.sort(self.preferences.sort());
+        self.rebuild_filtered();
+    }
+
+    pub fn reset_price_flash(&mut self, metadata: &MarketMetadata) {
+        self.rows.reset_price_flash(metadata);
+    }
+
+    pub fn set_show_sparklines(&mut self, enabled: bool) {
+        self.preferences.set_show_sparklines(enabled);
     }
 }
 

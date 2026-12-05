@@ -22,8 +22,8 @@ use data::{
     MarketMetadata, MetadataSource,
     layout::pane::ContentKind,
     tickers_table::{
-        FilteredRows, Preferences, PriceChange, Settings, SortOptions, TickerDisplayData,
-        TickerRows, market_suffix,
+        FilteredRows, PriceChange, Settings, SortOptions, TickerCatalog, TickerDisplayData,
+        market_suffix,
     },
 };
 use exchange::{
@@ -82,11 +82,9 @@ pub enum Message {
 
 pub struct TickersTable {
     feeds: VenueFeeds,
-    rows: TickerRows,
-    preferences: Preferences,
+    catalog: TickerCatalog,
     layout: ListLayout,
     is_shown: bool,
-    search_query: String,
     sparklines: SparklineStore,
 }
 
@@ -111,10 +109,8 @@ impl TickersTable {
 
         let mut table = Self {
             feeds,
-            rows: TickerRows::default(),
-            preferences: Preferences::from(settings),
+            catalog: TickerCatalog::new(settings),
             layout: ListLayout::default(),
-            search_query: String::new(),
             is_shown: false,
             sparklines: SparklineStore::new(api_http),
         };
@@ -139,15 +135,15 @@ impl TickersTable {
     }
 
     pub fn settings(&self) -> Settings {
-        self.preferences.to_settings()
+        self.catalog.preferences().to_settings()
     }
 
     pub fn show_sparklines(&self) -> bool {
-        self.preferences.show_sparklines()
+        self.catalog.preferences().show_sparklines()
     }
 
     pub fn set_show_sparklines(&mut self, enabled: bool) -> Option<Task<Message>> {
-        self.preferences.set_show_sparklines(enabled);
+        self.catalog.set_show_sparklines(enabled);
         if enabled {
             self.fetch_stale_sparklines()
         } else {
@@ -165,11 +161,10 @@ impl TickersTable {
     fn apply(&mut self, message: Message) -> Option<Action> {
         match message {
             Message::UpdateSearchQuery(query) => {
-                self.search_query = query.to_uppercase();
+                self.catalog.set_search_query(&query);
             }
             Message::ChangeSortOption(option) => {
-                self.preferences.cycle_sort(option);
-                self.rows.sort(self.preferences.sort());
+                self.catalog.cycle_sort(option);
             }
             Message::ShowSortingOptions => {
                 self.layout.toggle_sort_options();
@@ -180,15 +175,13 @@ impl TickersTable {
                 }
             }
             Message::FavoriteTicker(ticker) => {
-                if self.rows.contains(&ticker) {
-                    self.preferences.toggle_favorite(ticker);
-                }
+                self.catalog.toggle_favorite(ticker);
             }
             Message::Scrolled(viewport) => {
                 self.layout.scrolled(viewport);
             }
             Message::ToggleMarketFilter(market) => {
-                if self.preferences.toggle_market(market)
+                if self.catalog.toggle_market(market)
                     && let Some(task) = self.fetch_stale_sparklines()
                 {
                     return Some(Action::Fetch(task));
@@ -199,13 +192,13 @@ impl TickersTable {
                     return None;
                 }
 
-                let was_selected = self.preferences.is_exchange_selected(&exch);
+                let was_selected = self.catalog.preferences().is_exchange_selected(&exch);
 
                 if was_selected {
-                    self.preferences.deselect_exchange(exch);
+                    self.catalog.deselect_exchange(exch);
                     self.feeds.exchange_disabled(exch);
                 } else {
-                    self.preferences.select_exchange(exch);
+                    self.catalog.select_exchange(exch);
 
                     let mut tasks = Vec::new();
                     if let Some(task) = self.fetch_stale_sparklines() {
@@ -233,7 +226,7 @@ impl TickersTable {
                 }
             }
             Message::ToggleFavorites => {
-                self.preferences.toggle_show_favorites();
+                self.catalog.toggle_show_favorites();
             }
             Message::TickerSelected(ticker, content) => {
                 let ticker_info = self
@@ -257,7 +250,7 @@ impl TickersTable {
                 self.is_shown = !self.is_shown;
 
                 if self.is_shown {
-                    self.rows.reset_price_flash(self.feeds.metadata());
+                    self.catalog.reset_price_flash(self.feeds.metadata());
 
                     if let Some(task) = self.fetch_stale_sparklines() {
                         return Some(Action::Fetch(Task::batch([
@@ -278,26 +271,25 @@ impl TickersTable {
             }
             Message::RetryMetadataFetch(venue) => {
                 if let Some(task) = self.feeds.retry(venue) {
-                    self.preferences.select_exchange(venue);
+                    self.catalog.select_exchange(venue);
                     return Some(Action::Fetch(task));
                 }
             }
             Message::UpdateStats(venue, stats) => {
                 let can_sort = self.feeds.complete_stats(venue);
-                for ticker in self.rows.ingest(venue, stats, self.feeds.metadata()) {
+                for ticker in
+                    self.catalog
+                        .ingest_stats(venue, stats, self.feeds.metadata(), can_sort)
+                {
                     self.sparklines
                         .clear_ticker_cache(&ticker, self.layout.expanded() == Some(ticker));
-                }
-
-                if can_sort {
-                    self.rows.sort(self.preferences.sort());
                 }
             }
             Message::StatsFetchFailed(venue, err) => {
                 let can_sort = self.feeds.complete_stats(venue);
 
                 if can_sort {
-                    self.rows.sort(self.preferences.sort());
+                    self.catalog.sort_rows();
                 }
 
                 return Some(Action::ErrorOccurred(err));
@@ -305,7 +297,7 @@ impl TickersTable {
             Message::UpdateMetadata(venue, info, source) => {
                 self.feeds.ingest_metadata(venue, &info, source);
 
-                if self.preferences.is_exchange_selected(&venue) {
+                if self.catalog.preferences().is_exchange_selected(&venue) {
                     let venues = std::iter::once(venue).collect::<FxHashSet<_>>();
                     let mut tasks = Vec::new();
                     if let Some(task) = self.feeds.stats_task(venues) {
@@ -325,7 +317,7 @@ impl TickersTable {
                 }
             }
             Message::Sparklines(msg) => {
-                if !self.preferences.show_sparklines() {
+                if !self.catalog.preferences().show_sparklines() {
                     return None;
                 }
                 let selected = self.sparkline_targets();
@@ -350,7 +342,7 @@ impl TickersTable {
                 .map(|_| Message::DebounceExchangeFetchTick);
 
         let mut subs = vec![stats_fetch, debounce_tick];
-        if self.is_shown && self.preferences.show_sparklines() {
+        if self.is_shown && self.catalog.preferences().show_sparklines() {
             subs.push(SparklineStore::subscription().map(Message::Sparklines));
         }
 
@@ -358,7 +350,8 @@ impl TickersTable {
     }
 
     fn active_venues(&self) -> impl Iterator<Item = Venue> + '_ {
-        self.preferences
+        self.catalog
+            .preferences()
             .selected_exchanges()
             .iter()
             .copied()
@@ -371,14 +364,14 @@ impl TickersTable {
                 available_markets(venue)
                     .iter()
                     .copied()
-                    .filter(|market| self.preferences.is_market_selected(market))
+                    .filter(|market| self.catalog.preferences().is_market_selected(market))
                     .map(move |market| (venue, market))
             })
             .collect()
     }
 
     fn fetch_stale_sparklines(&mut self) -> Option<Task<Message>> {
-        if !self.preferences.show_sparklines() {
+        if !self.catalog.preferences().show_sparklines() {
             return None;
         }
         let targets = self.sparkline_targets();
@@ -407,22 +400,20 @@ impl TickersTable {
     }
 
     fn sync_visible_sparkline_scale(&mut self) {
-        if !self.is_shown || !self.preferences.show_sparklines() {
+        if !self.is_shown || !self.catalog.preferences().show_sparklines() {
             return;
         }
 
         self.sparklines.sync_time_buckets();
 
         let (new_max, window_tickers) = {
-            let filtered = self
-                .preferences
-                .filter_rows(&self.rows, &self.search_query, None);
+            let filtered = self.catalog.filtered();
             let now_secs = self.sparklines.now_secs();
-            let vcfg =
-                self.layout
-                    .virtual_list(&filtered, self.preferences.show_favorites(), |ticker| {
-                        self.sparklines.visible_slice(ticker, now_secs).is_some()
-                    });
+            let vcfg = self.layout.virtual_list(
+                &filtered,
+                self.catalog.preferences().show_favorites(),
+                |ticker| self.sparklines.visible_slice(ticker, now_secs).is_some(),
+            );
             let win = vcfg.window(
                 self.layout.scroll_y(),
                 self.layout.viewport_height(),
@@ -461,7 +452,7 @@ impl TickersTable {
     pub fn last_metadata_update(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         self.feeds
             .metadata()
-            .latest_update_for(self.preferences.selected_exchanges())
+            .latest_update_for(self.catalog.preferences().selected_exchanges())
     }
 
     /// Refetch metadata for all selected venues now, bypassing the cache.
@@ -469,7 +460,7 @@ impl TickersTable {
     /// freshness, so the on-disk cache is refreshed on shutdown.
     pub fn force_refresh_metadata(&mut self) -> Option<Task<Message>> {
         self.feeds
-            .force_refresh(self.preferences.selected_exchanges())
+            .force_refresh(self.catalog.preferences().selected_exchanges())
     }
 
     fn selected_stats_fetch_task(&mut self) -> Option<Task<Message>> {
@@ -490,23 +481,20 @@ impl TickersTable {
 impl TickersTable {
     /// Full table view with search, sorting, and filtering options.
     pub fn view(&self, bounds: Size) -> Element<'_, Message> {
-        let filtered = self
-            .preferences
-            .filter_rows(&self.rows, &self.search_query, None);
+        let filtered = self.catalog.filtered();
+        let prefs = self.catalog.preferences();
         let fav_n = filtered.favorites_len();
         let total_rows = filtered.len();
-        let has_any_favorites = self.preferences.has_favorites();
+        let has_any_favorites = prefs.has_favorites();
 
         let top_bar = self.top_bar();
         let sort_and_filter = self.sort_and_filter_col(total_rows);
 
-        let sep_block_height = self
-            .layout
-            .separator_height(self.preferences.show_favorites(), fav_n);
+        let sep_block_height = self.layout.separator_height(prefs.show_favorites(), fav_n);
         let now_secs = self.sparklines.now_secs();
         let virtual_list_cfg =
             self.layout
-                .virtual_list(&filtered, self.preferences.show_favorites(), |ticker| {
+                .virtual_list(&filtered, prefs.show_favorites(), |ticker| {
                     self.sparklines.visible_slice(ticker, now_secs).is_some()
                 });
         let win = virtual_list_cfg.window(self.layout.scroll_y(), bounds.height, total_rows);
@@ -572,7 +560,7 @@ impl TickersTable {
                 }
                 VirtualItemIndex::Row(data_idx) => {
                     let row_ref = filtered.get(data_idx);
-                    if let Some(display_data) = self.rows.display(&row_ref.ticker) {
+                    if let Some(display_data) = self.catalog.display(&row_ref.ticker) {
                         cards = cards.push(self.ticker_card_container(
                             &row_ref.ticker,
                             display_data,
@@ -595,7 +583,7 @@ impl TickersTable {
     }
 
     fn market_filter_btn<'a>(&'a self, label: &'a str, market: MarketKind) -> Button<'a, Message> {
-        let selected = self.preferences.is_market_selected(&market);
+        let selected = self.catalog.preferences().is_market_selected(&market);
 
         button(text(label).align_x(Alignment::Center))
             .on_press(Message::ToggleMarketFilter(market))
@@ -605,7 +593,7 @@ impl TickersTable {
     fn exchange_filter_btn<'a>(&'a self, venue: Venue) -> Element<'a, Message> {
         let status = self.feeds.venue_status(venue);
         let unavailable = !self.feeds.is_available(venue);
-        let selected = self.preferences.is_exchange_selected(&venue);
+        let selected = self.catalog.preferences().is_exchange_selected(&venue);
         let metadata_loading = self.feeds.is_metadata_in_flight(venue);
 
         let mut content = row![
@@ -722,7 +710,7 @@ impl TickersTable {
     }
 
     fn sort_and_filter_col(&self, total: usize) -> Element<'_, Message> {
-        let current_sort = self.preferences.sort();
+        let current_sort = self.catalog.preferences().sort();
         let volume_sort_button = self.sort_btn("Volume", SortOptions::VolumeAsc);
         let volume_sort = volume_sort_button.style(move |theme, status| {
             style::button::transparent(
@@ -831,7 +819,7 @@ impl TickersTable {
             row![
                 text(label),
                 icon_text(
-                    if self.preferences.sort() == desc_variant {
+                    if self.catalog.preferences().sort() == desc_variant {
                         Icon::SortDesc
                     } else {
                         Icon::SortAsc
@@ -847,7 +835,7 @@ impl TickersTable {
 
     fn top_bar(&self) -> Element<'_, Message> {
         row![
-            text_input("Search for a ticker...", &self.search_query)
+            text_input("Search for a ticker...", self.catalog.search_query())
                 .style(|theme, status| style::validated_text_input(theme, status, true))
                 .on_input(Message::UpdateSearchQuery)
                 .id("full_ticker_search_box")
@@ -875,7 +863,11 @@ impl TickersTable {
             .height(28)
             .on_press(Message::ToggleFavorites)
             .style(move |theme, status| {
-                style::button::transparent(theme, status, self.preferences.show_favorites())
+                style::button::transparent(
+                    theme,
+                    status,
+                    self.catalog.preferences().show_favorites(),
+                )
             })
         ]
         .align_y(Vertical::Center)
@@ -896,7 +888,7 @@ impl TickersTable {
             return container(self.expanded_ticker_card(
                 ticker,
                 display_data,
-                self.preferences.is_favorite(ticker),
+                self.catalog.preferences().is_favorite(ticker),
                 sparkline,
             ))
             .style(style::ticker_card)
@@ -1156,9 +1148,8 @@ impl TickersTable {
             selected_set.insert(bt.ticker);
         }
 
-        let filtered = self
-            .preferences
-            .filter_rows(&self.rows, &injected_q, Some(&selected_set));
+        let compact = self.catalog.filter_with(&injected_q, Some(&selected_set));
+        let filtered = compact.as_rows(self.catalog.rows_slice());
 
         let base_ticker_id = base_ticker.map(|bt| bt.ticker);
         let selected_count = selected_tickers.clone().map_or(0, |tickers| {
@@ -1209,7 +1200,7 @@ impl TickersTable {
         &'a self,
         vcfg: &VirtualListConfig,
         win: VirtualWindow,
-        filtered: &FilteredRows<'a>,
+        filtered: &FilteredRows<'_>,
         on_select: FSelect,
         selection_enabled: bool,
     ) -> Element<'a, M>
@@ -1337,7 +1328,7 @@ impl TickersTable {
     }
 
     fn label_with_suffix(&self, ticker: Ticker) -> String {
-        let mut s = if let Some(dd) = self.rows.display(&ticker) {
+        let mut s = if let Some(dd) = self.catalog.display(&ticker) {
             dd.display_ticker.clone()
         } else {
             let (s, _) = ticker.display_symbol_and_type();
