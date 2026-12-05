@@ -251,6 +251,16 @@ impl Sidebar {
         self.tickers_table.metadata_mut().set_cache_enabled(enabled);
     }
 
+    pub fn show_sparklines(&self) -> bool {
+        self.tickers_table.show_sparklines()
+    }
+
+    pub fn set_show_sparklines(&mut self, enabled: bool) -> Option<Task<Message>> {
+        self.tickers_table
+            .set_show_sparklines(enabled)
+            .map(|task| task.map(Message::TickersTable))
+    }
+
     pub fn force_refresh_metadata(&mut self) -> Option<Task<Message>> {
         self.tickers_table
             .force_refresh_metadata()

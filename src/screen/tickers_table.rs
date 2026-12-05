@@ -142,6 +142,20 @@ impl TickersTable {
         self.preferences.to_settings()
     }
 
+    pub fn show_sparklines(&self) -> bool {
+        self.preferences.show_sparklines()
+    }
+
+    pub fn set_show_sparklines(&mut self, enabled: bool) -> Option<Task<Message>> {
+        self.preferences.set_show_sparklines(enabled);
+        if enabled {
+            self.fetch_stale_sparklines()
+        } else {
+            self.sparklines.clear();
+            None
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Option<Action> {
         let action = self.apply(message);
         self.sync_visible_sparkline_scale();
@@ -311,6 +325,9 @@ impl TickersTable {
                 }
             }
             Message::Sparklines(msg) => {
+                if !self.preferences.show_sparklines() {
+                    return None;
+                }
                 let selected = self.sparkline_targets();
                 if let Some(task) = self.sparklines.update(msg, selected) {
                     return Some(Action::Fetch(task.map(Message::Sparklines)));
@@ -333,7 +350,7 @@ impl TickersTable {
                 .map(|_| Message::DebounceExchangeFetchTick);
 
         let mut subs = vec![stats_fetch, debounce_tick];
-        if self.is_shown {
+        if self.is_shown && self.preferences.show_sparklines() {
             subs.push(SparklineStore::subscription().map(Message::Sparklines));
         }
 
@@ -361,6 +378,9 @@ impl TickersTable {
     }
 
     fn fetch_stale_sparklines(&mut self) -> Option<Task<Message>> {
+        if !self.preferences.show_sparklines() {
+            return None;
+        }
         let targets = self.sparkline_targets();
         self.sparklines
             .fetch_stale(targets)
@@ -387,7 +407,7 @@ impl TickersTable {
     }
 
     fn sync_visible_sparkline_scale(&mut self) {
-        if !self.is_shown {
+        if !self.is_shown || !self.preferences.show_sparklines() {
             return;
         }
 

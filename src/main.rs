@@ -555,6 +555,11 @@ impl Flowsurface {
                     Some(Action::SetMetadataCaching(enabled)) => {
                         self.sidebar.set_cache_enabled(enabled);
                     }
+                    Some(Action::SetShowSparklines(enabled)) => {
+                        if let Some(task) = self.sidebar.set_show_sparklines(enabled) {
+                            return task.map(Message::Sidebar);
+                        }
+                    }
                     Some(Action::RefreshMetadata) => {
                         if let Some(task) = self.sidebar.force_refresh_metadata() {
                             return task.map(Message::Sidebar);

@@ -15,6 +15,8 @@ pub struct Settings {
     pub selected_sort_option: SortOptions,
     pub selected_exchanges: Vec<Venue>,
     pub selected_markets: Vec<MarketKind>,
+    #[serde(default)]
+    pub show_sparklines: bool,
 }
 
 impl Default for Settings {
@@ -25,6 +27,7 @@ impl Default for Settings {
             selected_sort_option: SortOptions::VolumeDesc,
             selected_exchanges: Venue::ALL.to_vec(),
             selected_markets: MarketKind::ALL.into_iter().collect(),
+            show_sparklines: false,
         }
     }
 }
@@ -153,6 +156,7 @@ pub struct Preferences {
     markets: FxHashSet<MarketKind>,
     sort: SortOptions,
     show_favorites: bool,
+    show_sparklines: bool,
 }
 
 impl From<&Settings> for Preferences {
@@ -163,6 +167,7 @@ impl From<&Settings> for Preferences {
             markets: settings.selected_markets.iter().copied().collect(),
             sort: settings.selected_sort_option,
             show_favorites: settings.show_favorites,
+            show_sparklines: settings.show_sparklines,
         }
     }
 }
@@ -175,6 +180,7 @@ impl Preferences {
             selected_sort_option: self.sort,
             selected_exchanges: self.exchanges.iter().copied().collect(),
             selected_markets: self.markets.iter().copied().collect(),
+            show_sparklines: self.show_sparklines,
         }
     }
 
@@ -198,6 +204,14 @@ impl Preferences {
 
     pub fn show_favorites(&self) -> bool {
         self.show_favorites
+    }
+
+    pub fn show_sparklines(&self) -> bool {
+        self.show_sparklines
+    }
+
+    pub fn set_show_sparklines(&mut self, enabled: bool) {
+        self.show_sparklines = enabled;
     }
 
     pub fn cycle_sort(&mut self, option: SortOptions) {

@@ -93,6 +93,15 @@ impl SparklineStore {
         self.expanded_cache.clear();
     }
 
+    pub fn clear(&mut self) {
+        self.markets.clear();
+        self.in_flight.clear();
+        self.last_attempt.clear();
+        self.bg_caches.clear();
+        self.expanded_cache.clear();
+        self.max_visible_rel_range = 0.0;
+    }
+
     pub fn clear_bg_caches(&mut self) {
         for cache in self.bg_caches.values() {
             cache.clear();
