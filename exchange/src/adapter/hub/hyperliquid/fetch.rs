@@ -7,7 +7,7 @@ use crate::{
 };
 
 use super::{
-    API_DOMAIN, HttpHub, HyperliquidLimiter, MAX_DECIMALS_PERP, SIG_FIG_LIMIT,
+    API_DOMAIN, HttpHub, HyperliquidLimiter, MAX_DECIMALS_PERP, MAX_DECIMALS_SPOT, SIG_FIG_LIMIT,
     raw_qty_unit_from_market_type,
 };
 use crate::adapter::Venue;
@@ -387,8 +387,8 @@ fn compute_tick_size(price: f64, sz_decimals: u32, market: MarketKind) -> f32 {
     }
 
     let max_system_decimals = match market {
-        MarketKind::LinearPerps => MAX_DECIMALS_PERP as i32,
-        _ => MAX_DECIMALS_PERP as i32,
+        MarketKind::Spot => MAX_DECIMALS_SPOT as i32,
+        MarketKind::InversePerps | MarketKind::LinearPerps => MAX_DECIMALS_PERP as i32,
     };
     let decimal_cap = (max_system_decimals - sz_decimals as i32).max(0);
 
