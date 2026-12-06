@@ -7,8 +7,8 @@ pub(super) const CARD_SPACING: f32 = 4.0;
 pub(super) const TICKER_CARD_BODY_HEIGHT: f32 = 56.0;
 const TICKER_CARD_HEIGHT: f32 = TICKER_CARD_BODY_HEIGHT + CARD_SPACING;
 
-const EXPANDED_CARD_BODY_HEIGHT: f32 = 260.0;
-const EXPANDED_CARD_SPARKLINE_EXTRA: f32 = 92.0;
+const EXPANDED_CARD_BODY_HEIGHT: f32 = 232.0;
+const EXPANDED_CARD_SPARKLINE_EXTRA: f32 = 88.0;
 
 const FAVORITES_SEPARATOR_HEIGHT: f32 = 12.0;
 const FAVORITES_EMPTY_HINT_HEIGHT: f32 = 32.0;
@@ -18,12 +18,14 @@ pub(super) const TOP_BAR_HEIGHT: f32 = 32.0;
 pub(super) const SORT_FILTER_SPACING: f32 = 8.0;
 pub(super) const SORT_FILTER_BTN_HEIGHT: f32 = 28.0;
 pub(super) const EXCHANGE_FILTER_SPACING: f32 = 4.0;
+pub(super) const EXCHANGE_FILTER_PADDING: f32 = 2.0;
 pub(super) const SORT_FILTER_SUMMARY_HEIGHT: f32 = 34.0;
 
 const fn sort_and_filter_height() -> f32 {
     let venue_count = Venue::ALL.len() as f32;
+    let exchange_row_h = SORT_FILTER_BTN_HEIGHT + 2.0 * EXCHANGE_FILTER_PADDING;
     let exchange_filters_h =
-        venue_count * SORT_FILTER_BTN_HEIGHT + (venue_count - 1.0) * EXCHANGE_FILTER_SPACING;
+        venue_count * exchange_row_h + (venue_count - 1.0) * EXCHANGE_FILTER_SPACING;
     // 2 thick rules (2px), 3 thin rules (1px), sort row, market row, exchange filters, summary
     let rules_h = 2.0 * 2.0 + 3.0 * 1.0;
     let rows_h = SORT_FILTER_BTN_HEIGHT * 2.0 + exchange_filters_h + SORT_FILTER_SUMMARY_HEIGHT;
@@ -56,6 +58,15 @@ impl ListLayout {
     pub(super) fn scrolled(&mut self, viewport: scrollable::Viewport) {
         self.scroll_offset = viewport.absolute_offset();
         self.viewport_height = viewport.bounds().height;
+    }
+
+    pub(super) fn set_viewport_height(&mut self, height: f32) -> bool {
+        if height > 0.0 && height.to_bits() != self.viewport_height.to_bits() {
+            self.viewport_height = height;
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn toggle_sort_options(&mut self) {

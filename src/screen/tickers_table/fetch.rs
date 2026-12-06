@@ -174,11 +174,13 @@ impl VenueFeeds {
         ) {
             self.metadata.complete_fetch(venue);
             self.unavailable.remove(&venue);
+            self.reset_loading_if_idle();
         }
     }
 
     pub(super) fn metadata_failed(&mut self, venue: Venue, err: &InternalError) -> bool {
         self.metadata.complete_fetch(venue);
+        self.reset_loading_if_idle();
 
         if self.metadata.usable_entries_for(venue).is_empty() {
             self.unavailable.insert(venue);
@@ -218,7 +220,21 @@ impl VenueFeeds {
     }
 
     pub(super) fn complete_stats(&mut self, venue: Venue) -> bool {
-        self.stats.complete_venue(venue)
+        let done = self.stats.complete_venue(venue);
+        self.reset_loading_if_idle();
+        done
+    }
+
+    pub(super) fn needs_tick(&self) -> bool {
+        self.metadata.any_in_flight()
+            || self.stats.any_in_flight()
+            || self.stats.has_pending_debounce()
+    }
+
+    fn reset_loading_if_idle(&mut self) {
+        if !self.metadata.any_in_flight() && !self.stats.any_in_flight() {
+            self.loading.phase = 0;
+        }
     }
 
     pub(super) fn tick_loading(&mut self) {
@@ -273,6 +289,10 @@ impl StatsFetchState {
 
     fn debounce_is_ready(&self, now: Instant) -> bool {
         matches!(self.debounce, DebounceState::Waiting { deadline } if now >= deadline)
+    }
+
+    fn has_pending_debounce(&self) -> bool {
+        matches!(self.debounce, DebounceState::Waiting { .. })
     }
 
     fn clear_debounce(&mut self) {

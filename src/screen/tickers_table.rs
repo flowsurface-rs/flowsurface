@@ -7,8 +7,8 @@ use self::fetch::{
     VenueStatus, available_markets,
 };
 use self::layout::{
-    CARD_SPACING, CONTENT_SPACING, EXCHANGE_FILTER_SPACING, ListLayout, OVERSCAN_BUFFER,
-    SORT_AND_FILTER_HEIGHT, SORT_FILTER_BTN_HEIGHT, SORT_FILTER_SPACING,
+    CARD_SPACING, CONTENT_SPACING, EXCHANGE_FILTER_PADDING, EXCHANGE_FILTER_SPACING, ListLayout,
+    OVERSCAN_BUFFER, SORT_AND_FILTER_HEIGHT, SORT_FILTER_BTN_HEIGHT, SORT_FILTER_SPACING,
     SORT_FILTER_SUMMARY_HEIGHT, TICKER_CARD_BODY_HEIGHT, TOP_BAR_HEIGHT, VirtualItemIndex,
     VirtualListConfig, VirtualWindow,
 };
@@ -37,7 +37,7 @@ use iced::{
     widget::{
         Button, Space, button, column, container, row, rule,
         scrollable::{self, AbsoluteOffset},
-        space, stack, text, text_input,
+        sensor, space, stack, text, text_input,
     },
 };
 use rustc_hash::FxHashSet;
@@ -63,6 +63,7 @@ pub enum Message {
     ExpandTickerCard(Option<Ticker>),
     FavoriteTicker(Ticker),
     Scrolled(scrollable::Viewport),
+    ViewportResized(f32),
     ToggleMarketFilter(MarketKind),
     ToggleExchangeFilter(Venue),
     DebounceExchangeFetchTick,
@@ -153,8 +154,11 @@ impl TickersTable {
     }
 
     pub fn update(&mut self, message: Message) -> Option<Action> {
+        let should_sync = !matches!(message, Message::DebounceExchangeFetchTick);
         let action = self.apply(message);
-        self.sync_visible_sparkline_scale();
+        if should_sync {
+            self.sync_visible_sparkline_scale();
+        }
         action
     }
 
@@ -179,6 +183,9 @@ impl TickersTable {
             }
             Message::Scrolled(viewport) => {
                 self.layout.scrolled(viewport);
+            }
+            Message::ViewportResized(height) => {
+                self.layout.set_viewport_height(height);
             }
             Message::ToggleMarketFilter(market) => {
                 if self.catalog.toggle_market(market)
@@ -337,11 +344,13 @@ impl TickersTable {
         }))
         .map(|_| Message::FetchStats);
 
-        let debounce_tick =
-            iced::time::every(Duration::from_millis(EXCHANGE_TOGGLE_DEBOUNCE_TICK_MS))
-                .map(|_| Message::DebounceExchangeFetchTick);
-
-        let mut subs = vec![stats_fetch, debounce_tick];
+        let mut subs = vec![stats_fetch];
+        if self.feeds.needs_tick() {
+            let debounce_tick =
+                iced::time::every(Duration::from_millis(EXCHANGE_TOGGLE_DEBOUNCE_TICK_MS))
+                    .map(|_| Message::DebounceExchangeFetchTick);
+            subs.push(debounce_tick);
+        }
         if self.is_shown && self.catalog.preferences().show_sparklines() {
             subs.push(SparklineStore::subscription().map(Message::Sparklines));
         }
@@ -518,15 +527,19 @@ impl TickersTable {
         }
         content = content.push(list);
 
-        scrollable::Scrollable::with_direction(
+        let scroll = scrollable::Scrollable::with_direction(
             content,
             scrollable::Direction::Vertical(
                 scrollable::Scrollbar::new().width(8).scroller_width(6),
             ),
         )
         .on_scroll(Message::Scrolled)
-        .style(style::scroll_bar)
-        .into()
+        .style(style::scroll_bar);
+
+        sensor(scroll)
+            .on_show(|size| Message::ViewportResized(size.height))
+            .on_resize(|size| Message::ViewportResized(size.height))
+            .into()
     }
 
     fn virtual_list<'a>(
@@ -672,7 +685,7 @@ impl TickersTable {
         };
 
         container(row_content)
-            .padding(2)
+            .padding(EXCHANGE_FILTER_PADDING)
             .style(style::dragger_row_container)
             .into()
     }
@@ -1016,7 +1029,7 @@ impl TickersTable {
         is_fav: bool,
         sparkline: Option<SparklineSlice<'a>>,
     ) -> Element<'a, Message> {
-        let (ticker_str, market) = ticker.display_symbol_and_type();
+        let (ticker_str, _) = ticker.display_symbol_and_type();
         let exchange_icon = style::venue_icon(ticker.exchange.venue());
 
         let init_content_btn = |content: ContentKind, ticker: Ticker, width: f32| {
@@ -1026,90 +1039,133 @@ impl TickersTable {
                 .width(Length::Fixed(width))
         };
 
-        let mut content = column![
-            row![
-                button(icon_text(Icon::Return, 11))
-                    .on_press(Message::ExpandTickerCard(None))
-                    .style(move |theme, status| style::button::transparent(theme, status, false)),
-                button(if is_fav {
-                    icon_text(Icon::StarFilled, 11)
-                } else {
-                    icon_text(Icon::Star, 11)
-                })
-                .on_press(Message::FavoriteTicker(*ticker))
-                .style(move |theme, status| { style::button::transparent(theme, status, false) }),
-            ]
-            .spacing(2),
-            row![
-                icon_text(exchange_icon, 12),
-                text(
-                    ticker_str
-                        + " "
-                        + &market.to_string()
-                        + match market {
-                            MarketKind::Spot => "",
-                            MarketKind::LinearPerps | MarketKind::InversePerps => " Perp",
-                        }
-                ),
-            ]
-            .spacing(2),
-        ]
-        .padding(padding::top(8).right(16).left(16).bottom(16))
-        .spacing(12);
+        let header_btn = button(
+            container(
+                column![
+                    row![
+                        icon_text(exchange_icon, 11),
+                        text(ticker.exchange.to_string())
+                            .size(style::text_size::SMALL)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .style(|theme: &Theme| iced::widget::text::Style {
+                                color: Some(
+                                    theme
+                                        .extended_palette()
+                                        .background
+                                        .base
+                                        .text
+                                        .scale_alpha(0.65),
+                                ),
+                            }),
+                    ]
+                    .spacing(4)
+                    .align_y(Vertical::Center),
+                    text(ticker_str).wrapping(iced::widget::text::Wrapping::None),
+                ]
+                .spacing(2),
+            )
+            .center_y(Length::Fill),
+        )
+        .padding([4, 8])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .on_press(Message::ExpandTickerCard(None))
+        .style(move |theme, status| style::button::transparent(theme, status, false));
+
+        let star_btn = button(
+            container(if is_fav {
+                icon_text(Icon::StarFilled, 13)
+            } else {
+                icon_text(Icon::Star, 13)
+            })
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+        )
+        .padding([4, 8])
+        .width(Length::Fixed(34.0))
+        .height(Length::Fill)
+        .on_press(Message::FavoriteTicker(*ticker))
+        .style(move |theme, status| style::button::transparent(theme, status, false));
+
+        let header_row = container(
+            row![header_btn, star_btn]
+                .spacing(4)
+                .height(Length::Fixed(40.0)),
+        )
+        .padding(padding::top(8).left(8).right(8));
 
         let expanded_h = ListLayout::expanded_card_height(sparkline.is_some());
 
+        let mut body = column![]
+            .padding(padding::top(6).right(16).left(16).bottom(12))
+            .spacing(8);
+
         if let Some(slice) = sparkline {
-            content = content.push(
+            body = body.push(
                 self.sparklines
                     .canvas_expanded(slice, display_data.card_color_alpha >= 0.0),
             );
         }
 
-        container(
-            content
-                .push(
-                    container(
-                        column![
-                            row![
-                                text("Last Updated Price: ").size(crate::style::text_size::SMALL),
-                                Space::new().width(Length::Fill).height(Length::Shrink),
-                                text(display_data.mark_price_display.as_deref().unwrap_or("-"))
-                            ],
-                            row![
-                                text("Daily Change: ").size(crate::style::text_size::SMALL),
-                                Space::new().width(Length::Fill).height(Length::Shrink),
-                                text(&display_data.daily_change_pct),
-                            ],
-                            row![
-                                text("Daily Volume: ").size(crate::style::text_size::SMALL),
-                                Space::new().width(Length::Fill).height(Length::Shrink),
-                                text(&display_data.volume_display),
-                            ],
-                        ]
-                        .spacing(2),
-                    )
-                    .style(|theme: &Theme| {
-                        let palette = theme.extended_palette();
-                        iced::widget::container::Style {
-                            text_color: Some(palette.background.base.text.scale_alpha(0.9)),
-                            ..Default::default()
-                        }
-                    }),
-                )
-                .push(
+        let stat_value = |val: &'a str| {
+            text(val)
+                .size(style::text_size::SMALL)
+                .style(|theme: &Theme| iced::widget::text::Style {
+                    color: Some(
+                        theme
+                            .extended_palette()
+                            .background
+                            .base
+                            .text
+                            .scale_alpha(0.9),
+                    ),
+                })
+        };
+
+        body = body
+            .push(
+                container(
                     column![
-                        init_content_btn(ContentKind::ShaderHeatmap, *ticker, 180.0),
-                        init_content_btn(ContentKind::CandlestickChart, *ticker, 180.0),
-                        init_content_btn(ContentKind::TimeAndSales, *ticker, 160.0),
-                        init_content_btn(ContentKind::Ladder, *ticker, 160.0),
+                        row![
+                            text("Price").size(style::text_size::SMALL),
+                            Space::new().width(Length::Fill).height(Length::Shrink),
+                            stat_value(display_data.mark_price_display.as_deref().unwrap_or("-")),
+                        ],
+                        row![
+                            text("24h Change").size(style::text_size::SMALL),
+                            Space::new().width(Length::Fill).height(Length::Shrink),
+                            stat_value(&display_data.daily_change_pct),
+                        ],
+                        row![
+                            text("24h Volume").size(style::text_size::SMALL),
+                            Space::new().width(Length::Fill).height(Length::Shrink),
+                            stat_value(&display_data.volume_display),
+                        ],
                     ]
-                    .width(Length::Fill)
                     .spacing(2),
-                ),
-        )
-        .height(Length::Fixed(expanded_h))
-        .into()
+                )
+                .style(|theme: &Theme| {
+                    let palette = theme.extended_palette();
+                    iced::widget::container::Style {
+                        text_color: Some(palette.background.base.text.scale_alpha(0.65)),
+                        ..Default::default()
+                    }
+                }),
+            )
+            .push(
+                column![
+                    init_content_btn(ContentKind::ShaderHeatmap, *ticker, 180.0),
+                    init_content_btn(ContentKind::CandlestickChart, *ticker, 180.0),
+                    init_content_btn(ContentKind::TimeAndSales, *ticker, 160.0),
+                    init_content_btn(ContentKind::Ladder, *ticker, 160.0),
+                ]
+                .width(Length::Fill)
+                .spacing(2),
+            );
+
+        container(column![header_row, body])
+            .height(Length::Fixed(expanded_h))
+            .into()
     }
 }
 

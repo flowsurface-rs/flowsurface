@@ -1,11 +1,12 @@
 use crate::connector::api::sparklines as api;
-use crate::style::text_size;
+use crate::style::{AZERET_MONO, text_size};
+use crate::widget::chart::legend_background_color;
 use exchange::{
     Ticker,
     adapter::{MarketKind, Venue},
 };
 use iced::{
-    Border, Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme, mouse, padding,
+    Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme, mouse,
     widget::{Space, canvas, column, container, row, stack, text},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -25,8 +26,8 @@ const SPARKLINE_DARK_OPACITY_SCALE: f32 = 1.0;
 const SPARKLINE_LIGHT_OPACITY_SCALE: f32 = 2.0;
 
 const EXPANDED_HEIGHT: f32 = 80.0;
-const EXPANDED_PADDING: f32 = 6.0;
 const EXPANDED_LINE_WIDTH: f32 = 1.5;
+const EXPANDED_PADDING: f32 = EXPANDED_LINE_WIDTH * 0.5;
 const EXPANDED_AREA_ALPHA: f32 = 0.22;
 const EXPANDED_LINE_ALPHA: f32 = 0.85;
 
@@ -281,18 +282,25 @@ impl SparklineStore {
         .height(Length::Fill);
 
         let muted_label = |label: String, alpha: f32| {
-            text(label)
-                .size(text_size::TINY)
-                .style(move |theme: &Theme| iced::widget::text::Style {
-                    color: Some(
-                        theme
-                            .extended_palette()
-                            .background
-                            .base
-                            .text
-                            .scale_alpha(alpha),
-                    ),
-                })
+            container(text(label).size(text_size::TINY).font(AZERET_MONO).style(
+                move |theme: &Theme| {
+                    iced::widget::text::Style {
+                        color: Some(
+                            theme
+                                .extended_palette()
+                                .background
+                                .base
+                                .text
+                                .scale_alpha(alpha),
+                        ),
+                    }
+                },
+            ))
+            .padding([1, 3])
+            .style(|theme: &Theme| iced::widget::container::Style {
+                background: Some(legend_background_color(theme.extended_palette()).into()),
+                ..Default::default()
+            })
         };
 
         let mut top_row = row![
@@ -311,7 +319,6 @@ impl SparklineStore {
             Space::new().width(Length::Shrink).height(Length::Fill),
             bottom_row,
         ]
-        .padding(padding::top(4).bottom(4).left(6).right(6))
         .width(Length::Fill)
         .height(Length::Fill);
 
@@ -333,10 +340,6 @@ impl SparklineStore {
                     }
                     .into(),
                 ),
-                border: Border {
-                    radius: 4.0.into(),
-                    ..Default::default()
-                },
                 ..Default::default()
             }
         })
