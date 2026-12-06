@@ -4,14 +4,18 @@ use iced::widget::scrollable::{self, AbsoluteOffset};
 
 pub(super) const OVERSCAN_BUFFER: usize = 3;
 pub(super) const CARD_SPACING: f32 = 4.0;
+pub(super) const COMPACT_ROW_HEIGHT: f32 = 28.0;
 pub(super) const TICKER_CARD_BODY_HEIGHT: f32 = 56.0;
 const TICKER_CARD_HEIGHT: f32 = TICKER_CARD_BODY_HEIGHT + CARD_SPACING;
 
 const EXPANDED_CARD_BODY_HEIGHT: f32 = 232.0;
 const EXPANDED_CARD_SPARKLINE_EXTRA: f32 = 88.0;
 
-const FAVORITES_SEPARATOR_HEIGHT: f32 = 12.0;
-const FAVORITES_EMPTY_HINT_HEIGHT: f32 = 32.0;
+pub(super) const RULE_HEIGHT: f32 = 1.0;
+pub(super) const FAVORITES_SEPARATOR_PAD: f32 = 4.0;
+const FAVORITES_SEPARATOR_HEIGHT: f32 = 2.0 * FAVORITES_SEPARATOR_PAD + RULE_HEIGHT;
+const FAVORITES_EMPTY_SEPARATOR_HEIGHT: f32 =
+    SORT_FILTER_SUMMARY_HEIGHT + SORT_FILTER_SPACING + RULE_HEIGHT + FAVORITES_SEPARATOR_PAD;
 
 pub(super) const CONTENT_SPACING: f32 = 8.0;
 pub(super) const TOP_BAR_HEIGHT: f32 = 32.0;
@@ -19,15 +23,15 @@ pub(super) const SORT_FILTER_SPACING: f32 = 8.0;
 pub(super) const SORT_FILTER_BTN_HEIGHT: f32 = 28.0;
 pub(super) const EXCHANGE_FILTER_SPACING: f32 = 4.0;
 pub(super) const EXCHANGE_FILTER_PADDING: f32 = 2.0;
-pub(super) const SORT_FILTER_SUMMARY_HEIGHT: f32 = 34.0;
+pub(super) const SORT_FILTER_SUMMARY_HEIGHT: f32 = 18.0;
 
 const fn sort_and_filter_height() -> f32 {
     let venue_count = Venue::ALL.len() as f32;
     let exchange_row_h = SORT_FILTER_BTN_HEIGHT + 2.0 * EXCHANGE_FILTER_PADDING;
     let exchange_filters_h =
         venue_count * exchange_row_h + (venue_count - 1.0) * EXCHANGE_FILTER_SPACING;
-    // 2 thick rules (2px), 3 thin rules (1px), sort row, market row, exchange filters, summary
-    let rules_h = 2.0 * 2.0 + 3.0 * 1.0;
+    // 5 horizontal rules (1px), sort row, market row, exchange filters, summary
+    let rules_h = 5.0 * RULE_HEIGHT;
     let rows_h = SORT_FILTER_BTN_HEIGHT * 2.0 + exchange_filters_h + SORT_FILTER_SUMMARY_HEIGHT;
     // 9 children => 8 gaps of SORT_FILTER_SPACING
     rules_h + rows_h + 8.0 * SORT_FILTER_SPACING
@@ -85,10 +89,6 @@ impl ListLayout {
         true
     }
 
-    pub(super) fn collapse(&mut self) -> bool {
-        self.expanded.take().is_some()
-    }
-
     pub(super) fn expanded(&self) -> Option<Ticker> {
         self.expanded
     }
@@ -111,16 +111,13 @@ impl ListLayout {
             }
     }
 
-    pub(super) fn separator_height(&self, show_favorites: bool, fav_n: usize) -> f32 {
-        if show_favorites {
-            FAVORITES_SEPARATOR_HEIGHT
-                + if fav_n == 0 {
-                    FAVORITES_EMPTY_HINT_HEIGHT
-                } else {
-                    0.0
-                }
-        } else {
+    pub(super) fn separator_height(show_favorites: bool, fav_n: usize) -> f32 {
+        if !show_favorites {
             0.0
+        } else if fav_n == 0 {
+            FAVORITES_EMPTY_SEPARATOR_HEIGHT
+        } else {
+            FAVORITES_SEPARATOR_HEIGHT
         }
     }
 
@@ -140,7 +137,7 @@ impl ListLayout {
         expanded_has_sparkline: impl Fn(&Ticker) -> bool,
     ) -> VirtualListConfig {
         let fav_n = rows.favorites_len();
-        let sep_block_height = self.separator_height(show_favorites, fav_n);
+        let sep_block_height = Self::separator_height(show_favorites, fav_n);
         let gap = show_favorites.then_some((fav_n, sep_block_height + CARD_SPACING));
 
         let expanded = self.expanded.and_then(|expanded_ticker| {
@@ -165,13 +162,33 @@ impl ListLayout {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VirtualListConfig {
-    pub(super) row_height: f32,
-    pub(super) header_offset: f32,
-    pub(super) overscan: usize,
+    row_height: f32,
+    header_offset: f32,
+    overscan: usize,
     /// Optional (virtual_index, height) for a non-row separator (e.g. favorites divider).
-    pub(super) gap: Option<(usize, f32)>,
+    gap: Option<(usize, f32)>,
     /// Optional (virtual_index, height) for an expanded ticker card.
-    pub(super) expanded: Option<(usize, f32)>,
+    expanded: Option<(usize, f32)>,
+}
+
+fn header_offset_compact(selected_count: usize) -> f32 {
+    const GAP: f32 = 8.0;
+
+    let selected_block_height = if selected_count > 0 {
+        let rows_h = (selected_count as f32) * COMPACT_ROW_HEIGHT;
+        let gaps_h = ((selected_count.saturating_sub(1)) as f32) * 2.0;
+        rows_h + gaps_h
+    } else {
+        0.0
+    };
+
+    TOP_BAR_HEIGHT
+        + GAP
+        + if selected_count > 0 {
+            selected_block_height + RULE_HEIGHT + (2.0 * GAP)
+        } else {
+            0.0
+        }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +208,16 @@ pub(super) struct VirtualWindow {
 }
 
 impl VirtualListConfig {
+    pub(super) fn compact(selected_count: usize) -> Self {
+        Self {
+            row_height: COMPACT_ROW_HEIGHT,
+            header_offset: header_offset_compact(selected_count),
+            overscan: OVERSCAN_BUFFER,
+            gap: None,
+            expanded: None,
+        }
+    }
+
     fn virtual_count(&self, total_rows: usize) -> usize {
         total_rows + self.gap.map(|_| 1).unwrap_or(0)
     }

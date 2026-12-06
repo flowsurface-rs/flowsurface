@@ -379,7 +379,7 @@ impl Settings {
             column![open_data_folder,].spacing(8),
             column![text("Sidebar position").size(crate::style::text_size::SECTION), sidebar_pos_picklist,].spacing(12),
             column![text("Time zone").size(crate::style::text_size::SECTION), timezone_picklist,].spacing(12),
-            column![text("Market data").size(crate::style::text_size::SECTION), column![show_sparklines_checkbox, size_in_quote_ccy_checkbox , cache_metadata_checkbox].spacing(4)].spacing(12),
+            column![text("Market data").size(crate::style::text_size::SECTION), column![show_sparklines_checkbox, size_in_quote_ccy_checkbox, cache_metadata_checkbox].spacing(4)].spacing(12),
             column![text("Theme").size(crate::style::text_size::SECTION), theme_picklist,].spacing(12),
             column![text("Interface scale").size(crate::style::text_size::SECTION), scale_factor,].spacing(12),
             column![text("Rendering").size(crate::style::text_size::SECTION), antialiasing_checkbox,].spacing(12),

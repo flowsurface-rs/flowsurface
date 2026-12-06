@@ -7,8 +7,9 @@ use self::fetch::{
     VenueStatus, available_markets,
 };
 use self::layout::{
-    CARD_SPACING, CONTENT_SPACING, EXCHANGE_FILTER_PADDING, EXCHANGE_FILTER_SPACING, ListLayout,
-    OVERSCAN_BUFFER, SORT_AND_FILTER_HEIGHT, SORT_FILTER_BTN_HEIGHT, SORT_FILTER_SPACING,
+    CARD_SPACING, COMPACT_ROW_HEIGHT, CONTENT_SPACING, EXCHANGE_FILTER_PADDING,
+    EXCHANGE_FILTER_SPACING, FAVORITES_SEPARATOR_PAD, ListLayout, RULE_HEIGHT,
+    SORT_AND_FILTER_HEIGHT, SORT_FILTER_BTN_HEIGHT, SORT_FILTER_SPACING,
     SORT_FILTER_SUMMARY_HEIGHT, TICKER_CARD_BODY_HEIGHT, TOP_BAR_HEIGHT, VirtualItemIndex,
     VirtualListConfig, VirtualWindow,
 };
@@ -22,8 +23,8 @@ use data::{
     MarketMetadata, MetadataSource,
     layout::pane::ContentKind,
     tickers_table::{
-        FilteredRows, PriceChange, Settings, SortOptions, TickerCatalog, TickerDisplayData,
-        market_suffix,
+        FilteredRows, FormattedPrice, PriceChange, Settings, SortOptions, TickerCatalog,
+        TickerDisplayData, market_suffix,
     },
 };
 use exchange::{
@@ -42,8 +43,6 @@ use iced::{
 };
 use rustc_hash::FxHashSet;
 use std::{collections::HashMap, time::Duration};
-
-const COMPACT_ROW_HEIGHT: f32 = 28.0;
 
 const EXCHANGE_UNAVAILABLE_TOOLTIP: &str = "Metadata unavailable.\nCheck logs for details.";
 
@@ -174,9 +173,7 @@ impl TickersTable {
                 self.layout.toggle_sort_options();
             }
             Message::ExpandTickerCard(is_ticker) => {
-                if self.layout.expand(is_ticker) {
-                    self.sparklines.clear_expanded_cache();
-                }
+                self.set_expanded(is_ticker);
             }
             Message::FavoriteTicker(ticker) => {
                 self.catalog.toggle_favorite(ticker);
@@ -236,15 +233,7 @@ impl TickersTable {
                 self.catalog.toggle_show_favorites();
             }
             Message::TickerSelected(ticker, content) => {
-                let ticker_info = self
-                    .feeds
-                    .metadata()
-                    .tickers()
-                    .get(&ticker)
-                    .cloned()
-                    .flatten();
-
-                if let Some(ticker_info) = ticker_info {
+                if let Some(ticker_info) = self.feeds.metadata().ticker_info(&ticker) {
                     return Some(Action::TickerSelected(ticker_info, content));
                 } else {
                     log::warn!(
@@ -254,9 +243,10 @@ impl TickersTable {
                 }
             }
             Message::ToggleTable => {
-                self.is_shown = !self.is_shown;
-
                 if self.is_shown {
+                    self.hide();
+                } else {
+                    self.is_shown = true;
                     self.catalog.reset_price_flash(self.feeds.metadata());
 
                     if let Some(task) = self.fetch_stale_sparklines() {
@@ -267,8 +257,6 @@ impl TickersTable {
                     }
 
                     return Some(Action::FocusWidget("full_ticker_search_box".into()));
-                } else {
-                    self.sparklines.clear_all_caches();
                 }
             }
             Message::FetchStats => {
@@ -390,22 +378,48 @@ impl TickersTable {
     }
 
     pub fn theme_updated(&mut self) {
-        self.sparklines.clear_bg_caches();
-        self.sparklines.clear_expanded_cache();
+        self.sparklines.invalidate_caches();
     }
 
-    pub fn collapse_or_hide(&mut self) -> bool {
-        if self.layout.collapse() {
+    fn set_expanded(&mut self, ticker: Option<Ticker>) -> bool {
+        if self.layout.expand(ticker) {
             self.sparklines.clear_expanded_cache();
-            self.sync_visible_sparkline_scale();
-            true
-        } else if self.is_shown {
-            self.is_shown = false;
-            self.sparklines.clear_all_caches();
             true
         } else {
             false
         }
+    }
+
+    fn hide(&mut self) {
+        self.is_shown = false;
+        self.sparklines.evict_caches();
+    }
+
+    pub fn collapse_or_hide(&mut self) -> bool {
+        if self.set_expanded(None) {
+            self.sync_visible_sparkline_scale();
+            true
+        } else if self.is_shown {
+            self.hide();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn virtual_window(
+        &self,
+        filtered: &FilteredRows<'_>,
+        viewport_h: f32,
+        now_secs: u64,
+    ) -> (VirtualListConfig, VirtualWindow) {
+        let vcfg = self.layout.virtual_list(
+            filtered,
+            self.catalog.preferences().show_favorites(),
+            |ticker| self.sparklines.visible_slice(ticker, now_secs).is_some(),
+        );
+        let win = vcfg.window(self.layout.scroll_y(), viewport_h, filtered.len());
+        (vcfg, win)
     }
 
     fn sync_visible_sparkline_scale(&mut self) {
@@ -418,16 +432,8 @@ impl TickersTable {
         let (new_max, window_tickers) = {
             let filtered = self.catalog.filtered();
             let now_secs = self.sparklines.now_secs();
-            let vcfg = self.layout.virtual_list(
-                &filtered,
-                self.catalog.preferences().show_favorites(),
-                |ticker| self.sparklines.visible_slice(ticker, now_secs).is_some(),
-            );
-            let win = vcfg.window(
-                self.layout.scroll_y(),
-                self.layout.viewport_height(),
-                filtered.len(),
-            );
+            let (vcfg, win) =
+                self.virtual_window(&filtered, self.layout.viewport_height(), now_secs);
 
             let window_tickers = (win.first..win.last)
                 .filter_map(|idx| match vcfg.virtual_to_item(idx) {
@@ -499,14 +505,9 @@ impl TickersTable {
         let top_bar = self.top_bar();
         let sort_and_filter = self.sort_and_filter_col(total_rows);
 
-        let sep_block_height = self.layout.separator_height(prefs.show_favorites(), fav_n);
+        let sep_block_height = ListLayout::separator_height(prefs.show_favorites(), fav_n);
         let now_secs = self.sparklines.now_secs();
-        let virtual_list_cfg =
-            self.layout
-                .virtual_list(&filtered, prefs.show_favorites(), |ticker| {
-                    self.sparklines.visible_slice(ticker, now_secs).is_some()
-                });
-        let win = virtual_list_cfg.window(self.layout.scroll_y(), bounds.height, total_rows);
+        let (virtual_list_cfg, win) = self.virtual_window(&filtered, bounds.height, now_secs);
 
         let list = self.virtual_list(
             &virtual_list_cfg,
@@ -578,7 +579,6 @@ impl TickersTable {
                             &row_ref.ticker,
                             display_data,
                             now_secs,
-                            self.sparklines.max_rel_range(),
                         ));
                     }
                 }
@@ -598,16 +598,15 @@ impl TickersTable {
     fn market_filter_btn<'a>(&'a self, label: &'a str, market: MarketKind) -> Button<'a, Message> {
         let selected = self.catalog.preferences().is_market_selected(&market);
 
-        button(text(label).align_x(Alignment::Center))
+        button(text(label).center())
+            .padding(padding::horizontal(10))
             .on_press(Message::ToggleMarketFilter(market))
             .style(move |theme, status| style::button::transparent(theme, status, selected))
     }
 
     fn exchange_filter_btn<'a>(&'a self, venue: Venue) -> Element<'a, Message> {
         let status = self.feeds.venue_status(venue);
-        let unavailable = !self.feeds.is_available(venue);
         let selected = self.catalog.preferences().is_exchange_selected(&venue);
-        let metadata_loading = self.feeds.is_metadata_in_flight(venue);
 
         let mut content = row![
             icon_text(style::venue_icon(venue), 12).align_x(Alignment::Center),
@@ -615,13 +614,17 @@ impl TickersTable {
         ]
         .spacing(4)
         .width(Length::Fill)
+        .height(Length::Fill)
         .align_y(Vertical::Center);
 
         match status {
-            VenueStatus::Loading(dots) => {
+            VenueStatus::Loading(dots)
+            | VenueStatus::Unavailable {
+                retrying: Some(dots),
+            } => {
                 content = content.push(text(dots));
             }
-            VenueStatus::Unavailable => {
+            VenueStatus::Unavailable { retrying: None } => {
                 let unavailable_mark = text("!").style(move |theme: &Theme| {
                     let palette = theme.extended_palette();
                     iced::widget::text::Style {
@@ -633,6 +636,7 @@ impl TickersTable {
             VenueStatus::Ready => {}
         }
 
+        let unavailable = matches!(status, VenueStatus::Unavailable { .. });
         if selected && !unavailable {
             content = content
                 .push(space::horizontal())
@@ -640,6 +644,7 @@ impl TickersTable {
         }
 
         let btn = button(content)
+            .padding(padding::horizontal(10))
             .style(move |theme, status| style::button::modifier(theme, status, selected))
             .width(Length::Fill)
             .height(Length::Fixed(SORT_FILTER_BTN_HEIGHT));
@@ -652,36 +657,40 @@ impl TickersTable {
 
         let btn_with_tooltip = tooltip_with_delay(
             btn,
-            if unavailable {
-                Some(EXCHANGE_UNAVAILABLE_TOOLTIP)
-            } else {
-                None
-            },
+            unavailable.then_some(EXCHANGE_UNAVAILABLE_TOOLTIP),
             iced::widget::tooltip::Position::Top,
             Duration::from_millis(250),
         );
 
-        let row_content: Element<'a, Message> = if unavailable {
-            let retry_btn = button(text("Retry"))
+        let row_content: Element<'a, Message> = match status {
+            VenueStatus::Unavailable { retrying } => {
+                let retry_btn = button(
+                    text("Retry")
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center)
+                        .height(Length::Fill),
+                )
+                .padding(padding::horizontal(10))
+                .height(Length::Fixed(SORT_FILTER_BTN_HEIGHT))
                 .style(move |theme, status| style::button::bordered_toggle(theme, status, false));
 
-            let retry_btn = if metadata_loading {
-                retry_btn
-            } else {
-                retry_btn.on_press(Message::RetryMetadataFetch(venue))
-            };
+                let retry_btn = if retrying.is_some() {
+                    retry_btn
+                } else {
+                    retry_btn.on_press(Message::RetryMetadataFetch(venue))
+                };
 
-            let controls = row![retry_btn]
-                .spacing(2)
-                .align_y(Vertical::Center)
-                .width(Length::Shrink);
+                let controls = row![retry_btn]
+                    .spacing(2)
+                    .align_y(Vertical::Center)
+                    .width(Length::Shrink);
 
-            row![container(btn_with_tooltip).width(Length::Fill), controls]
-                .spacing(4)
-                .align_y(Vertical::Center)
-                .into()
-        } else {
-            btn_with_tooltip
+                row![container(btn_with_tooltip).width(Length::Fill), controls]
+                    .spacing(4)
+                    .align_y(Vertical::Center)
+                    .into()
+            }
+            _ => btn_with_tooltip,
         };
 
         container(row_content)
@@ -695,31 +704,39 @@ impl TickersTable {
         sep_block_height: f32,
         has_any_favorites: bool,
     ) -> Element<'a, Message> {
-        let col = if fav_n == 0 {
+        if fav_n == 0 {
             let hint = if has_any_favorites {
                 "No favorited tickers match filters"
             } else {
                 "Favorited tickers will appear here"
             };
-            column![
-                text(hint).size(crate::style::text_size::SMALL),
-                rule::horizontal(2.0).style(style::split_ruler),
-            ]
-            .spacing(8)
-            .align_x(Horizontal::Center)
-            .width(Length::Fill)
-        } else {
-            column![rule::horizontal(2.0).style(style::split_ruler),]
+            container(
+                column![
+                    container(
+                        text(hint)
+                            .size(crate::style::text_size::SMALL)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .align_x(Horizontal::Center),
+                    )
+                    .height(Length::Fixed(SORT_FILTER_SUMMARY_HEIGHT))
+                    .align_y(Vertical::Center),
+                    rule::horizontal(RULE_HEIGHT).style(style::split_ruler),
+                ]
+                .spacing(SORT_FILTER_SPACING)
                 .align_x(Horizontal::Center)
-                .spacing(16)
-                .width(Length::Fill)
-        };
-
-        container(col)
+                .width(Length::Fill),
+            )
             .width(Length::Fill)
             .height(Length::Fixed(sep_block_height))
-            .padding(padding::top(if fav_n == 0 { 12 } else { 4 }))
+            .padding(padding::bottom(FAVORITES_SEPARATOR_PAD))
             .into()
+        } else {
+            container(rule::horizontal(RULE_HEIGHT).style(style::split_ruler))
+                .width(Length::Fill)
+                .height(Length::Fixed(sep_block_height))
+                .align_y(Vertical::Center)
+                .into()
+        }
     }
 
     fn sort_and_filter_col(&self, total: usize) -> Element<'_, Message> {
@@ -767,6 +784,7 @@ impl TickersTable {
                 let ticker_str = if total == 1 { "ticker" } else { "tickers" };
                 format!("Listing {} {}", total, ticker_str)
             })
+            .wrapping(iced::widget::text::Wrapping::None)
             .align_x(Alignment::Center),
         )
         .height(Length::Fixed(SORT_FILTER_SUMMARY_HEIGHT))
@@ -774,7 +792,7 @@ impl TickersTable {
 
         container(
             column![
-                rule::horizontal(2.0).style(style::split_ruler),
+                rule::horizontal(RULE_HEIGHT).style(style::split_ruler),
                 row![
                     Space::new()
                         .width(Length::FillPortion(2))
@@ -790,7 +808,7 @@ impl TickersTable {
                 ]
                 .spacing(4)
                 .height(Length::Fixed(SORT_FILTER_BTN_HEIGHT)),
-                rule::horizontal(1.0).style(style::split_ruler),
+                rule::horizontal(RULE_HEIGHT).style(style::split_ruler),
                 row![
                     spot_market_button
                         .width(Length::Fill)
@@ -804,11 +822,11 @@ impl TickersTable {
                 ]
                 .spacing(4)
                 .height(Length::Fixed(SORT_FILTER_BTN_HEIGHT)),
-                rule::horizontal(1.0).style(style::split_ruler),
+                rule::horizontal(RULE_HEIGHT).style(style::split_ruler),
                 exchange_filters,
-                rule::horizontal(1.0).style(style::split_ruler),
+                rule::horizontal(RULE_HEIGHT).style(style::split_ruler),
                 summary,
-                rule::horizontal(2.0).style(style::split_ruler),
+                rule::horizontal(RULE_HEIGHT).style(style::split_ruler),
             ]
             .align_x(Alignment::Center)
             .spacing(SORT_FILTER_SPACING),
@@ -825,7 +843,7 @@ impl TickersTable {
         let (asc_variant, desc_variant) = match sort_option {
             SortOptions::VolumeAsc => (SortOptions::VolumeAsc, SortOptions::VolumeDesc),
             SortOptions::ChangeAsc => (SortOptions::ChangeAsc, SortOptions::ChangeDesc),
-            _ => (sort_option, sort_option), // fallback
+            _ => (sort_option, sort_option),
         };
 
         button(
@@ -841,8 +859,10 @@ impl TickersTable {
                 )
             ]
             .spacing(4)
+            .height(Length::Fill)
             .align_y(Vertical::Center),
         )
+        .padding(padding::horizontal(10))
         .on_press(Message::ChangeSortOption(asc_variant))
     }
 
@@ -894,10 +914,9 @@ impl TickersTable {
         ticker: &'a Ticker,
         display_data: &'a TickerDisplayData,
         now_secs: u64,
-        max_rel_range: f32,
     ) -> Element<'a, Message> {
+        let sparkline = self.sparklines.visible_slice(ticker, now_secs);
         if self.layout.expanded() == Some(*ticker) {
-            let sparkline = self.sparklines.visible_slice(ticker, now_secs);
             return container(self.expanded_ticker_card(
                 ticker,
                 display_data,
@@ -907,49 +926,36 @@ impl TickersTable {
             .style(style::ticker_card)
             .into();
         }
-        let sparkline = self.sparklines.visible_slice(ticker, now_secs);
-        let bg_cache = self.sparklines.bg_cache(ticker);
-        Self::ticker_card(ticker, display_data, sparkline, bg_cache, max_rel_range)
+        self.ticker_card(ticker, display_data, sparkline)
     }
 
     fn ticker_card<'a>(
+        &'a self,
         ticker: &Ticker,
         display_data: &'a TickerDisplayData,
         sparkline: Option<SparklineSlice<'a>>,
-        bg_cache: Option<&'a iced::widget::canvas::Cache>,
-        max_rel_range: f32,
     ) -> Element<'a, Message> {
         let color_column = container(column![])
             .height(Length::Fill)
             .width(Length::Fixed(2.0))
             .style(move |theme| style::ticker_card_bar(theme, display_data.card_color_alpha));
 
-        let price_display =
-            if let Some(unchanged_part) = display_data.price_unchanged_part.as_deref() {
-                let changed_part = display_data
-                    .price_changed_part
-                    .as_deref()
-                    .unwrap_or_default();
-                if changed_part.is_empty() {
-                    row![text(unchanged_part)]
-                } else {
-                    row![
-                        text(unchanged_part),
-                        text(changed_part).style(move |theme: &Theme| {
-                            let palette = theme.extended_palette();
-                            iced::widget::text::Style {
-                                color: Some(match display_data.price_change.as_ref() {
-                                    Some(PriceChange::Increased) => palette.success.base.color,
-                                    Some(PriceChange::Decreased) => palette.danger.base.color,
-                                    _ => palette.background.base.text,
-                                }),
-                            }
-                        })
-                    ]
-                }
-            } else {
-                row![text("-")]
-            };
+        let price_display = match display_data.mark_price.as_ref().map(FormattedPrice::parts) {
+            Some((unchanged_part, Some((changed_part, direction)))) => row![
+                text(unchanged_part),
+                text(changed_part).style(move |theme: &Theme| {
+                    let palette = theme.extended_palette();
+                    iced::widget::text::Style {
+                        color: Some(match direction {
+                            PriceChange::Increased => palette.success.base.color,
+                            PriceChange::Decreased => palette.danger.base.color,
+                        }),
+                    }
+                })
+            ],
+            Some((unchanged_part, None)) => row![text(unchanged_part)],
+            None => row![text("-")],
+        };
 
         let icon = icon_text(style::venue_icon(ticker.exchange.venue()), 12);
         let display_ticker = {
@@ -988,12 +994,9 @@ impl TickersTable {
 
         let body_content: Element<'a, Message> = match sparkline {
             Some(slice) => {
-                let sparkline_bg = SparklineStore::canvas_bg(
-                    slice,
-                    bg_cache,
-                    max_rel_range,
-                    display_data.card_color_alpha >= 0.0,
-                );
+                let sparkline_bg =
+                    self.sparklines
+                        .canvas_bg(ticker, slice, display_data.is_positive());
 
                 stack![sparkline_bg, text_content]
                     .width(Length::Fill)
@@ -1103,7 +1106,7 @@ impl TickersTable {
         if let Some(slice) = sparkline {
             body = body.push(
                 self.sparklines
-                    .canvas_expanded(slice, display_data.card_color_alpha >= 0.0),
+                    .canvas_expanded(slice, display_data.is_positive()),
             );
         }
 
@@ -1129,7 +1132,12 @@ impl TickersTable {
                         row![
                             text("Price").size(style::text_size::SMALL),
                             Space::new().width(Length::Fill).height(Length::Shrink),
-                            stat_value(display_data.mark_price_display.as_deref().unwrap_or("-")),
+                            stat_value(
+                                display_data
+                                    .mark_price
+                                    .as_ref()
+                                    .map_or("-", FormattedPrice::as_str),
+                            ),
                         ],
                         row![
                             text("24h Change").size(style::text_size::SMALL),
@@ -1214,16 +1222,10 @@ impl TickersTable {
                 .count()
         }) + usize::from(base_ticker_id.is_some());
 
-        let virtual_list = VirtualListConfig {
-            row_height: COMPACT_ROW_HEIGHT,
-            header_offset: self.header_offset_compact(selected_count),
-            overscan: OVERSCAN_BUFFER,
-            gap: None,
-            expanded: None,
-        };
+        let virtual_list = VirtualListConfig::compact(selected_count);
         let win = virtual_list.window(scroll_offset.y, bounds.height, filtered.len());
 
-        let top_bar = self.compact_top_bar(search_query, search_box_id, on_search);
+        let top_bar = Self::compact_top_bar(search_query, search_box_id, on_search);
         let selected_section =
             self.compact_selected_section(base_ticker, selected_tickers, on_select, selected_count);
 
@@ -1237,7 +1239,7 @@ impl TickersTable {
         if let Some(sel) = selected_section {
             content = content
                 .push(sel)
-                .push(rule::horizontal(1.0).style(style::split_ruler));
+                .push(rule::horizontal(RULE_HEIGHT).style(style::split_ruler));
         }
         content = content.push(list);
 
@@ -1279,13 +1281,7 @@ impl TickersTable {
             let row_ref = filtered.get(data_idx);
 
             let label = self.label_with_suffix(row_ref.ticker);
-            let info_opt: Option<TickerInfo> = self
-                .feeds
-                .metadata()
-                .tickers()
-                .get(&row_ref.ticker)
-                .cloned()
-                .flatten();
+            let info_opt = self.feeds.metadata().ticker_info(&row_ref.ticker);
 
             let (left_action, right_action) = if selection_enabled {
                 (
@@ -1301,7 +1297,6 @@ impl TickersTable {
                 label,
                 left_action,
                 right_action,
-                None,
                 on_select,
             );
 
@@ -1313,7 +1308,6 @@ impl TickersTable {
     }
 
     fn compact_top_bar<'a, M, FSearch>(
-        &'a self,
         search_query: &'a str,
         search_box_id: &'a iced::widget::Id,
         on_search: FSearch,
@@ -1360,7 +1354,6 @@ impl TickersTable {
                 label,
                 None,
                 None,
-                None,
                 on_select,
             ));
         }
@@ -1374,7 +1367,6 @@ impl TickersTable {
                     label,
                     Some(RowSelection::Switch(info)),
                     Some(("Remove", Some(RowSelection::Remove(info)))),
-                    None,
                     on_select,
                 ));
             }
@@ -1395,33 +1387,11 @@ impl TickersTable {
         s
     }
 
-    fn header_offset_compact(&self, selected_count: usize) -> f32 {
-        const GAP: f32 = 8.0;
-        const RULE_H: f32 = 1.0;
-
-        let selected_block_height = if selected_count > 0 {
-            let rows_h = (selected_count as f32) * COMPACT_ROW_HEIGHT;
-            let gaps_h = ((selected_count.saturating_sub(1)) as f32) * 2.0;
-            rows_h + gaps_h
-        } else {
-            0.0
-        };
-
-        TOP_BAR_HEIGHT
-            + GAP
-            + if selected_count > 0 {
-                selected_block_height + RULE_H + (2.0 * GAP)
-            } else {
-                0.0
-            }
-    }
-
     fn mini_ticker_card<'a, M, FSelect>(
         exchange: Exchange,
         label: String,
         left_action: Option<RowSelection>,
         right_label_and_action: Option<(&'static str, Option<RowSelection>)>,
-        chip_label: Option<&'static str>,
         on_select: FSelect,
     ) -> Element<'a, M>
     where
@@ -1464,18 +1434,8 @@ impl TickersTable {
             btn.into()
         });
 
-        let chip_el: Option<Element<'a, M>> = chip_label.map(|lbl| {
-            container(text(lbl).size(crate::style::text_size::SMALL))
-                .padding([2, 6])
-                .style(style::dragger_row_container)
-                .into()
-        });
-
         let mut row_content = row![left_btn].align_y(alignment::Vertical::Center);
 
-        if let Some(chip) = chip_el {
-            row_content = row_content.push(chip);
-        }
         if let Some(right) = right_el {
             row_content = row_content.push(iced::widget::rule::vertical(1.0));
             row_content = row_content.push(right);

@@ -9,7 +9,7 @@ use iced::{
     Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme, mouse,
     widget::{Space, canvas, column, container, row, stack, text},
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::time::{Duration, Instant};
 
 use crate::connector::api::sparklines::unix_now_secs;
@@ -43,11 +43,16 @@ struct CachedMarket {
     last_bucket: u64,
 }
 
+#[derive(Default)]
+struct MarketEntry {
+    cached: Option<CachedMarket>,
+    in_flight: bool,
+    last_attempt: Option<Instant>,
+}
+
 pub struct SparklineStore {
     http: reqwest::Client,
-    markets: FxHashMap<(Venue, MarketKind), CachedMarket>,
-    in_flight: FxHashSet<(Venue, MarketKind)>,
-    last_attempt: FxHashMap<(Venue, MarketKind), Instant>,
+    markets: FxHashMap<(Venue, MarketKind), MarketEntry>,
     clock_offset_secs: i64,
     bg_caches: FxHashMap<Ticker, canvas::Cache>,
     expanded_cache: canvas::Cache,
@@ -59,8 +64,6 @@ impl SparklineStore {
         Self {
             http,
             markets: FxHashMap::default(),
-            in_flight: FxHashSet::default(),
-            last_attempt: FxHashMap::default(),
             clock_offset_secs: 0,
             bg_caches: FxHashMap::default(),
             expanded_cache: canvas::Cache::default(),
@@ -77,10 +80,6 @@ impl SparklineStore {
         }
     }
 
-    pub fn max_rel_range(&self) -> f32 {
-        self.max_visible_rel_range
-    }
-
     fn sync_bg_caches(&mut self, window_tickers: &[Ticker]) {
         self.bg_caches
             .retain(|ticker, _| window_tickers.contains(ticker));
@@ -89,21 +88,23 @@ impl SparklineStore {
         }
     }
 
-    pub fn clear_all_caches(&mut self) {
+    pub fn evict_caches(&mut self) {
         self.bg_caches.clear();
+        self.expanded_cache.clear();
+    }
+
+    pub fn invalidate_caches(&mut self) {
+        self.clear_bg_caches();
         self.expanded_cache.clear();
     }
 
     pub fn clear(&mut self) {
         self.markets.clear();
-        self.in_flight.clear();
-        self.last_attempt.clear();
-        self.bg_caches.clear();
-        self.expanded_cache.clear();
+        self.evict_caches();
         self.max_visible_rel_range = 0.0;
     }
 
-    pub fn clear_bg_caches(&mut self) {
+    fn clear_bg_caches(&mut self) {
         for cache in self.bg_caches.values() {
             cache.clear();
         }
@@ -133,13 +134,18 @@ impl SparklineStore {
     pub fn sync_time_buckets(&mut self) {
         let now_secs = self.now_secs();
         let mut stale_markets = Vec::new();
+
         for (&(venue, market), entry) in &mut self.markets {
-            let bucket = entry.data.time_bucket(now_secs);
-            if bucket != entry.last_bucket {
-                entry.last_bucket = bucket;
+            let Some(cached) = &mut entry.cached else {
+                continue;
+            };
+            let bucket = cached.data.time_bucket(now_secs);
+            if bucket != cached.last_bucket {
+                cached.last_bucket = bucket;
                 stale_markets.push((venue, market));
             }
         }
+
         if !stale_markets.is_empty() {
             for (venue, market) in stale_markets {
                 self.clear_market_bg_caches(venue, market);
@@ -165,15 +171,16 @@ impl SparklineStore {
         let to_fetch: Vec<_> = targets
             .into_iter()
             .filter(|key| {
-                !self.in_flight.contains(key)
-                    && !self
-                        .markets
-                        .get(key)
-                        .is_some_and(|m| m.data.is_fresh(now_secs))
-                    && self
-                        .last_attempt
-                        .get(key)
-                        .is_none_or(|at| now.duration_since(*at) >= RETRY_COOLDOWN)
+                self.markets.get(key).is_none_or(|entry| {
+                    !entry.in_flight
+                        && !entry
+                            .cached
+                            .as_ref()
+                            .is_some_and(|m| m.data.is_fresh(now_secs))
+                        && entry
+                            .last_attempt
+                            .is_none_or(|at| now.duration_since(at) >= RETRY_COOLDOWN)
+                })
             })
             .collect();
 
@@ -184,8 +191,9 @@ impl SparklineStore {
         let tasks = to_fetch
             .into_iter()
             .map(|(venue, market)| {
-                self.in_flight.insert((venue, market));
-                self.last_attempt.insert((venue, market), now);
+                let entry = self.markets.entry((venue, market)).or_default();
+                entry.in_flight = true;
+                entry.last_attempt = Some(now);
                 self.fetch_task(venue, market)
             })
             .collect::<Vec<_>>();
@@ -201,20 +209,22 @@ impl SparklineStore {
         match message {
             Message::Refresh => self.fetch_stale(selected),
             Message::MarketLoaded(venue, market, data, offset) => {
-                self.in_flight.remove(&(venue, market));
                 if let Some(offset) = offset {
                     self.clock_offset_secs = offset;
                 }
                 let now_secs = self.now_secs();
                 let last_bucket = data.time_bucket(now_secs);
-                self.markets
-                    .insert((venue, market), CachedMarket { data, last_bucket });
+                let entry = self.markets.entry((venue, market)).or_default();
+                entry.in_flight = false;
+                entry.cached = Some(CachedMarket { data, last_bucket });
                 self.clear_market_bg_caches(venue, market);
                 self.expanded_cache.clear();
                 None
             }
             Message::MarketFailed(venue, market, err) => {
-                self.in_flight.remove(&(venue, market));
+                if let Some(entry) = self.markets.get_mut(&(venue, market)) {
+                    entry.in_flight = false;
+                }
                 log::warn!("Sparklines fetch failed for {venue:?} {market:?}: {err}");
                 None
             }
@@ -225,11 +235,8 @@ impl SparklineStore {
         let (symbol, market) = ticker.to_full_symbol_and_type();
         self.markets
             .get(&(ticker.exchange.venue(), market))
-            .and_then(|entry| entry.data.visible_slice(&symbol, now_secs))
-    }
-
-    pub fn bg_cache(&self, ticker: &Ticker) -> Option<&canvas::Cache> {
-        self.bg_caches.get(ticker)
+            .and_then(|entry| entry.cached.as_ref())
+            .and_then(|cached| cached.data.visible_slice(&symbol, now_secs))
     }
 
     fn fetch_task(&self, venue: Venue, market: MarketKind) -> Task<Message> {
@@ -243,13 +250,15 @@ impl SparklineStore {
     }
 
     pub fn canvas_bg<'a, M: 'a>(
+        &'a self,
+        ticker: &Ticker,
         slice: SparklineSlice<'a>,
-        cache: Option<&'a canvas::Cache>,
-        max_rel_range: f32,
         is_positive: bool,
     ) -> Element<'a, M> {
-        let y_scale = if max_rel_range > 0.0 {
-            (slice.rel_range / max_rel_range).clamp(0.0, 1.0).sqrt()
+        let y_scale = if self.max_visible_rel_range > 0.0 {
+            (slice.rel_range / self.max_visible_rel_range)
+                .clamp(0.0, 1.0)
+                .sqrt()
         } else {
             0.0
         };
@@ -257,7 +266,7 @@ impl SparklineStore {
             slice,
             mode: SparklineMode::Background { y_scale },
             is_positive,
-            cache,
+            cache: self.bg_caches.get(ticker),
         })
         .width(Length::Fill)
         .height(Length::Fill)

@@ -70,13 +70,14 @@ impl TickerRows {
         let mut sign_flipped = Vec::new();
         let tickers = metadata.tickers();
 
-        for (ticker, new_stats) in stats
-            .into_iter()
-            .filter(|(t, _)| tickers.contains_key(t) && t.exchange.venue() == venue)
-        {
-            let precision = tickers
-                .get(&ticker)
-                .and_then(|info| info.as_ref().map(|ti| ti.min_ticksize));
+        for (ticker, new_stats) in stats {
+            if ticker.exchange.venue() != venue {
+                continue;
+            }
+            let Some(info) = tickers.get(&ticker) else {
+                continue;
+            };
+            let precision = info.map(|ti| ti.min_ticksize);
 
             if let Some(&idx) = self.index.get(&ticker) {
                 let row = &mut self.rows[idx];
@@ -85,9 +86,9 @@ impl TickerRows {
 
                 let new_display =
                     compute_display_data(&ticker, &row.stats, previous_price, precision);
-                let new_positive = new_display.card_color_alpha >= 0.0;
+                let new_positive = new_display.is_positive();
                 if let Some(old_display) = self.display.insert(ticker, new_display)
-                    && (old_display.card_color_alpha >= 0.0) != new_positive
+                    && old_display.is_positive() != new_positive
                 {
                     sign_flipped.push(ticker);
                 }
@@ -117,12 +118,9 @@ impl TickerRows {
 
     pub fn reset_price_flash(&mut self, metadata: &MarketMetadata) {
         self.display.clear();
-        let tickers = metadata.tickers();
 
         for row in &self.rows {
-            let precision = tickers
-                .get(&row.ticker)
-                .and_then(|info| info.as_ref().map(|ti| ti.min_ticksize));
+            let precision = metadata.ticker_info(&row.ticker).map(|ti| ti.min_ticksize);
             self.display.insert(
                 row.ticker,
                 compute_display_data(&row.ticker, &row.stats, None, precision),
@@ -514,15 +512,73 @@ impl TickerCatalog {
 }
 
 #[derive(Clone)]
+pub struct FormattedPrice {
+    text: String,
+    flash: Option<(usize, PriceChange)>,
+}
+
+impl FormattedPrice {
+    fn new(
+        current_price: Price,
+        previous_price: Option<Price>,
+        precision: Option<MinTicksize>,
+    ) -> Option<Self> {
+        let precision = precision?;
+        let text = current_price.to_string(precision);
+
+        let flash = previous_price
+            .filter(|&prev| prev != current_price)
+            .and_then(|prev| {
+                let prev_str = prev.to_string(precision);
+                if prev_str == text {
+                    return None;
+                }
+
+                let direction = if current_price > prev {
+                    PriceChange::Increased
+                } else {
+                    PriceChange::Decreased
+                };
+                let split_at = prev_str
+                    .bytes()
+                    .zip(text.bytes())
+                    .position(|(p, c)| p != c)
+                    .unwrap_or_else(|| prev_str.len().min(text.len()));
+
+                Some((split_at, direction))
+            });
+
+        Some(Self { text, flash })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn parts(&self) -> (&str, Option<(&str, PriceChange)>) {
+        match self.flash {
+            Some((split_at, direction)) => (
+                &self.text[..split_at],
+                Some((&self.text[split_at..], direction)),
+            ),
+            None => (&self.text, None),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct TickerDisplayData {
     pub display_ticker: String,
     pub daily_change_pct: String,
     pub volume_display: String,
-    pub mark_price_display: Option<String>,
-    pub price_unchanged_part: Option<String>,
-    pub price_changed_part: Option<String>,
-    pub price_change: Option<PriceChange>,
+    pub mark_price: Option<FormattedPrice>,
     pub card_color_alpha: f32,
+}
+
+impl TickerDisplayData {
+    pub fn is_positive(&self) -> bool {
+        self.card_color_alpha >= 0.0
+    }
 }
 
 pub fn compare_ticker_rows_by_sort(
@@ -641,67 +697,11 @@ pub fn compute_display_data(
 ) -> TickerDisplayData {
     let (display_ticker, _market) = ticker.display_symbol_and_type();
 
-    let current_price = stats.mark_price;
-    let current_price_display = price_to_display_string(current_price, precision);
-    let price_parts = previous_price
-        .and_then(|prev_price| split_price_changes(prev_price, current_price, precision))
-        .or_else(|| {
-            current_price_display
-                .clone()
-                .map(|price| (price, String::new(), None))
-        });
-
-    let (price_unchanged_part, price_changed_part, price_change) = price_parts
-        .map(|(unchanged, changed, change)| (Some(unchanged), Some(changed), change))
-        .unwrap_or((None, None, None));
-
     TickerDisplayData {
         display_ticker,
         daily_change_pct: super::util::pct_change(stats.daily_price_chg),
         volume_display: super::util::currency_abbr(stats.daily_volume.to_f32_lossy()),
-        mark_price_display: current_price_display,
-        price_unchanged_part,
-        price_changed_part,
-        price_change,
-        card_color_alpha: { (stats.daily_price_chg / 8.0).clamp(-1.0, 1.0) },
+        mark_price: FormattedPrice::new(stats.mark_price, previous_price, precision),
+        card_color_alpha: (stats.daily_price_chg / 8.0).clamp(-1.0, 1.0),
     }
-}
-
-fn split_price_changes(
-    previous_price: Price,
-    current_price: Price,
-    precision: Option<MinTicksize>,
-) -> Option<(String, String, Option<PriceChange>)> {
-    let curr_str = price_to_display_string(current_price, precision)?;
-
-    if previous_price == current_price {
-        return Some((curr_str, String::new(), None));
-    }
-
-    let prev_str = price_to_display_string(previous_price, precision)?;
-
-    if prev_str == curr_str {
-        return Some((curr_str, String::new(), None));
-    }
-
-    let direction = Some(if current_price > previous_price {
-        PriceChange::Increased
-    } else {
-        PriceChange::Decreased
-    });
-
-    let split_index = prev_str
-        .bytes()
-        .zip(curr_str.bytes())
-        .position(|(prev, curr)| prev != curr)
-        .unwrap_or_else(|| prev_str.len().min(curr_str.len()));
-
-    let unchanged_part = curr_str[..split_index].to_string();
-    let changed_part = curr_str[split_index..].to_string();
-
-    Some((unchanged_part, changed_part, direction))
-}
-
-fn price_to_display_string(price: Price, precision: Option<MinTicksize>) -> Option<String> {
-    precision.map(|precision| price.to_string(precision))
 }

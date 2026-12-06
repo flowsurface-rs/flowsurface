@@ -65,7 +65,7 @@ impl LoadingDots {
 
 pub(super) enum VenueStatus {
     Loading(&'static str),
-    Unavailable,
+    Unavailable { retrying: Option<&'static str> },
     Ready,
 }
 
@@ -100,15 +100,16 @@ impl VenueFeeds {
         !self.unavailable.contains(&venue)
     }
 
-    pub(super) fn is_metadata_in_flight(&self, venue: Venue) -> bool {
-        self.metadata.is_in_flight(venue)
-    }
-
     pub(super) fn venue_status(&self, venue: Venue) -> VenueStatus {
-        if self.metadata.is_in_flight(venue) || self.stats.is_in_flight(venue) {
+        if self.unavailable.contains(&venue) {
+            VenueStatus::Unavailable {
+                retrying: self
+                    .metadata
+                    .is_in_flight(venue)
+                    .then(|| self.loading.dots()),
+            }
+        } else if self.metadata.is_in_flight(venue) || self.stats.is_in_flight(venue) {
             VenueStatus::Loading(self.loading.dots())
-        } else if self.unavailable.contains(&venue) {
-            VenueStatus::Unavailable
         } else {
             VenueStatus::Ready
         }
@@ -252,30 +253,34 @@ impl VenueFeeds {
     }
 }
 
+#[derive(Debug, Default)]
+struct VenueStatsFetch {
+    in_flight: bool,
+    last_started_at: Option<Instant>,
+    force_refresh: bool,
+}
+
 /// Keeps ticker-stats fetch behavior predictable and spam-safe.
 #[derive(Debug)]
 struct StatsFetchState {
     debounce: DebounceState,
-    in_flight_venues: FxHashSet<Venue>,
-    last_started_at: FxHashMap<Venue, Instant>,
-    force_refresh_venues: FxHashSet<Venue>,
+    venues: FxHashMap<Venue, VenueStatsFetch>,
 }
 
 impl Default for StatsFetchState {
     fn default() -> Self {
         Self {
             debounce: DebounceState::Idle,
-            in_flight_venues: FxHashSet::default(),
-            last_started_at: FxHashMap::default(),
-            force_refresh_venues: FxHashSet::default(),
+            venues: FxHashMap::default(),
         }
     }
 }
 
 impl StatsFetchState {
     fn on_exchange_enabled(&mut self, venue: Venue, now: Instant) {
-        if !self.last_started_at.contains_key(&venue) {
-            self.force_refresh_venues.insert(venue);
+        let entry = self.venues.entry(venue).or_default();
+        if entry.last_started_at.is_none() {
+            entry.force_refresh = true;
         }
 
         self.debounce = DebounceState::Waiting {
@@ -284,7 +289,9 @@ impl StatsFetchState {
     }
 
     fn on_exchange_disabled(&mut self, venue: Venue) {
-        self.force_refresh_venues.remove(&venue);
+        if let Some(entry) = self.venues.get_mut(&venue) {
+            entry.force_refresh = false;
+        }
     }
 
     fn debounce_is_ready(&self, now: Instant) -> bool {
@@ -307,44 +314,42 @@ impl StatsFetchState {
     ) -> Vec<Venue> {
         let mut scheduled = Vec::new();
 
-        for venue in venues.into_iter() {
-            if self.in_flight_venues.contains(&venue) {
+        for venue in venues {
+            let entry = self.venues.entry(venue).or_default();
+            if entry.in_flight {
                 continue;
             }
 
-            let force_refresh = self.force_refresh_venues.contains(&venue);
-            let within_cooldown = self
+            let within_cooldown = entry
                 .last_started_at
-                .get(&venue)
-                .is_some_and(|last| now.duration_since(*last) < min_interval);
+                .is_some_and(|last| now.duration_since(last) < min_interval);
 
-            if within_cooldown && !force_refresh {
+            if within_cooldown && !entry.force_refresh {
                 continue;
             }
 
+            entry.in_flight = true;
+            entry.last_started_at = Some(now);
+            entry.force_refresh = false;
             scheduled.push(venue);
-        }
-
-        for venue in scheduled.iter().copied() {
-            self.in_flight_venues.insert(venue);
-            self.last_started_at.insert(venue, now);
-            self.force_refresh_venues.remove(&venue);
         }
 
         scheduled
     }
 
     fn complete_venue(&mut self, venue: Venue) -> bool {
-        self.in_flight_venues.remove(&venue);
-        self.in_flight_venues.is_empty()
+        if let Some(entry) = self.venues.get_mut(&venue) {
+            entry.in_flight = false;
+        }
+        !self.any_in_flight()
     }
 
     fn is_in_flight(&self, venue: Venue) -> bool {
-        self.in_flight_venues.contains(&venue)
+        self.venues.get(&venue).is_some_and(|v| v.in_flight)
     }
 
     fn any_in_flight(&self) -> bool {
-        !self.in_flight_venues.is_empty()
+        self.venues.values().any(|v| v.in_flight)
     }
 }
 
