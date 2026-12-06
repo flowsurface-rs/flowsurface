@@ -49,6 +49,9 @@ Can be enabled in **Settings → Network**. Three modes are available:
 **Historical klines, open interest, ticker metadata/stats:** Always fetched from exchange
 REST APIs, regardless of the trade-fetch mode.
 
+**Ticker sparklines:** Optional (disabled by default); can be enabled in **Settings → Market data**.
+Fetches periodic 24h price snapshots from `https://data.flowsurface.com` for the selected exchanges and markets.
+
 ## Indicators
 
 Candlestick charts include [bundled indicators](data/indicators/README.md), more can be added manually or using the
