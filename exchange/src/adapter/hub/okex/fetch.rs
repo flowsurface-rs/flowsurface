@@ -71,9 +71,7 @@ async fn fetch_spot_metadata(
             if item["state"].as_str().unwrap_or("") != "live" {
                 return Ok(None);
             }
-            if item["quoteCcy"].as_str() != Some("USDT")
-                && item["quoteCcy"].as_str() != Some("USDC")
-            {
+            if !matches!(item["quoteCcy"].as_str(), Some("USDT" | "USDC" | "USD")) {
                 return Ok(None);
             }
             if !exchange.is_symbol_supported(symbol, true) {
