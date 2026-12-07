@@ -24,9 +24,12 @@ struct ListEnvelope<T> {
 #[derive(Deserialize, Debug)]
 struct ListResult<T> {
     list: Vec<T>,
+    #[serde(rename = "nextPageCursor", default)]
+    next_page_cursor: Option<String>,
 }
 
 const MAX_KLINE_BARS: u64 = 1_000;
+const MAX_INSTRUMENT_PAGES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,17 +73,41 @@ pub(super) async fn fetch_ticker_metadata(
         MarketKind::InversePerps => "inverse",
     };
 
-    let url = format!("{FETCH_DOMAIN}/v5/market/instruments-info?category={market}&limit=1000",);
-    let exchange_info: ListEnvelope<Value> = hub.get_json(&url, 1).await?;
+    let mut items = Vec::new();
+    let mut cursor = String::new();
+    for _ in 0..MAX_INSTRUMENT_PAGES {
+        let url = if cursor.is_empty() {
+            format!("{FETCH_DOMAIN}/v5/market/instruments-info?category={market}&limit=1000")
+        } else {
+            format!(
+                "{FETCH_DOMAIN}/v5/market/instruments-info?category={market}&limit=1000&cursor={cursor}"
+            )
+        };
+        let page: ListEnvelope<Value> = hub.get_json(&url, 1).await?;
+        items.extend(page.result.list);
+
+        let Some(next) = page.result.next_page_cursor.filter(|s| !s.is_empty()) else {
+            break;
+        };
+        if next == cursor {
+            break;
+        }
+        cursor = next;
+    }
 
     gather_items(
         Venue::Bybit,
         "ticker_metadata",
-        &exchange_info.result.list,
+        &items,
         |item| -> Result<_, String> {
             let symbol = item["symbol"].as_str().ok_or("Symbol not found")?;
 
             if !exchange.is_symbol_supported(symbol, true) {
+                return Ok(None);
+            }
+            if let Some(status) = item["status"].as_str()
+                && status != "Trading"
+            {
                 return Ok(None);
             }
             if let Some(contract_type) = item["contractType"].as_str()
