@@ -305,7 +305,6 @@ impl SparklineStore {
                     }
                 },
             ))
-            .padding([1, 3])
             .style(|theme: &Theme| iced::widget::container::Style {
                 background: Some(legend_background_color(theme.extended_palette()).into()),
                 ..Default::default()
@@ -448,9 +447,9 @@ impl<M> canvas::Program<M> for SparklineCanvas<'_> {
         };
 
         let base_color = if self.is_positive {
-            palette.success.base.color
+            palette.success.weak.color
         } else {
-            palette.danger.base.color
+            palette.danger.weak.color
         };
 
         let draw_into = |frame: &mut canvas::Frame| {
