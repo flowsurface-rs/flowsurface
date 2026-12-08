@@ -7,11 +7,11 @@ use self::fetch::{
     VenueStatus, available_markets,
 };
 use self::layout::{
-    CARD_SPACING, COMPACT_ROW_HEIGHT, CONTENT_SPACING, EXCHANGE_FILTER_PADDING,
-    EXCHANGE_FILTER_SPACING, FAVORITES_SEPARATOR_PAD, ListLayout, RULE_HEIGHT,
-    SORT_AND_FILTER_HEIGHT, SORT_FILTER_BTN_HEIGHT, SORT_FILTER_SPACING,
-    SORT_FILTER_SUMMARY_HEIGHT, TICKER_CARD_BODY_HEIGHT, TOP_BAR_HEIGHT, VirtualItemIndex,
-    VirtualListConfig, VirtualWindow,
+    CARD_SPACING, COMPACT_ROW_HEIGHT, COMPACT_ROW_SPACING, CONTENT_SPACING,
+    DEFAULT_VIEWPORT_HEIGHT, EXCHANGE_FILTER_PADDING, EXCHANGE_FILTER_SPACING,
+    FAVORITES_SEPARATOR_PAD, ListLayout, RULE_HEIGHT, SORT_AND_FILTER_HEIGHT,
+    SORT_FILTER_BTN_HEIGHT, SORT_FILTER_SPACING, SORT_FILTER_SUMMARY_HEIGHT,
+    TICKER_CARD_BODY_HEIGHT, TOP_BAR_HEIGHT, VirtualItemIndex, VirtualListConfig, VirtualWindow,
 };
 use self::sparklines::{SparklineSlice, SparklineStore};
 use crate::{
@@ -145,7 +145,9 @@ impl TickersTable {
     pub fn set_show_sparklines(&mut self, enabled: bool) -> Option<Task<Message>> {
         self.catalog.set_show_sparklines(enabled);
         if enabled {
-            self.fetch_stale_sparklines()
+            let task = self.fetch_stale_sparklines();
+            self.sync_visible_sparkline_scale();
+            task
         } else {
             self.sparklines.clear();
             None
@@ -432,8 +434,11 @@ impl TickersTable {
         let (new_max, window_tickers) = {
             let filtered = self.catalog.filtered();
             let now_secs = self.sparklines.now_secs();
-            let (vcfg, win) =
-                self.virtual_window(&filtered, self.layout.viewport_height(), now_secs);
+            let viewport_h = self
+                .layout
+                .viewport_height()
+                .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
+            let (vcfg, win) = self.virtual_window(&filtered, viewport_h, now_secs);
 
             let window_tickers = (win.first..win.last)
                 .filter_map(|idx| match vcfg.virtual_to_item(idx) {
@@ -442,12 +447,18 @@ impl TickersTable {
                 })
                 .collect::<Vec<_>>();
 
+            let expanded = self.layout.expanded();
             let max_rel_range = (win.visible_first..win.visible_last)
                 .filter_map(|idx| match vcfg.virtual_to_item(idx) {
-                    VirtualItemIndex::Row(data_idx) => self
-                        .sparklines
-                        .visible_slice(&filtered.get(data_idx).ticker, now_secs)
-                        .map(|s| s.rel_range),
+                    VirtualItemIndex::Row(data_idx) => {
+                        let ticker = &filtered.get(data_idx).ticker;
+                        if expanded == Some(*ticker) {
+                            return None;
+                        }
+                        self.sparklines
+                            .visible_slice(ticker, now_secs)
+                            .map(|s| s.rel_range)
+                    }
                     VirtualItemIndex::Gap => None,
                 })
                 .fold(0.0_f32, f32::max);
@@ -507,7 +518,8 @@ impl TickersTable {
 
         let sep_block_height = ListLayout::separator_height(prefs.show_favorites(), fav_n);
         let now_secs = self.sparklines.now_secs();
-        let (virtual_list_cfg, win) = self.virtual_window(&filtered, bounds.height, now_secs);
+        let viewport_h = self.layout.viewport_height().unwrap_or(bounds.height);
+        let (virtual_list_cfg, win) = self.virtual_window(&filtered, viewport_h, now_secs);
 
         let list = self.virtual_list(
             &virtual_list_cfg,
@@ -1230,7 +1242,7 @@ impl TickersTable {
             self.compact_virtual_list(&virtual_list, win, &filtered, on_select, selection_enabled);
 
         let mut content = column![top_bar]
-            .spacing(8)
+            .spacing(CONTENT_SPACING)
             .padding(padding::right(8))
             .width(Length::Fill);
         if let Some(sel) = selected_section {
@@ -1263,14 +1275,12 @@ impl TickersTable {
         M: 'a + Clone,
         FSelect: 'static + Copy + Fn(RowSelection) -> M,
     {
-        let top_space = Space::new()
-            .width(Length::Shrink)
-            .height(Length::Fixed(win.top_space));
-        let bottom_space = Space::new()
-            .width(Length::Shrink)
-            .height(Length::Fixed(win.bottom_space));
-
-        let mut list = column![top_space].spacing(2);
+        let mut list = column![].spacing(COMPACT_ROW_SPACING);
+        if win.top_space > 0.0 {
+            list = list.push(Space::new().width(Length::Shrink).height(Length::Fixed(
+                (win.top_space - COMPACT_ROW_SPACING).max(0.0),
+            )));
+        }
         for idx in win.first..win.last {
             let VirtualItemIndex::Row(data_idx) = vcfg.virtual_to_item(idx) else {
                 continue;
@@ -1299,7 +1309,11 @@ impl TickersTable {
 
             list = list.push(row_el);
         }
-        list = list.push(bottom_space);
+        if win.bottom_space > 0.0 {
+            list = list.push(Space::new().width(Length::Shrink).height(Length::Fixed(
+                (win.bottom_space - COMPACT_ROW_SPACING).max(0.0),
+            )));
+        }
 
         list.into()
     }

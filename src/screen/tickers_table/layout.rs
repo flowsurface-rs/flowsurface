@@ -5,6 +5,8 @@ use iced::widget::scrollable::{self, AbsoluteOffset};
 pub(super) const OVERSCAN_BUFFER: usize = 3;
 pub(super) const CARD_SPACING: f32 = 4.0;
 pub(super) const COMPACT_ROW_HEIGHT: f32 = 28.0;
+pub(super) const COMPACT_ROW_SPACING: f32 = 2.0;
+const COMPACT_ROW_PITCH: f32 = COMPACT_ROW_HEIGHT + COMPACT_ROW_SPACING;
 pub(super) const TICKER_CARD_BODY_HEIGHT: f32 = 56.0;
 const TICKER_CARD_HEIGHT: f32 = TICKER_CARD_BODY_HEIGHT + CARD_SPACING;
 
@@ -38,35 +40,28 @@ const fn sort_and_filter_height() -> f32 {
 }
 
 pub(super) const SORT_AND_FILTER_HEIGHT: f32 = sort_and_filter_height();
-const DEFAULT_VIEWPORT_HEIGHT: f32 = 800.0;
+pub(super) const DEFAULT_VIEWPORT_HEIGHT: f32 = 800.0;
 
+#[derive(Default)]
 pub(super) struct ListLayout {
     scroll_offset: AbsoluteOffset,
-    viewport_height: f32,
+    viewport_height: Option<f32>,
     expanded: Option<Ticker>,
     show_sort_options: bool,
-}
-
-impl Default for ListLayout {
-    fn default() -> Self {
-        Self {
-            scroll_offset: AbsoluteOffset::default(),
-            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
-            expanded: None,
-            show_sort_options: false,
-        }
-    }
 }
 
 impl ListLayout {
     pub(super) fn scrolled(&mut self, viewport: scrollable::Viewport) {
         self.scroll_offset = viewport.absolute_offset();
-        self.viewport_height = viewport.bounds().height;
+        let height = viewport.bounds().height;
+        if height > 0.0 {
+            self.viewport_height = Some(height);
+        }
     }
 
     pub(super) fn set_viewport_height(&mut self, height: f32) -> bool {
-        if height > 0.0 && height.to_bits() != self.viewport_height.to_bits() {
-            self.viewport_height = height;
+        if height > 0.0 && self.viewport_height.map(f32::to_bits) != Some(height.to_bits()) {
+            self.viewport_height = Some(height);
             true
         } else {
             false
@@ -97,7 +92,7 @@ impl ListLayout {
         self.scroll_offset.y
     }
 
-    pub(super) fn viewport_height(&self) -> f32 {
+    pub(super) fn viewport_height(&self) -> Option<f32> {
         self.viewport_height
     }
 
@@ -172,20 +167,18 @@ pub(super) struct VirtualListConfig {
 }
 
 fn header_offset_compact(selected_count: usize) -> f32 {
-    const GAP: f32 = 8.0;
-
     let selected_block_height = if selected_count > 0 {
         let rows_h = (selected_count as f32) * COMPACT_ROW_HEIGHT;
-        let gaps_h = ((selected_count.saturating_sub(1)) as f32) * 2.0;
+        let gaps_h = ((selected_count.saturating_sub(1)) as f32) * COMPACT_ROW_SPACING;
         rows_h + gaps_h
     } else {
         0.0
     };
 
     TOP_BAR_HEIGHT
-        + GAP
+        + CONTENT_SPACING
         + if selected_count > 0 {
-            selected_block_height + RULE_HEIGHT + (2.0 * GAP)
+            selected_block_height + RULE_HEIGHT + (2.0 * CONTENT_SPACING)
         } else {
             0.0
         }
@@ -210,7 +203,7 @@ pub(super) struct VirtualWindow {
 impl VirtualListConfig {
     pub(super) fn compact(selected_count: usize) -> Self {
         Self {
-            row_height: COMPACT_ROW_HEIGHT,
+            row_height: COMPACT_ROW_PITCH,
             header_offset: header_offset_compact(selected_count),
             overscan: OVERSCAN_BUFFER,
             gap: None,
@@ -290,7 +283,9 @@ impl VirtualListConfig {
         total_rows: usize,
     ) -> VirtualWindow {
         let vcount = self.virtual_count(total_rows);
-        let scroll_y = scroll_y.max(0.0);
+        let total_h = self.total_height(total_rows);
+        let max_scroll = (self.header_offset + total_h - viewport_h).max(0.0);
+        let scroll_y = scroll_y.clamp(0.0, max_scroll);
         let scroll_bottom = scroll_y + viewport_h;
 
         let raw_first = self.pos_to_index(scroll_y, vcount).min(vcount);
@@ -315,7 +310,6 @@ impl VirtualListConfig {
         }
         let visible_first = visible_first.unwrap_or(0);
 
-        let total_h = self.total_height(total_rows);
         let top_space = self.index_start_y(first);
         let bottom_space = (total_h - self.index_start_y(last)).max(0.0);
 
