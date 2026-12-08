@@ -18,6 +18,10 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+const INFO_REQUEST_WEIGHT: usize = 20;
+const L2_BOOK_WEIGHT: usize = 2;
+const CANDLE_SNAPSHOT_ITEMS_PER_WEIGHT: u64 = 60;
+
 #[derive(Debug, Deserialize)]
 struct HyperliquidAssetInfo {
     name: String,
@@ -127,7 +131,7 @@ async fn post_info<T: DeserializeOwned>(
     body: &Value,
 ) -> Result<T, AdapterError> {
     let url = format!("{}/info", API_DOMAIN);
-    hub.post_json(&url, 1, body).await
+    hub.post_json(&url, INFO_REQUEST_WEIGHT, body).await
 }
 
 async fn fetch_metadata(
@@ -436,7 +440,7 @@ pub(super) async fn fetch_depth_snapshot(
         "coin": symbol_str,
     });
 
-    let depth: HyperliquidDepth = hub.post_json(&url, 1, &body).await?;
+    let depth: HyperliquidDepth = hub.post_json(&url, L2_BOOK_WEIGHT, &body).await?;
 
     let bids = depth.levels[0]
         .iter()
@@ -505,7 +509,14 @@ pub(super) async fn fetch_klines(
         }
     });
 
-    let klines_data: Vec<HyperliquidKline> = hub.post_json(&url, 1, &body).await?;
+    let expected_bars = (page_to.as_u64() - from.as_u64())
+        .div_ceil(timeframe.to_milliseconds().max(1))
+        .clamp(1, max_bars);
+    let weight = INFO_REQUEST_WEIGHT
+        + usize::try_from(expected_bars.div_ceil(CANDLE_SNAPSHOT_ITEMS_PER_WEIGHT))
+            .unwrap_or(usize::MAX);
+
+    let klines_data: Vec<HyperliquidKline> = hub.post_json(&url, weight, &body).await?;
 
     let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
     let qty_norm = QtyNormalization::with_raw_qty_unit(
