@@ -1042,9 +1042,8 @@ impl TickersTable {
 
         let init_content_btn = |content: ContentKind, ticker: Ticker| {
             let label = content.to_string();
-            button(text(label).align_x(Horizontal::Center))
+            button(text(label).align_x(Horizontal::Center).width(Length::Fill))
                 .on_press(Message::TickerSelected(ticker, Some(content)))
-                .width(Length::Fill)
         };
 
         let header_btn = button(
