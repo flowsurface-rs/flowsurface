@@ -22,6 +22,7 @@ use crate::{
 use data::{
     MarketMetadata, MetadataSource,
     layout::pane::ContentKind,
+    sidebar,
     tickers_table::{
         FilteredRows, FormattedPrice, PriceChange, Settings, SortOptions, TickerCatalog,
         TickerDisplayData, market_suffix,
@@ -497,14 +498,15 @@ impl TickersTable {
 
 impl TickersTable {
     /// Full table view with search, sorting, and filtering options.
-    pub fn view(&self, bounds: Size) -> Element<'_, Message> {
+    pub fn view(&self, bounds: Size, position: sidebar::Position) -> Element<'_, Message> {
+        let is_right = position == sidebar::Position::Right;
         let filtered = self.catalog.filtered();
         let prefs = self.catalog.preferences();
         let fav_n = filtered.favorites_len();
         let total_rows = filtered.len();
         let has_any_favorites = prefs.has_favorites();
 
-        let top_bar = self.top_bar();
+        let top_bar = self.top_bar(is_right);
         let sort_and_filter = self.sort_and_filter_col(total_rows);
 
         let sep_block_height = ListLayout::separator_height(prefs.show_favorites(), fav_n);
@@ -519,6 +521,7 @@ impl TickersTable {
             sep_block_height,
             has_any_favorites,
             now_secs,
+            is_right,
         );
 
         let mut content = column![top_bar]
@@ -546,6 +549,7 @@ impl TickersTable {
             .into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn virtual_list<'a>(
         &'a self,
         vcfg: &VirtualListConfig,
@@ -554,6 +558,7 @@ impl TickersTable {
         sep_block_height: f32,
         has_any_favorites: bool,
         now_secs: u64,
+        is_right: bool,
     ) -> Element<'a, Message> {
         let fav_n = filtered.favorites_len();
 
@@ -582,6 +587,7 @@ impl TickersTable {
                             &row_ref.ticker,
                             display_data,
                             now_secs,
+                            is_right,
                         ));
                     }
                 }
@@ -869,47 +875,48 @@ impl TickersTable {
         .on_press(Message::ChangeSortOption(asc_variant))
     }
 
-    fn top_bar(&self) -> Element<'_, Message> {
-        row![
-            text_input("Search for a ticker...", self.catalog.search_query())
-                .style(|theme, status| style::validated_text_input(theme, status, true))
-                .on_input(Message::UpdateSearchQuery)
-                .id("full_ticker_search_box")
-                .align_x(Horizontal::Left)
-                .padding(6),
-            button(
-                icon_text(Icon::Sort, 14)
-                    .align_x(Horizontal::Center)
-                    .align_y(Vertical::Center)
-            )
-            .height(28)
-            .width(28)
-            .on_press(Message::ShowSortingOptions)
-            .style(move |theme, status| style::button::transparent(
-                theme,
-                status,
-                self.layout.show_sort_options()
-            )),
-            button(
-                icon_text(Icon::StarFilled, 12)
-                    .align_x(Horizontal::Center)
-                    .align_y(Vertical::Center)
-            )
-            .width(28)
-            .height(28)
-            .on_press(Message::ToggleFavorites)
-            .style(move |theme, status| {
-                style::button::transparent(
-                    theme,
-                    status,
-                    self.catalog.preferences().show_favorites(),
-                )
-            })
-        ]
-        .align_y(Vertical::Center)
-        .spacing(4)
-        .height(Length::Fixed(TOP_BAR_HEIGHT))
-        .into()
+    fn top_bar(&self, is_right: bool) -> Element<'_, Message> {
+        let search_input = text_input("Search for a ticker...", self.catalog.search_query())
+            .style(|theme, status| style::validated_text_input(theme, status, true))
+            .on_input(Message::UpdateSearchQuery)
+            .id("full_ticker_search_box")
+            .align_x(Horizontal::Left)
+            .padding(6);
+
+        let sort_btn = button(
+            icon_text(Icon::Sort, 14)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .height(28)
+        .width(28)
+        .on_press(Message::ShowSortingOptions)
+        .style(move |theme, status| {
+            style::button::transparent(theme, status, self.layout.show_sort_options())
+        });
+
+        let fav_btn = button(
+            icon_text(Icon::StarFilled, 12)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(28)
+        .height(28)
+        .on_press(Message::ToggleFavorites)
+        .style(move |theme, status| {
+            style::button::transparent(theme, status, self.catalog.preferences().show_favorites())
+        });
+
+        let bar = if is_right {
+            row![fav_btn, sort_btn, search_input]
+        } else {
+            row![search_input, sort_btn, fav_btn]
+        };
+
+        bar.align_y(Vertical::Center)
+            .spacing(4)
+            .height(Length::Fixed(TOP_BAR_HEIGHT))
+            .into()
     }
 
     fn ticker_card_container<'a>(
@@ -917,19 +924,23 @@ impl TickersTable {
         ticker: &'a Ticker,
         display_data: &'a TickerDisplayData,
         now_secs: u64,
+        is_right: bool,
     ) -> Element<'a, Message> {
         let sparkline = self.sparklines.visible_slice(ticker, now_secs);
         if self.layout.expanded() == Some(*ticker) {
+            let expanded_h = ListLayout::expanded_card_height(sparkline.is_some());
             return container(self.expanded_ticker_card(
                 ticker,
                 display_data,
                 self.catalog.preferences().is_favorite(ticker),
                 sparkline,
             ))
+            .padding(1)
+            .height(Length::Fixed(expanded_h))
             .style(style::ticker_card)
             .into();
         }
-        self.ticker_card(ticker, display_data, sparkline)
+        self.ticker_card(ticker, display_data, sparkline, is_right)
     }
 
     fn ticker_card<'a>(
@@ -937,6 +948,7 @@ impl TickersTable {
         ticker: &Ticker,
         display_data: &'a TickerDisplayData,
         sparkline: Option<SparklineSlice<'a>>,
+        is_right: bool,
     ) -> Element<'a, Message> {
         let color_column = container(column![])
             .height(Length::Fill)
@@ -962,26 +974,28 @@ impl TickersTable {
 
         let icon = icon_text(style::venue_icon(ticker.exchange.venue()), 12);
 
-        let text_content: Element<'a, Message> = column![
-            row![
-                row![icon, text(&display_data.card_ticker)]
-                    .spacing(2)
-                    .align_y(alignment::Vertical::Center),
-                Space::new().width(Length::Fill).height(Length::Shrink),
-                text(&display_data.daily_change_pct),
-            ]
-            .spacing(4)
-            .align_y(alignment::Vertical::Center),
-            row![
-                price_display,
-                Space::new().width(Length::Fill).height(Length::Shrink),
-                text(&display_data.volume_display),
+        let text_content: Element<'a, Message> = container(
+            column![
+                row![
+                    row![icon, text(&display_data.card_ticker)]
+                        .spacing(2)
+                        .align_y(alignment::Vertical::Center),
+                    Space::new().width(Length::Fill).height(Length::Shrink),
+                    text(&display_data.daily_change_pct),
+                ]
+                .spacing(4)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    price_display,
+                    Space::new().width(Length::Fill).height(Length::Shrink),
+                    text(&display_data.volume_display),
+                ]
+                .spacing(4),
             ]
             .spacing(4),
-        ]
-        .padding(padding::top(4).bottom(4))
-        .spacing(4)
-        .height(Length::Fill)
+        )
+        .center_y(Length::Fill)
+        .width(Length::Fill)
         .into();
 
         let body_content: Element<'a, Message> = match sparkline {
@@ -994,18 +1008,22 @@ impl TickersTable {
             None => text_content,
         };
 
-        let button_body: Element<'a, Message> = row![
-            color_column,
-            container(body_content)
-                .padding(padding::left(8).right(8))
-                .width(Length::Fill)
-                .height(Length::Fill),
-        ]
+        let body_container = container(body_content)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let button_body: Element<'a, Message> = if is_right {
+            row![body_container, color_column]
+        } else {
+            row![color_column, body_container]
+        }
+        .spacing(8)
         .align_y(Alignment::Center)
         .into();
 
         container(
             button(button_body)
+                .padding(9)
                 .style(style::button::ticker_card)
                 .on_press(Message::ExpandTickerCard(Some(*ticker))),
         )
@@ -1022,11 +1040,11 @@ impl TickersTable {
     ) -> Element<'a, Message> {
         let exchange_icon = style::venue_icon(ticker.exchange.venue());
 
-        let init_content_btn = |content: ContentKind, ticker: Ticker, width: f32| {
+        let init_content_btn = |content: ContentKind, ticker: Ticker| {
             let label = content.to_string();
             button(text(label).align_x(Horizontal::Center))
                 .on_press(Message::TickerSelected(ticker, Some(content)))
-                .width(Length::Fixed(width))
+                .width(Length::Fill)
         };
 
         let header_btn = button(
@@ -1072,7 +1090,7 @@ impl TickersTable {
             .center_y(Length::Fill),
         )
         .padding([4, 8])
-        .width(Length::Fixed(34.0))
+        .width(Length::Fixed(32.0))
         .height(Length::Fill)
         .on_press(Message::FavoriteTicker(*ticker))
         .style(move |theme, status| style::button::transparent(theme, status, false));
@@ -1084,10 +1102,8 @@ impl TickersTable {
         )
         .padding(padding::top(8).left(8).right(8));
 
-        let expanded_h = ListLayout::expanded_card_height(sparkline.is_some());
-
         let mut body = column![]
-            .padding(padding::top(6).right(16).left(16).bottom(12))
+            .padding(padding::top(8).right(16).left(16).bottom(12))
             .spacing(8);
 
         if let Some(slice) = sparkline {
@@ -1149,18 +1165,16 @@ impl TickersTable {
             )
             .push(
                 column![
-                    init_content_btn(ContentKind::ShaderHeatmap, *ticker, 180.0),
-                    init_content_btn(ContentKind::CandlestickChart, *ticker, 180.0),
-                    init_content_btn(ContentKind::TimeAndSales, *ticker, 160.0),
-                    init_content_btn(ContentKind::Ladder, *ticker, 160.0),
+                    init_content_btn(ContentKind::ShaderHeatmap, *ticker),
+                    init_content_btn(ContentKind::CandlestickChart, *ticker),
+                    init_content_btn(ContentKind::TimeAndSales, *ticker),
+                    init_content_btn(ContentKind::Ladder, *ticker),
                 ]
                 .width(Length::Fill)
                 .spacing(2),
             );
 
-        container(column![header_row, body])
-            .height(Length::Fixed(expanded_h))
-            .into()
+        column![header_row, body].into()
     }
 }
 

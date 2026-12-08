@@ -109,21 +109,34 @@ impl Sidebar {
 
         let nav_buttons = self.nav_buttons(is_table_open, audio_volume, tooltip_position);
 
+        let position = state.position;
+
         let tickers_table = if is_table_open {
-            column![responsive(move |size| self
+            let table = column![responsive(move |size| self
                 .tickers_table
-                .view(size)
-                .map(Message::TickersTable))]
-            .width(200)
+                .view(size, position)
+                .map(Message::TickersTable))];
+
+            match position {
+                sidebar::Position::Left => table.width(200),
+                sidebar::Position::Right => table.width(208).padding(iced::padding::left(8)),
+            }
         } else {
             column![]
         };
 
-        match state.position {
+        match position {
             sidebar::Position::Left => row![nav_buttons, tickers_table],
             sidebar::Position::Right => row![tickers_table, nav_buttons],
         }
-        .spacing(if is_table_open { 8 } else { 4 })
+        .spacing(if is_table_open {
+            match position {
+                sidebar::Position::Left => 8,
+                sidebar::Position::Right => 0,
+            }
+        } else {
+            4
+        })
         .into()
     }
 
