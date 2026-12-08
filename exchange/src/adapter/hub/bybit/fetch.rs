@@ -28,7 +28,6 @@ struct ListResult<T> {
     next_page_cursor: Option<String>,
 }
 
-const MAX_KLINE_BARS: u64 = 1_000;
 const MAX_INSTRUMENT_PAGES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -203,7 +202,8 @@ pub(super) async fn fetch_klines(
     from: UnixMs,
     to: UnixMs,
 ) -> Result<KlinePage, AdapterError> {
-    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
+    let max_bars = ticker_info.exchange().max_kline_fetch_bars();
+    let page_to = kline_page_end(from, to, timeframe, max_bars)?;
     let ticker = ticker_info.ticker;
 
     let (symbol_str, market_type) = &ticker.to_full_symbol_and_type();
@@ -231,7 +231,7 @@ pub(super) async fn fetch_klines(
     let start = from.as_u64();
     let end = page_to.saturating_sub(1).as_u64();
     let interval_ms = timeframe.to_milliseconds();
-    let num_intervals = ((end - start) / interval_ms + 1).min(MAX_KLINE_BARS);
+    let num_intervals = ((end - start) / interval_ms + 1).min(max_bars);
 
     url.push_str(&format!("&start={start}&end={end}&limit={num_intervals}"));
 

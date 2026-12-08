@@ -18,8 +18,6 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-const MAX_KLINE_BARS: u64 = 5_000;
-
 #[derive(Debug, Deserialize)]
 struct HyperliquidAssetInfo {
     name: String,
@@ -486,7 +484,8 @@ pub(super) async fn fetch_klines(
     from: UnixMs,
     to: UnixMs,
 ) -> Result<KlinePage, AdapterError> {
-    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
+    let max_bars = ticker_info.exchange().max_kline_fetch_bars();
+    let page_to = kline_page_end(from, to, timeframe, max_bars)?;
     let ticker = ticker_info.ticker;
     let interval = timeframe.to_string();
 

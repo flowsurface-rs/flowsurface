@@ -464,6 +464,17 @@ impl Exchange {
         }
     }
 
+    pub const fn max_kline_fetch_bars(&self) -> u64 {
+        match self {
+            Exchange::BinanceLinear | Exchange::BinanceInverse | Exchange::BinanceSpot => 1_000,
+            Exchange::BybitLinear | Exchange::BybitInverse | Exchange::BybitSpot => 1_000,
+            Exchange::HyperliquidLinear | Exchange::HyperliquidSpot => 5_000,
+            Exchange::OkexLinear | Exchange::OkexInverse | Exchange::OkexSpot => 300,
+            Exchange::MexcSpot => 500,
+            Exchange::MexcLinear | Exchange::MexcInverse => 2_000,
+        }
+    }
+
     pub fn is_perps(&self) -> bool {
         matches!(
             self,

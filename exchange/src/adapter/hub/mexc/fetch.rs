@@ -18,10 +18,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 
-// Spot responses are capped at 500 even with a larger requested limit.
-const MAX_SPOT_KLINE_BARS: u64 = 500;
-const MAX_PERP_KLINE_BARS: u64 = 2_000;
-
 #[derive(Deserialize)]
 struct SymbolsEnvelope {
     symbols: Vec<Value>,
@@ -381,10 +377,7 @@ pub(super) async fn fetch_klines(
     from: UnixMs,
     to: UnixMs,
 ) -> Result<KlinePage, AdapterError> {
-    let max_bars = match ticker_info.market_type() {
-        MarketKind::Spot => MAX_SPOT_KLINE_BARS,
-        MarketKind::LinearPerps | MarketKind::InversePerps => MAX_PERP_KLINE_BARS,
-    };
+    let max_bars = ticker_info.exchange().max_kline_fetch_bars();
     let page_to = kline_page_end(from, to, timeframe, max_bars)?;
     let ticker = ticker_info.ticker;
 

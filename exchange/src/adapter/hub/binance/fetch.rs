@@ -20,8 +20,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::HashMap, io::BufReader, path::PathBuf, time::UNIX_EPOCH};
 
-const MAX_KLINE_BARS: u64 = 1_000;
-
 #[derive(Deserialize, Debug, Clone)]
 struct FetchedKline(
     u64,
@@ -335,7 +333,8 @@ pub(super) async fn fetch_klines(
     from: UnixMs,
     to: UnixMs,
 ) -> Result<KlinePage, AdapterError> {
-    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
+    let max_bars = ticker_info.exchange().max_kline_fetch_bars();
+    let page_to = kline_page_end(from, to, timeframe, max_bars)?;
     let ticker = ticker_info.ticker;
 
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
@@ -352,12 +351,12 @@ pub(super) async fn fetch_klines(
     let start = from.as_u64();
     let end = page_to.saturating_sub(1).as_u64();
     let interval_ms = timeframe.to_milliseconds();
-    let num_intervals = ((end - start) / interval_ms + 1).min(MAX_KLINE_BARS);
+    let num_intervals = ((end - start) / interval_ms + 1).min(max_bars);
 
     let limit_param = if num_intervals < 3 {
         let new_start = start.saturating_sub(interval_ms * 5);
         let new_end = end.saturating_add(interval_ms * 5);
-        let num_intervals = ((new_end - new_start) / interval_ms + 1).min(MAX_KLINE_BARS);
+        let num_intervals = ((new_end - new_start) / interval_ms + 1).min(max_bars);
 
         url.push_str(&format!(
             "&startTime={new_start}&endTime={new_end}&limit={num_intervals}"

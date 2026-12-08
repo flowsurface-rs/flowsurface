@@ -29,8 +29,6 @@ struct KlineResponse {
     data: Option<Vec<Vec<Value>>>,
 }
 
-const MAX_KLINE_BARS: u64 = 300;
-
 pub(super) async fn fetch_ticker_metadata(
     hub: &mut HttpHub<OkexLimiter>,
     markets: &[MarketKind],
@@ -270,7 +268,8 @@ pub(super) async fn fetch_klines(
     from: UnixMs,
     to: UnixMs,
 ) -> Result<KlinePage, AdapterError> {
-    let page_to = kline_page_end(from, to, timeframe, MAX_KLINE_BARS)?;
+    let max_bars = ticker_info.exchange().max_kline_fetch_bars();
+    let page_to = kline_page_end(from, to, timeframe, max_bars)?;
     let ticker = ticker_info.ticker;
 
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
@@ -281,7 +280,7 @@ pub(super) async fn fetch_klines(
 
     let limit = (page_to.as_u64() - from.as_u64())
         .div_ceil(timeframe.to_milliseconds())
-        .clamp(1, MAX_KLINE_BARS);
+        .clamp(1, max_bars);
 
     let url = format!(
         "{REST_API_BASE}/market/history-candles?instId={}&bar={}&limit={}&before={}&after={}",

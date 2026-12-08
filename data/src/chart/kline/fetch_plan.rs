@@ -4,7 +4,15 @@ use crate::chart::Basis;
 use exchange::adapter::Exchange;
 use exchange::{TickerInfo, Timeframe, UnixMs};
 
-const DEFAULT_FETCH_BARS: u64 = 500;
+const MAX_DEFAULT_FETCH_BARS: u64 = 1_000;
+
+// Reserve 1 bar of headroom for fetcher end-rounding (+1 bar) so default fetches fit in one page.
+fn default_fetch_bars(exchange: Exchange) -> u64 {
+    exchange
+        .max_kline_fetch_bars()
+        .saturating_sub(1)
+        .min(MAX_DEFAULT_FETCH_BARS)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchRange {
@@ -60,40 +68,21 @@ impl FetchPlanInput<'_> {
 
         let required_history_bars =
             indicator_warmup_bars.max(self.history_requirement.history_bars());
-        let base_fetch_bars = DEFAULT_FETCH_BARS.max(visible_points + required_history_bars);
-        let comparison_fetch_bars = DEFAULT_FETCH_BARS.max(visible_points);
+        let base_default_bars = default_fetch_bars(self.base_ticker.exchange());
+        let base_fetch_bars = base_default_bars.max(visible_points + required_history_bars);
         let base_span = base_fetch_bars.saturating_mul(dt);
-        let comparison_span = comparison_fetch_bars.saturating_mul(dt);
-        let initial_end = self.now;
+        let default_span = |exchange: Exchange| {
+            default_fetch_bars(exchange)
+                .max(visible_points)
+                .saturating_mul(dt)
+        };
 
         let mut batches = Vec::new();
-        let mut empty_base = false;
-        let mut empty_comparisons = Vec::new();
-
-        for series in self.series {
-            if series.is_empty() {
-                if series.ticker_info == self.base_ticker {
-                    empty_base = true;
-                } else {
-                    empty_comparisons.push(series.ticker_info);
-                }
-            }
-        }
-
-        if empty_base {
-            let end = initial_end;
-            let start = end.saturating_sub(comparison_span);
+        for series in self.series.iter().filter(|series| series.is_empty()) {
+            let span = default_span(series.ticker_info.exchange());
             batches.push(FetchBatch {
-                range: FetchRange::Kline(start, end),
-                tickers: vec![self.base_ticker],
-            });
-        }
-
-        if !empty_comparisons.is_empty() {
-            let end = initial_end;
-            batches.push(FetchBatch {
-                range: FetchRange::Kline(end.saturating_sub(comparison_span), end),
-                tickers: empty_comparisons,
+                range: FetchRange::Kline(self.now.saturating_sub(span), self.now),
+                tickers: vec![series.ticker_info],
             });
         }
 
@@ -118,25 +107,19 @@ impl FetchPlanInput<'_> {
 
             let mut base_boundary_fetch_pending = false;
             for series in self.series {
+                let Some(series_min) = series.first_point().map(|point| point.kline.time) else {
+                    continue;
+                };
+
+                let series_span = default_span(series.ticker_info.exchange());
                 let (target_min, fetch_span, fetching_base_history) =
-                    if series.ticker_info == self.base_ticker {
-                        if window_min
-                            < series
-                                .first_point()
-                                .map(|point| point.kline.time)
-                                .unwrap_or(window_min)
-                        {
-                            (window_min, comparison_span, false)
-                        } else {
-                            (warmup_start, base_span, true)
-                        }
+                    if series.ticker_info == self.base_ticker && window_min >= series_min {
+                        (warmup_start, base_span, true)
                     } else {
-                        (window_min, comparison_span, false)
+                        (window_min, series_span, false)
                     };
 
-                if let Some(series_min) = series.first_point().map(|point| point.kline.time)
-                    && target_min < series_min
-                {
+                if target_min < series_min {
                     let end = series_min.floor_to(timeframe);
                     batches.push(FetchBatch {
                         range: FetchRange::Kline(end.saturating_sub(fetch_span), end),
