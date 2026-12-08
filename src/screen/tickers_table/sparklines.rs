@@ -212,13 +212,23 @@ impl SparklineStore {
         match message {
             Message::Refresh => self.fetch_stale(selected),
             Message::MarketLoaded(venue, market, data, offset) => {
+                let entry = self.markets.entry((venue, market)).or_default();
+                entry.in_flight = false;
+
+                if entry
+                    .cached
+                    .as_ref()
+                    .is_some_and(|c| c.data.updated_at() > data.updated_at())
+                {
+                    return None;
+                }
+
                 if let Some(offset) = offset {
                     self.clock_offset_secs = offset;
                 }
                 let now_secs = self.now_secs();
                 let last_bucket = data.time_bucket(now_secs);
                 let entry = self.markets.entry((venue, market)).or_default();
-                entry.in_flight = false;
                 entry.cached = Some(CachedMarket { data, last_bucket });
                 self.clear_market_bg_caches(venue, market);
                 self.expanded_cache.clear();

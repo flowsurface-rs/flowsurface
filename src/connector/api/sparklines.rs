@@ -47,6 +47,10 @@ pub struct SparklineSlice<'a> {
 }
 
 impl MarketSparklines {
+    pub fn updated_at(&self) -> u64 {
+        self.updated_at
+    }
+
     pub fn time_bucket(&self, now_secs: u64) -> u64 {
         now_secs / self.interval_secs
     }
@@ -62,19 +66,19 @@ impl MarketSparklines {
             return None;
         }
 
-        let lag = (now_secs / self.interval_secs)
-            .saturating_sub(self.updated_at / self.interval_secs) as usize;
-        let end_slot = (self.window_points as isize - 1) - lag as isize;
-        if end_slot < 1 {
+        let lag =
+            (now_secs / self.interval_secs).saturating_sub(self.updated_at / self.interval_secs);
+        let last_slot = (self.window_points - 1) as u64;
+        if lag >= last_slot {
             return None;
         }
 
-        let start_slot_signed = end_slot - (points.len() as isize - 1);
-        let (visible, start_slot) = if start_slot_signed < 0 {
-            let skip = (-start_slot_signed) as usize;
-            (points.get(skip..)?, 0)
+        let end_slot = (last_slot - lag) as usize;
+        let span = points.len() - 1;
+        let (visible, start_slot) = if span > end_slot {
+            (points.get(span - end_slot..)?, 0)
         } else {
-            (points, start_slot_signed as usize)
+            (points, end_slot - span)
         };
 
         if visible.len() < 2 {
@@ -148,15 +152,6 @@ fn decode_snapshot(bytes: &[u8]) -> Result<MarketSparklines, String> {
     let bounds_bytes = inner
         .get(pos..bounds_end)
         .ok_or_else(|| "truncated FSPK bounds".to_string())?;
-    let bounds: Vec<(f32, f32)> = bounds_bytes
-        .chunks_exact(8)
-        .map(|c| {
-            (
-                f32::from_le_bytes(c[0..4].try_into().unwrap()),
-                f32::from_le_bytes(c[4..8].try_into().unwrap()),
-            )
-        })
-        .collect();
     pos = bounds_end;
 
     let lengths_end = pos
@@ -168,7 +163,13 @@ fn decode_snapshot(bytes: &[u8]) -> Result<MarketSparklines, String> {
     pos = lengths_end;
 
     let mut series = FxHashMap::with_capacity_and_hasher(count, Default::default());
-    for ((symbol, (min, max)), &len) in symbols.into_iter().zip(bounds).zip(lengths) {
+    for ((symbol, bound_chunk), &len) in symbols
+        .into_iter()
+        .zip(bounds_bytes.chunks_exact(8))
+        .zip(lengths)
+    {
+        let min = f32::from_le_bytes(bound_chunk[0..4].try_into().unwrap());
+        let max = f32::from_le_bytes(bound_chunk[4..8].try_into().unwrap());
         let len = usize::from(len);
         let raw = inner
             .get(pos..pos + len)
