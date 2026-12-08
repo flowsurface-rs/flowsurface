@@ -36,7 +36,8 @@ use widget::{
 use iced::{
     Alignment, Element, Subscription, Task, keyboard, padding,
     widget::{
-        button, column, container, pane_grid, row, rule, text, tooltip::Position as TooltipPosition,
+        button, column, container, pane_grid, row, rule, stack, text,
+        tooltip::Position as TooltipPosition,
     },
 };
 use std::borrow::Cow;
@@ -148,6 +149,7 @@ impl Flowsurface {
             &saved_state.sidebar,
             saved_state.cache_market_metadata,
             data_sources.exchange.clone(),
+            data_sources.api_http.clone(),
         );
 
         let (audio_stream, audio_init_err) = AudioStream::new(saved_state.audio_cfg);
@@ -554,6 +556,11 @@ impl Flowsurface {
                     Some(Action::SetMetadataCaching(enabled)) => {
                         self.sidebar.set_cache_enabled(enabled);
                     }
+                    Some(Action::SetShowSparklines(enabled)) => {
+                        if let Some(task) = self.sidebar.set_show_sparklines(enabled) {
+                            return task.map(Message::Sidebar);
+                        }
+                    }
                     Some(Action::RefreshMetadata) => {
                         if let Some(task) = self.sidebar.force_refresh_metadata() {
                             return task.map(Message::Sidebar);
@@ -682,7 +689,7 @@ impl Flowsurface {
 
         let tickers_table = &self.sidebar.tickers_table;
 
-        let content = if id == self.main_window.id {
+        let content: Element<'_, Message> = if id == self.main_window.id {
             let sidebar_view = self
                 .sidebar
                 .view(self.audio_stream.volume())
@@ -730,11 +737,11 @@ impl Flowsurface {
 
             let base = column![header_title, dashboard_row.spacing(4).padding(8),];
 
+            let mut layers = stack![base];
             if let Some(menu) = self.sidebar.active_menu() {
-                self.view_with_modal(base.into(), dashboard, menu)
-            } else {
-                base.into()
+                layers = layers.push(self.view_modal(dashboard, menu));
             }
+            layers.into()
         } else {
             container(
                 dashboard
@@ -838,7 +845,7 @@ impl Flowsurface {
 
     fn update_shared_chart_resources(&mut self, message: manifest::Message) -> Task<Message> {
         self.layout_manager
-            .update_chart_resources(message, &self.data_sources.catalog_http)
+            .update_chart_resources(message, &self.data_sources.api_http)
             .map(Message::SharedChartResources)
     }
 
@@ -876,6 +883,7 @@ impl Flowsurface {
         let main_window = self.main_window.id;
         self.active_dashboard_mut()
             .theme_updated(main_window, &theme);
+        self.sidebar.theme_updated();
     }
 
     fn handle_window_event(&mut self, event: window::Event) -> Task<Message> {
@@ -936,9 +944,8 @@ impl Flowsurface {
             })
     }
 
-    fn view_with_modal<'a>(
+    fn view_modal<'a>(
         &'a self,
-        base: Element<'a, Message>,
         dashboard: &'a Dashboard,
         menu: sidebar::Menu,
     ) -> Element<'a, Message> {
@@ -962,7 +969,6 @@ impl Flowsurface {
                 };
 
                 dashboard_modal(
-                    base,
                     settings_modal,
                     Message::Sidebar(screen::sidebar::Message::ToggleSidebarMenu(None)),
                     padding,
@@ -1087,7 +1093,6 @@ impl Flowsurface {
                 };
 
                 dashboard_modal(
-                    base,
                     manage_layout_modal,
                     Message::Sidebar(screen::sidebar::Message::ToggleSidebarMenu(None)),
                     padding,
@@ -1104,7 +1109,6 @@ impl Flowsurface {
                 let trade_streams_list = dashboard.streams.trade_streams(None);
 
                 dashboard_modal(
-                    base,
                     self.audio_stream
                         .view(trade_streams_list)
                         .map(Message::AudioStream),
@@ -1121,7 +1125,6 @@ impl Flowsurface {
                 };
 
                 dashboard_modal(
-                    base,
                     self.theme_editor
                         .view(self.theme.current())
                         .map(Message::ThemeEditor),
@@ -1138,7 +1141,6 @@ impl Flowsurface {
                 };
 
                 dashboard_modal(
-                    base,
                     self.network_editor
                         .view(&self.network)
                         .map(Message::NetworkEditor),

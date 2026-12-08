@@ -110,6 +110,10 @@ impl MarketMetadata {
         &self.tickers
     }
 
+    pub fn ticker_info(&self, ticker: &Ticker) -> Option<TickerInfo> {
+        self.tickers.get(ticker).copied().flatten()
+    }
+
     /// Entries available for a venue — session-fetched or cache-seeded —
     /// regardless of the cache toggle. Used for startup cache hits and for
     /// deciding whether a failed refresh can degrade gracefully.

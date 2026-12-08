@@ -15,7 +15,7 @@ const LEGEND_READOUT_GAP: f32 = 6.0;
 
 const PANEL_SPLITTER_HEIGHT: f32 = 1.0;
 
-fn legend_background_color(palette: &Extended) -> Color {
+pub(crate) fn legend_background_color(palette: &Extended) -> Color {
     let alpha = if palette.is_dark { 0.9 } else { 0.7 };
     palette.background.weakest.color.scale_alpha(alpha)
 }

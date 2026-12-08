@@ -27,7 +27,7 @@ use crate::{
     notify::Notifications,
     screen::{
         dashboard::pane::{Action, settings},
-        sidebar::tickers_table::TickersTable,
+        tickers_table::TickersTable,
     },
     style::{self, Icon, icon_text},
     theme::ThemeState,

@@ -1,4 +1,4 @@
-use self::tickers_table::TickersTable;
+use super::tickers_table::{self, TickersTable};
 use crate::{
     TooltipPosition,
     style::{Icon, icon_text},
@@ -13,13 +13,11 @@ use iced::{
 };
 use rustc_hash::FxHashMap;
 
-pub mod tickers_table;
-
 #[derive(Debug, Clone)]
 pub enum Message {
     ToggleSidebarMenu(Option<sidebar::Menu>),
     SetSidebarPosition(sidebar::Position),
-    TickersTable(self::tickers_table::Message),
+    TickersTable(tickers_table::Message),
 }
 
 pub struct Sidebar {
@@ -41,14 +39,15 @@ impl Sidebar {
         sidebar_state: &data::Sidebar,
         cache_market_metadata: bool,
         handles: exchange::adapter::AdapterHandles,
+        api_http: reqwest::Client,
     ) -> (Self, Task<Message>) {
         let metadata = data::MarketMetadata::with_cache_enabled(cache_market_metadata);
 
         let (tickers_table, initial_fetch) =
             if let Some(settings) = sidebar_state.tickers_table.as_ref() {
-                TickersTable::new_with_settings(settings, handles.clone(), metadata)
+                TickersTable::new_with_settings(settings, handles.clone(), metadata, api_http)
             } else {
-                TickersTable::new(handles, metadata)
+                TickersTable::new(handles, metadata, api_http)
             };
 
         (
@@ -106,25 +105,38 @@ impl Sidebar {
             TooltipPosition::Left
         };
 
-        let is_table_open = self.tickers_table.is_shown;
+        let is_table_open = self.tickers_table.is_shown();
 
         let nav_buttons = self.nav_buttons(is_table_open, audio_volume, tooltip_position);
 
+        let position = state.position;
+
         let tickers_table = if is_table_open {
-            column![responsive(move |size| self
+            let table = column![responsive(move |size| self
                 .tickers_table
-                .view(size)
-                .map(Message::TickersTable))]
-            .width(200)
+                .view(size, position)
+                .map(Message::TickersTable))];
+
+            match position {
+                sidebar::Position::Left => table.width(200),
+                sidebar::Position::Right => table.width(208).padding(iced::padding::left(8)),
+            }
         } else {
             column![]
         };
 
-        match state.position {
+        match position {
             sidebar::Position::Left => row![nav_buttons, tickers_table],
             sidebar::Position::Right => row![tickers_table, nav_buttons],
         }
-        .spacing(if is_table_open { 8 } else { 4 })
+        .spacing(if is_table_open {
+            match position {
+                sidebar::Position::Left => 8,
+                sidebar::Position::Right => 0,
+            }
+        } else {
+            4
+        })
         .into()
     }
 
@@ -173,7 +185,7 @@ impl Sidebar {
                 icon_text(Icon::Search, 14)
                     .width(24)
                     .align_x(Alignment::Center),
-                Message::TickersTable(self::tickers_table::Message::ToggleTable),
+                Message::TickersTable(tickers_table::Message::ToggleTable),
                 None,
                 tooltip_position,
                 move |theme, status| {
@@ -212,17 +224,11 @@ impl Sidebar {
     }
 
     pub fn hide_tickers_table(&mut self) -> bool {
-        let table = &mut self.tickers_table;
+        self.tickers_table.collapse_or_hide()
+    }
 
-        if table.expand_ticker_card.is_some() {
-            table.expand_ticker_card = None;
-            return true;
-        } else if table.is_shown {
-            table.is_shown = false;
-            return true;
-        }
-
-        false
+    pub fn theme_updated(&mut self) {
+        self.tickers_table.theme_updated();
     }
 
     pub fn is_menu_active(&self, menu: sidebar::Menu) -> bool {
@@ -247,15 +253,25 @@ impl Sidebar {
     }
 
     pub fn tickers_info(&self) -> &FxHashMap<exchange::Ticker, Option<exchange::TickerInfo>> {
-        self.tickers_table.metadata.tickers()
+        self.tickers_table.metadata().tickers()
     }
 
     pub fn cache_enabled(&self) -> bool {
-        self.tickers_table.metadata.cache_enabled()
+        self.tickers_table.metadata().cache_enabled()
     }
 
     pub fn set_cache_enabled(&mut self, enabled: bool) {
-        self.tickers_table.metadata.set_cache_enabled(enabled);
+        self.tickers_table.metadata_mut().set_cache_enabled(enabled);
+    }
+
+    pub fn show_sparklines(&self) -> bool {
+        self.tickers_table.show_sparklines()
+    }
+
+    pub fn set_show_sparklines(&mut self, enabled: bool) -> Option<Task<Message>> {
+        self.tickers_table
+            .set_show_sparklines(enabled)
+            .map(|task| task.map(Message::TickersTable))
     }
 
     pub fn force_refresh_metadata(&mut self) -> Option<Task<Message>> {
@@ -265,8 +281,8 @@ impl Sidebar {
     }
 
     pub fn persist_metadata_cache(&self) {
-        if self.tickers_table.metadata.cache_enabled() {
-            self.tickers_table.metadata.save_to_file();
+        if self.tickers_table.metadata().cache_enabled() {
+            self.tickers_table.metadata().save_to_file();
         }
     }
 

@@ -329,7 +329,7 @@ impl Ticker {
     }
 
     #[inline]
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         let end = self
             .bytes
             .iter()

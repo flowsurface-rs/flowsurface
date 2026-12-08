@@ -7,7 +7,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://github.com/flowsurface-rs/flowsurface/blob/main/LICENSE)
 [![Made with iced](https://iced.rs/badge.svg)](https://github.com/iced-rs/iced)
 
-An open-source native desktop charting application for crypto markets. Supports Binance, Bybit, Hyperliquid, OKX, and MEXC.
+An open-source native desktop charting application for crypto markets.
 
 <div align="center">
   <img
@@ -27,6 +27,9 @@ An open-source native desktop charting application for crypto markets. Supports 
 - Real-time sound effects driven by trade streams
 - Multi window/monitor support on macOS and Linux.[\*](#platform-notes)
 - Persistent layouts, chart presets, themes with editable color palettes.
+
+> [!NOTE]
+> This README tracks `main` and may describe features not yet in the [latest release](https://github.com/flowsurface-rs/flowsurface/releases/latest). To try the latest features (and bugs), [build from source](#build-from-source).
 
 ## Market Data
 
@@ -48,6 +51,19 @@ Can be enabled in **Settings → Network**. Three modes are available:
 
 **Historical klines, open interest, ticker metadata/stats:** Always fetched from exchange
 REST APIs, regardless of the trade-fetch mode.
+
+**Ticker sparklines:** Optional (disabled by default); can be enabled in **Settings → Market data**.
+Fetches periodic 24h price snapshots from `https://data.flowsurface.com` for the selected markets.
+
+### Supported Markets
+
+- **Binance:** Spot, USDⓈ-M Perpetual, COIN-M Perpetual
+- **Bybit:** Spot, USDT/USDC Perpetual, Inverse Perpetual
+- **OKX:** Spot, USDT-margined Perpetual Swap, Crypto-margined Perpetual Swap
+- **Hyperliquid:** Spot, Perpetuals (validator-operated and HIP-3 builder-deployed perp DEXs, e.g. `dex:COIN`)
+- **MEXC:** USDT-M / USDC-M Perpetual, COIN-M Perpetual
+
+> Delivery/expiry futures, options, and delisted or inactive markets are filtered out. On CEXs, pairs are limited to `USD`, `USDT`, and `USDC` quotes; Hyperliquid includes all active spot quote tokens and builder-DEX collateral tokens with a live mid price.
 
 ## Indicators
 
@@ -81,7 +97,7 @@ visible. Backfill is optional and is configured in **Settings → Network**. Som
 
 ## Installation
 
-### Method 1: Prebuilt Binaries
+### Releases
 
 Downloads are available on the [Releases page](https://github.com/flowsurface-rs/flowsurface/releases).
 
@@ -89,14 +105,14 @@ Downloads are available on the [Releases page](https://github.com/flowsurface-rs
 - **Windows**: Run the x64 MSIX to install for your current user, then launch Flowsurface from the Start menu. No administrator approval is required.
 - **Linux**: Extract the archive and run `./install.sh` without sudo, then launch Flowsurface from the application menu. Run `./install.sh` from a newer archive to upgrade, or `./uninstall.sh` to remove the app. Settings and credentials are preserved. For portable use, run `./bin/flowsurface` directly.
 
-<details><summary><strong>Having trouble running the file? (Permission/Security warnings)</strong></summary>
+<details><summary><strong>Having trouble installing or opening the app? (Security warnings)</strong></summary>
  
 Windows executables and MSIX installers are code-signed; macOS apps have no Apple Developer ID signature or notarization. Security warnings may still appear.
 
 - **Windows**: If App Installer cannot verify the publisher or signing certificate, [report the installation error](https://github.com/flowsurface-rs/flowsurface/issues).
-- **macOS**: If you see "Developer cannot be verified", control-click (right-click) the app and select **Open**, or go to _System Settings > Privacy & Security_ to allow it.</details>
+- **macOS**: If macOS blocks the app as unverified, open **System Settings → Privacy & Security** and click **Open Anyway** (on older macOS versions, control-click the app and select **Open**).</details>
 
-### Method 2: Build from Source
+### Build from Source
 
 #### Requirements
 
@@ -113,7 +129,7 @@ Windows executables and MSIX installers are code-signed; macOS apps have no Appl
 #### Option A: `cargo install`
 
 ```bash
-# Install latest globally
+# Install latest from main
 cargo install --git https://github.com/flowsurface-rs/flowsurface flowsurface
 
 # Run
@@ -129,7 +145,6 @@ git clone https://github.com/flowsurface-rs/flowsurface
 cd flowsurface
 
 # Build and run
-cargo build --release
 cargo run --release
 ```
 

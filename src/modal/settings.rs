@@ -19,6 +19,7 @@ pub enum Message {
     ThemeSelected(iced::Theme),
     TimezoneChanged(data::UserTimezone),
     SetMetadataCaching(bool),
+    SetShowSparklines(bool),
     RefreshMetadata,
     SetVolumeSizeUnit(exchange::SizeUnit),
     SetAntialiasing(bool),
@@ -35,6 +36,7 @@ pub enum Action {
     Persist,
     ThemeSelected(iced::Theme),
     SetMetadataCaching(bool),
+    SetShowSparklines(bool),
     RefreshMetadata,
     OpenDataFolder,
     OpenUrl(Cow<'static, str>),
@@ -85,6 +87,9 @@ impl Settings {
             Message::ThemeSelected(theme) => return Some(Action::ThemeSelected(theme)),
             Message::SetMetadataCaching(enabled) => {
                 return Some(Action::SetMetadataCaching(enabled));
+            }
+            Message::SetShowSparklines(enabled) => {
+                return Some(Action::SetShowSparklines(enabled));
             }
             Message::RefreshMetadata => return Some(Action::RefreshMetadata),
             Message::OpenDataFolder => return Some(Action::OpenDataFolder),
@@ -158,9 +163,11 @@ impl Settings {
 
             let checkbox = tooltip(
                 checkbox,
-                Some(
-                    "Display sizes/volumes in quote currency (USD).\n- Has no effect on inverse perps or open interest\n- Restart required to apply.",
-                ),
+                Some(concat!(
+                    "Display sizes/volumes in quote currency (USD).\n",
+                    "- Has no effect on inverse perps or open interest\n",
+                    "- Restart required to apply.",
+                )),
                 Position::Top,
             );
 
@@ -181,63 +188,69 @@ impl Settings {
                 checkbox(cache_enabled)
                     .label("Cache ticker metadata")
                     .on_toggle(Message::SetMetadataCaching),
-                Some("Cache ticker metadata for faster startup."),
+                Some(concat!(
+                    "Cache symbol specs (tick/contract sizes) on disk for faster startup.\n",
+                    "- Auto-refreshes after 24h.",
+                )),
                 Position::Top,
             );
 
+            let checkbox_row = row![checkbox].height(24).align_y(Alignment::Center);
+
             if !cache_enabled {
-                column![row![checkbox].height(24).align_y(Alignment::Center)]
+                column![checkbox_row]
             } else {
-                let loading = sidebar.is_metadata_loading();
-
-                let refresh_btn = {
-                    let btn = button(crate::style::icon_text(crate::style::Icon::Refresh, 12))
-                        .style(move |theme, status| {
-                            style::button::modifier(theme, status, loading)
-                        });
-                    let btn = if loading {
-                        btn
-                    } else {
-                        btn.on_press(Message::RefreshMetadata)
+                let sub_row: Element<'_, Message> = if sidebar.is_metadata_loading() {
+                    row![
+                        text("Refreshing…")
+                            .size(crate::style::text_size::SMALL)
+                            .style(style::secondary_text),
+                    ]
+                    .padding(iced::padding::left(24))
+                    .into()
+                } else {
+                    let status_label = match sidebar.last_metadata_update() {
+                        Some(at) => format!("Updated {}", data::util::relative_time_label(at)),
+                        None => "Not fetched yet".to_string(),
                     };
 
-                    tooltip(
-                        btn,
-                        if loading { None } else { Some("Refresh now") },
-                        Position::Top,
-                    )
+                    let refresh_link = button(text("Refresh").size(crate::style::text_size::SMALL))
+                        .padding(0)
+                        .style(style::button::text_link)
+                        .on_press(Message::RefreshMetadata);
+
+                    row![
+                        text(status_label)
+                            .size(crate::style::text_size::SMALL)
+                            .style(style::secondary_text),
+                        text("·")
+                            .size(crate::style::text_size::SMALL)
+                            .style(style::secondary_text),
+                        refresh_link,
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .padding(iced::padding::left(24))
+                    .into()
                 };
 
-                let last_updated = {
-                    let last_update = sidebar.last_metadata_update();
-
-                    let label = if loading {
-                        "Refreshing metadata…".to_string()
-                    } else {
-                        match last_update {
-                            Some(at) => {
-                                format!(
-                                    "Metadata last update: {}",
-                                    data::util::relative_time_label(at)
-                                )
-                            }
-                            None => "Metadata not fetched yet".to_string(),
-                        }
-                    };
-
-                    text(label)
-                        .size(crate::style::text_size::SMALL)
-                        .style(style::secondary_text)
-                };
-
-                column![
-                    row![checkbox, refresh_btn]
-                        .align_y(Alignment::Center)
-                        .spacing(8),
-                    last_updated,
-                ]
-                .spacing(4)
+                column![checkbox_row, sub_row].spacing(2)
             }
+        };
+
+        let show_sparklines_checkbox = {
+            let checkbox = tooltip(
+                checkbox(sidebar.show_sparklines())
+                    .label("Ticker sparklines")
+                    .on_toggle(Message::SetShowSparklines),
+                Some(concat!(
+                    "Show 24h price graphs over ticker cards.\n",
+                    "- Fetches periodic snapshots from Flowsurface API.",
+                )),
+                Position::Top,
+            );
+
+            row![checkbox].height(24).align_y(Alignment::Center)
         };
 
         let sidebar_pos_picklist = pick_list(
@@ -366,7 +379,7 @@ impl Settings {
             column![open_data_folder,].spacing(8),
             column![text("Sidebar position").size(crate::style::text_size::SECTION), sidebar_pos_picklist,].spacing(12),
             column![text("Time zone").size(crate::style::text_size::SECTION), timezone_picklist,].spacing(12),
-            column![text("Market data").size(crate::style::text_size::SECTION), column![size_in_quote_ccy_checkbox, cache_metadata_checkbox].spacing(4)].spacing(12),
+            column![text("Market data").size(crate::style::text_size::SECTION), column![show_sparklines_checkbox, size_in_quote_ccy_checkbox, cache_metadata_checkbox].spacing(4)].spacing(12),
             column![text("Theme").size(crate::style::text_size::SECTION), theme_picklist,].spacing(12),
             column![text("Interface scale").size(crate::style::text_size::SECTION), scale_factor,].spacing(12),
             column![text("Rendering").size(crate::style::text_size::SECTION), antialiasing_checkbox,].spacing(12),

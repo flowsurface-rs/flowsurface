@@ -1,5 +1,5 @@
 use iced::{
-    Alignment, Element, Length, padding,
+    Alignment, Element, Length, mouse, padding,
     widget::{container, mouse_area, opaque},
 };
 
@@ -34,6 +34,7 @@ where
                 .align_x(alignment)
         )
         .on_press(on_blur)
+        .interaction(mouse::Interaction::Idle)
     ]
     .into()
 }
