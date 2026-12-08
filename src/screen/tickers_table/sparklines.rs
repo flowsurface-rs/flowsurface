@@ -1,12 +1,15 @@
 use crate::connector::api::sparklines as api;
 use crate::style::{AZERET_MONO, text_size};
 use crate::widget::chart::legend_background_color;
+use crate::widget::decorate::decorate;
 use exchange::{
     Ticker,
     adapter::{MarketKind, Venue},
 };
 use iced::{
-    Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme, mouse,
+    Element, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, Vector,
+    advanced::{Renderer as _, graphics::geometry::Renderer as _},
+    mouse,
     widget::{Space, canvas, column, container, row, stack, text},
 };
 use rustc_hash::FxHashMap;
@@ -18,8 +21,8 @@ pub use crate::connector::api::sparklines::{MarketSparklines, SparklineSlice};
 const SPARKLINES_CHECK_INTERVAL: u64 = 300;
 const RETRY_COOLDOWN: Duration = Duration::from_secs(240);
 
-const SPARKLINE_PADDING: f32 = 4.0;
 const SPARKLINE_LINE_WIDTH: f32 = 1.25;
+const SPARKLINE_PADDING: f32 = SPARKLINE_LINE_WIDTH * 0.5;
 const SPARKLINE_AREA_ALPHA: f32 = 0.09;
 const SPARKLINE_LINE_ALPHA: f32 = 0.21;
 const SPARKLINE_DARK_OPACITY_SCALE: f32 = 1.0;
@@ -232,11 +235,10 @@ impl SparklineStore {
     }
 
     pub fn visible_slice(&self, ticker: &Ticker, now_secs: u64) -> Option<SparklineSlice<'_>> {
-        let (symbol, market) = ticker.to_full_symbol_and_type();
         self.markets
-            .get(&(ticker.exchange.venue(), market))
+            .get(&(ticker.exchange.venue(), ticker.market_type()))
             .and_then(|entry| entry.cached.as_ref())
-            .and_then(|cached| cached.data.visible_slice(&symbol, now_secs))
+            .and_then(|cached| cached.data.visible_slice(ticker.as_str(), now_secs))
     }
 
     fn fetch_task(&self, venue: Venue, market: MarketKind) -> Task<Message> {
@@ -249,11 +251,12 @@ impl SparklineStore {
         )
     }
 
-    pub fn canvas_bg<'a, M: 'a>(
+    pub fn with_bg_sparkline<'a, M: 'a>(
         &'a self,
         ticker: &Ticker,
         slice: SparklineSlice<'a>,
         is_positive: bool,
+        content: Element<'a, M>,
     ) -> Element<'a, M> {
         let y_scale = if self.max_visible_rel_range > 0.0 {
             (slice.rel_range / self.max_visible_rel_range)
@@ -262,15 +265,40 @@ impl SparklineStore {
         } else {
             0.0
         };
-        canvas(SparklineCanvas {
+        let program = SparklineCanvas {
             slice,
             mode: SparklineMode::Background { y_scale },
             is_positive,
             cache: self.bg_caches.get(ticker),
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        };
+        decorate(content)
+            .draw(
+                move |_state: &(),
+                      inner: &Element<'a, M>,
+                      tree: &iced::advanced::widget::Tree,
+                      renderer: &mut Renderer,
+                      theme: &Theme,
+                      style: &iced::advanced::renderer::Style,
+                      layout: iced::advanced::Layout<'_>,
+                      cursor: mouse::Cursor,
+                      viewport: &Rectangle| {
+                    let bounds = layout.bounds();
+                    if bounds
+                        .intersection(viewport)
+                        .is_some_and(|c| c.width > 0.0 && c.height > 0.0)
+                        && let Some(geometry) =
+                            program.draw_geometry(renderer, theme, bounds.size())
+                    {
+                        renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+                            renderer.draw_geometry(geometry);
+                        });
+                    }
+                    inner
+                        .as_widget()
+                        .draw(tree, renderer, theme, style, layout, cursor, viewport);
+                },
+            )
+            .into()
     }
 
     pub fn canvas_expanded<'a, M: 'a>(
@@ -399,24 +427,20 @@ struct SparklineCanvas<'a> {
     cache: Option<&'a canvas::Cache>,
 }
 
-impl<M> canvas::Program<M> for SparklineCanvas<'_> {
-    type State = ();
-
-    fn draw(
+impl SparklineCanvas<'_> {
+    fn draw_geometry(
         &self,
-        _state: &Self::State,
         renderer: &Renderer,
         theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
+        size: Size,
+    ) -> Option<canvas::Geometry> {
         let points = self.slice.points;
         if points.len() < 2
             || self.slice.window_points < 2
-            || bounds.width <= 0.0
-            || bounds.height <= 0.0
+            || size.width <= 0.0
+            || size.height <= 0.0
         {
-            return Vec::new();
+            return None;
         }
 
         let palette = theme.extended_palette();
@@ -453,8 +477,8 @@ impl<M> canvas::Program<M> for SparklineCanvas<'_> {
         };
 
         let draw_into = |frame: &mut canvas::Frame| {
-            let plot_w = (bounds.width - 2.0 * pad_x).max(1.0);
-            let plot_h = (bounds.height - 2.0 * pad_y).max(1.0);
+            let plot_w = (size.width - 2.0 * pad_x).max(1.0);
+            let plot_h = (size.height - 2.0 * pad_y).max(1.0);
             let step_x = plot_w / (self.slice.window_points - 1) as f32;
 
             let to_point = |slot: usize, val: u8| -> Point {
@@ -469,7 +493,7 @@ impl<M> canvas::Program<M> for SparklineCanvas<'_> {
 
             let first = to_point(self.slice.start_slot, points[0]);
             line_builder.move_to(first);
-            area_builder.move_to(Point::new(first.x, bounds.height));
+            area_builder.move_to(Point::new(first.x, size.height));
             area_builder.line_to(first);
 
             for (i, &val) in points.iter().enumerate().skip(1) {
@@ -480,15 +504,13 @@ impl<M> canvas::Program<M> for SparklineCanvas<'_> {
 
             let last_slot = self.slice.start_slot + points.len() - 1;
             let last_x = pad_x + last_slot as f32 * step_x;
-            area_builder.line_to(Point::new(last_x, bounds.height));
+            area_builder.line_to(Point::new(last_x, size.height));
             area_builder.close();
 
-            let gradient = canvas::gradient::Linear::new(
-                Point::new(0.0, pad_y),
-                Point::new(0.0, bounds.height),
-            )
-            .add_stop(0.0, base_color.scale_alpha(area_alpha))
-            .add_stop(1.0, base_color.scale_alpha(0.0));
+            let gradient =
+                canvas::gradient::Linear::new(Point::new(0.0, pad_y), Point::new(0.0, size.height))
+                    .add_stop(0.0, base_color.scale_alpha(area_alpha))
+                    .add_stop(1.0, base_color.scale_alpha(0.0));
 
             frame.fill(&area_builder.build(), gradient);
             frame.stroke(
@@ -500,13 +522,30 @@ impl<M> canvas::Program<M> for SparklineCanvas<'_> {
         };
 
         let geometry = if let Some(cache) = self.cache {
-            cache.draw(renderer, bounds.size(), draw_into)
+            cache.draw(renderer, size, draw_into)
         } else {
-            let mut frame = canvas::Frame::new(renderer, bounds.size());
+            let mut frame = canvas::Frame::new(renderer, size);
             draw_into(&mut frame);
             frame.into_geometry()
         };
 
-        vec![geometry]
+        Some(geometry)
+    }
+}
+
+impl<M> canvas::Program<M> for SparklineCanvas<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        self.draw_geometry(renderer, theme, bounds.size())
+            .into_iter()
+            .collect()
     }
 }

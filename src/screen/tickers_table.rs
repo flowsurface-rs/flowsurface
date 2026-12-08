@@ -38,7 +38,7 @@ use iced::{
     widget::{
         Button, Space, button, column, container, row, rule,
         scrollable::{self, AbsoluteOffset},
-        sensor, space, stack, text, text_input,
+        sensor, space, text, text_input,
     },
 };
 use rustc_hash::FxHashSet;
@@ -990,19 +990,16 @@ impl TickersTable {
         ]
         .padding(padding::top(4).bottom(4))
         .spacing(4)
+        .height(Length::Fill)
         .into();
 
         let body_content: Element<'a, Message> = match sparkline {
-            Some(slice) => {
-                let sparkline_bg =
-                    self.sparklines
-                        .canvas_bg(ticker, slice, display_data.is_positive());
-
-                stack![sparkline_bg, text_content]
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            }
+            Some(slice) => self.sparklines.with_bg_sparkline(
+                ticker,
+                slice,
+                display_data.is_positive(),
+                text_content,
+            ),
             None => text_content,
         };
 
