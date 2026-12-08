@@ -386,7 +386,7 @@ impl Ticker {
         format!(
             "{}:{}",
             SerTicker::exchange_to_string(self.exchange),
-            self.as_str()
+            self.display_as_str()
         )
     }
 }
