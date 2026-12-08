@@ -85,7 +85,7 @@ impl TickerRows {
                 row.stats = new_stats;
 
                 let new_display =
-                    compute_display_data(&ticker, &row.stats, previous_price, precision);
+                    TickerDisplayData::new(&ticker, &row.stats, previous_price, precision);
                 let new_positive = new_display.is_positive();
                 if let Some(old_display) = self.display.insert(ticker, new_display)
                     && old_display.is_positive() != new_positive
@@ -102,7 +102,7 @@ impl TickerRows {
 
                 self.display.insert(
                     ticker,
-                    compute_display_data(&ticker, &self.rows[idx].stats, None, precision),
+                    TickerDisplayData::new(&ticker, &self.rows[idx].stats, None, precision),
                 );
             }
         }
@@ -111,8 +111,7 @@ impl TickerRows {
     }
 
     pub fn sort(&mut self, option: SortOptions) {
-        self.rows
-            .sort_unstable_by(|a, b| compare_ticker_rows_by_sort(a, b, option));
+        self.rows.sort_unstable_by(|a, b| option.compare(a, b));
         self.rebuild_index();
     }
 
@@ -123,7 +122,7 @@ impl TickerRows {
             let precision = metadata.ticker_info(&row.ticker).map(|ti| ti.min_ticksize);
             self.display.insert(
                 row.ticker,
-                compute_display_data(&row.ticker, &row.stats, None, precision),
+                TickerDisplayData::new(&row.ticker, &row.stats, None, precision),
             );
         }
     }
@@ -301,7 +300,7 @@ impl Preferences {
             if !matches(row) {
                 continue;
             }
-            let Some(rank) = calc_search_rank(&row.ticker, search_upper) else {
+            let Some(rank) = SearchRank::for_ticker(&row.ticker, search_upper) else {
                 continue;
             };
             if self.show_favorites && self.favorites.contains(&row.ticker) {
@@ -312,9 +311,9 @@ impl Preferences {
         }
 
         let cmp_ranked = |&(ia, ra): &(usize, SearchRank), &(ib, rb): &(usize, SearchRank)| {
-            (ra.bucket, ra.pos)
-                .cmp(&(rb.bucket, rb.pos))
-                .then_with(|| compare_ticker_rows_by_sort(&slice[ia], &slice[ib], self.sort))
+            (ra.kind, ra.pos)
+                .cmp(&(rb.kind, rb.pos))
+                .then_with(|| self.sort.compare(&slice[ia], &slice[ib]))
                 .then_with(|| ra.len.cmp(&rb.len))
         };
 
@@ -569,6 +568,7 @@ impl FormattedPrice {
 #[derive(Clone)]
 pub struct TickerDisplayData {
     pub display_ticker: String,
+    pub card_ticker: String,
     pub daily_change_pct: String,
     pub volume_display: String,
     pub mark_price: Option<FormattedPrice>,
@@ -576,132 +576,125 @@ pub struct TickerDisplayData {
 }
 
 impl TickerDisplayData {
+    fn new(
+        ticker: &Ticker,
+        stats: &TickerStats,
+        previous_price: Option<Price>,
+        precision: Option<MinTicksize>,
+    ) -> Self {
+        let (display_ticker, _market) = ticker.display_symbol_and_type();
+        let card_ticker = if display_ticker.chars().count() >= 11 {
+            let truncated: String = display_ticker.chars().take(9).collect();
+            format!("{truncated}...")
+        } else {
+            format!("{display_ticker}{}", market_suffix(ticker.market_type()))
+        };
+
+        Self {
+            display_ticker,
+            card_ticker,
+            daily_change_pct: super::util::pct_change(stats.daily_price_chg),
+            volume_display: super::util::currency_abbr(stats.daily_volume.to_f32_lossy()),
+            mark_price: FormattedPrice::new(stats.mark_price, previous_price, precision),
+            card_color_alpha: (stats.daily_price_chg / 8.0).clamp(-1.0, 1.0),
+        }
+    }
+
     pub fn is_positive(&self) -> bool {
         self.card_color_alpha >= 0.0
     }
 }
 
-pub fn compare_ticker_rows_by_sort(
-    a: &TickerRowData,
-    b: &TickerRowData,
-    selected_sort_option: SortOptions,
-) -> Ordering {
-    match selected_sort_option {
-        SortOptions::VolumeDesc => b.stats.daily_volume.cmp(&a.stats.daily_volume),
-        SortOptions::VolumeAsc => a.stats.daily_volume.cmp(&b.stats.daily_volume),
-        SortOptions::ChangeDesc => b.stats.daily_price_chg.total_cmp(&a.stats.daily_price_chg),
-        SortOptions::ChangeAsc => a.stats.daily_price_chg.total_cmp(&b.stats.daily_price_chg),
+impl SortOptions {
+    fn compare(self, a: &TickerRowData, b: &TickerRowData) -> Ordering {
+        match self {
+            SortOptions::VolumeDesc => b.stats.daily_volume.cmp(&a.stats.daily_volume),
+            SortOptions::VolumeAsc => a.stats.daily_volume.cmp(&b.stats.daily_volume),
+            SortOptions::ChangeDesc => b.stats.daily_price_chg.total_cmp(&a.stats.daily_price_chg),
+            SortOptions::ChangeAsc => a.stats.daily_price_chg.total_cmp(&b.stats.daily_price_chg),
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchKind {
+    Exact,
+    Prefix,
+    Suffix,
+    Substring,
 }
 
 /// Rank for search matching (lower = better).
 ///
-/// Bucket match kind first, then apply selected sort as the primary tiebreaker:
-/// exact > prefix > suffix > substring > (no match)
-///
+/// Match kind is compared first, then the active sort option as primary tiebreaker.
 /// Length is only used as a last-resort tiebreak (after sort), to avoid
 /// "shortest label wins" outcomes for queries like "USDTP".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SearchRank {
-    pub bucket: u8,
-    pub pos: u16,
-    pub len: u16,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SearchRank {
+    kind: MatchKind,
+    pos: u16,
+    len: u16,
 }
 
-/// Calculates a search rank for matching (lower = better match).
-pub fn calc_search_rank(ticker: &Ticker, query: &str) -> Option<SearchRank> {
-    if query.is_empty() {
-        return Some(SearchRank {
-            bucket: 0,
-            pos: 0,
-            len: 0,
-        });
-    }
+impl SearchRank {
+    fn for_ticker(ticker: &Ticker, query: &str) -> Option<Self> {
+        if query.is_empty() {
+            return Some(Self {
+                kind: MatchKind::Exact,
+                pos: 0,
+                len: 0,
+            });
+        }
 
-    let (mut display_str, _) = ticker.display_symbol_and_type();
-    let (mut raw_str, _) = ticker.to_full_symbol_and_type();
+        let (display_str, _) = ticker.display_symbol_and_type();
+        let (raw_str, _) = ticker.to_full_symbol_and_type();
 
-    display_str = display_str.to_uppercase();
-    raw_str = raw_str.to_uppercase();
+        let display_str = display_str.to_uppercase();
+        let raw_str = raw_str.to_uppercase();
 
-    let suffix = market_suffix(ticker.market_type());
-    let is_perp = !suffix.is_empty();
+        let suffix = market_suffix(ticker.market_type());
+        let is_perp = !suffix.is_empty();
 
-    let display_suffixed = format!("{display_str}{suffix}");
-    let raw_suffixed = format!("{raw_str}{suffix}");
+        let display_suffixed = format!("{display_str}{suffix}");
+        let raw_suffixed = format!("{raw_str}{suffix}");
 
-    // For perps: do NOT allow "exact match" on the unsuffixed candidates, since the UI
-    // label is effectively suffixed (e.g., "...P") and unsuffixed exact hits are misleading.
-    let score_candidate = |cand: &str, allow_exact: bool| -> Option<SearchRank> {
-        let (bucket, pos) = if allow_exact && cand == query {
-            (0_u8, 0_usize) // exact
-        } else if cand.starts_with(query) {
-            (1_u8, 0_usize) // prefix
-        } else if cand.ends_with(query) {
-            (2_u8, 0_usize) // suffix
-        } else if let Some(p) = cand.find(query) {
-            (3_u8, p) // substring
-        } else {
-            return None;
+        // For perps: do NOT allow exact match on the unsuffixed candidates, since the UI
+        // label is effectively suffixed (e.g., "...P") and unsuffixed exact hits are misleading.
+        let score_candidate = |cand: &str, allow_exact: bool| -> Option<Self> {
+            let (kind, pos) = if allow_exact && cand == query {
+                (MatchKind::Exact, 0)
+            } else if cand.starts_with(query) {
+                (MatchKind::Prefix, 0)
+            } else if cand.ends_with(query) {
+                (MatchKind::Suffix, 0)
+            } else if let Some(p) = cand.find(query) {
+                (MatchKind::Substring, p)
+            } else {
+                return None;
+            };
+
+            Some(Self {
+                kind,
+                pos: pos.min(u16::MAX as usize) as u16,
+                len: cand.len().min(u16::MAX as usize) as u16,
+            })
         };
 
-        Some(SearchRank {
-            bucket,
-            pos: (pos.min(u16::MAX as usize)) as u16,
-            len: (cand.len().min(u16::MAX as usize)) as u16,
-        })
-    };
-
-    let mut best: Option<SearchRank> = None;
-
-    // consider both "display" and "raw" representations, but with
-    // explicit match-kind bucketing + a perp exact-match rule.
-    for (cand, allow_exact) in [
-        (display_str.as_str(), !is_perp),
-        (display_suffixed.as_str(), true),
-        (raw_str.as_str(), !is_perp),
-        (raw_suffixed.as_str(), true),
-    ] {
-        let Some(rank) = score_candidate(cand, allow_exact) else {
-            continue;
-        };
-
-        best = Some(match best {
-            None => rank,
-            Some(cur) => {
-                // Lower bucket wins; then earlier position; then shorter candidate.
-                if (rank.bucket, rank.pos, rank.len) < (cur.bucket, cur.pos, cur.len) {
-                    rank
-                } else {
-                    cur
-                }
-            }
-        });
+        [
+            (display_str.as_str(), !is_perp),
+            (display_suffixed.as_str(), true),
+            (raw_str.as_str(), !is_perp),
+            (raw_suffixed.as_str(), true),
+        ]
+        .into_iter()
+        .filter_map(|(cand, allow_exact)| score_candidate(cand, allow_exact))
+        .min()
     }
-
-    best
 }
 
 pub fn market_suffix(market: MarketKind) -> &'static str {
     match market {
         MarketKind::Spot => "",
         MarketKind::LinearPerps | MarketKind::InversePerps => "P",
-    }
-}
-
-pub fn compute_display_data(
-    ticker: &Ticker,
-    stats: &TickerStats,
-    previous_price: Option<Price>,
-    precision: Option<MinTicksize>,
-) -> TickerDisplayData {
-    let (display_ticker, _market) = ticker.display_symbol_and_type();
-
-    TickerDisplayData {
-        display_ticker,
-        daily_change_pct: super::util::pct_change(stats.daily_price_chg),
-        volume_display: super::util::currency_abbr(stats.daily_volume.to_f32_lossy()),
-        mark_price: FormattedPrice::new(stats.mark_price, previous_price, precision),
-        card_color_alpha: (stats.daily_price_chg / 8.0).clamp(-1.0, 1.0),
     }
 }

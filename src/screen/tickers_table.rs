@@ -970,22 +970,10 @@ impl TickersTable {
         };
 
         let icon = icon_text(style::venue_icon(ticker.exchange.venue()), 12);
-        let display_ticker = {
-            if display_data.display_ticker.chars().count() >= 11 {
-                let truncated: String = display_data.display_ticker.chars().take(9).collect();
-                format!("{}...", truncated)
-            } else {
-                format!(
-                    "{}{}",
-                    display_data.display_ticker,
-                    market_suffix(ticker.market_type())
-                )
-            }
-        };
 
         let text_content: Element<'a, Message> = column![
             row![
-                row![icon, text(display_ticker),]
+                row![icon, text(&display_data.card_ticker)]
                     .spacing(2)
                     .align_y(alignment::Vertical::Center),
                 Space::new().width(Length::Fill).height(Length::Shrink),
@@ -1041,7 +1029,6 @@ impl TickersTable {
         is_fav: bool,
         sparkline: Option<SparklineSlice<'a>>,
     ) -> Element<'a, Message> {
-        let (ticker_str, _) = ticker.display_symbol_and_type();
         let exchange_icon = style::venue_icon(ticker.exchange.venue());
 
         let init_content_btn = |content: ContentKind, ticker: Ticker, width: f32| {
@@ -1072,7 +1059,7 @@ impl TickersTable {
                     ]
                     .spacing(4)
                     .align_y(Vertical::Center),
-                    text(ticker_str).wrapping(iced::widget::text::Wrapping::None),
+                    text(&display_data.display_ticker).wrapping(iced::widget::text::Wrapping::None),
                 ]
                 .spacing(2),
             )
