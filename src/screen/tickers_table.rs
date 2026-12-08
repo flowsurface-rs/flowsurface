@@ -3,7 +3,7 @@ mod layout;
 mod sparklines;
 
 use self::fetch::{
-    ACTIVE_UPDATE_INTERVAL, EXCHANGE_TOGGLE_DEBOUNCE_TICK_MS, INACTIVE_UPDATE_INTERVAL, VenueFeeds,
+    ACTIVE_UPDATE_INTERVAL, EXCHANGE_TOGGLE_DEBOUNCE_TICK, INACTIVE_UPDATE_INTERVAL, VenueFeeds,
     VenueStatus, available_markets,
 };
 use self::layout::{
@@ -202,18 +202,16 @@ impl TickersTable {
 
                 if was_selected {
                     self.catalog.deselect_exchange(exch);
-                    self.feeds.exchange_disabled(exch);
                 } else {
                     self.catalog.select_exchange(exch);
 
-                    let mut tasks = Vec::new();
-                    if let Some(task) = self.fetch_stale_sparklines() {
-                        tasks.push(task);
-                    }
-
-                    if let Some(task) = self.feeds.fetch_metadata_if_needed(exch) {
-                        tasks.push(task);
-                    }
+                    let tasks: Vec<_> = [
+                        self.fetch_stale_sparklines(),
+                        self.feeds.fetch_metadata_if_needed(exch),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
 
                     if !tasks.is_empty() {
                         return Some(Action::Fetch(Task::batch(tasks)));
@@ -296,13 +294,12 @@ impl TickersTable {
 
                 if self.catalog.preferences().is_exchange_selected(&venue) {
                     let venues = std::iter::once(venue).collect::<FxHashSet<_>>();
-                    let mut tasks = Vec::new();
-                    if let Some(task) = self.feeds.stats_task(venues) {
-                        tasks.push(task);
-                    }
-                    if let Some(task) = self.fetch_stale_sparklines() {
-                        tasks.push(task);
-                    }
+                    let tasks: Vec<_> =
+                        [self.feeds.stats_task(venues), self.fetch_stale_sparklines()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+
                     if !tasks.is_empty() {
                         return Some(Action::Fetch(Task::batch(tasks)));
                     }
@@ -327,18 +324,17 @@ impl TickersTable {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let stats_fetch = iced::time::every(Duration::from_secs(if self.is_shown {
+        let stats_fetch = iced::time::every(if self.is_shown {
             ACTIVE_UPDATE_INTERVAL
         } else {
             INACTIVE_UPDATE_INTERVAL
-        }))
+        })
         .map(|_| Message::FetchStats);
 
         let mut subs = vec![stats_fetch];
         if self.feeds.needs_tick() {
-            let debounce_tick =
-                iced::time::every(Duration::from_millis(EXCHANGE_TOGGLE_DEBOUNCE_TICK_MS))
-                    .map(|_| Message::DebounceExchangeFetchTick);
+            let debounce_tick = iced::time::every(EXCHANGE_TOGGLE_DEBOUNCE_TICK)
+                .map(|_| Message::DebounceExchangeFetchTick);
             subs.push(debounce_tick);
         }
         if self.is_shown && self.catalog.preferences().show_sparklines() {
@@ -490,14 +486,9 @@ impl TickersTable {
     }
 
     fn selected_stats_fetch_task(&mut self) -> Option<Task<Message>> {
-        let active: FxHashSet<Venue> = self.active_venues().collect();
         let selected_venues = self
-            .feeds
-            .metadata()
-            .tickers()
-            .keys()
-            .map(|t| t.exchange.venue())
-            .filter(|venue| active.contains(venue))
+            .active_venues()
+            .filter(|venue| self.feeds.metadata().last_updated_for(*venue).is_some())
             .collect::<FxHashSet<_>>();
 
         self.feeds.stats_task(selected_venues)

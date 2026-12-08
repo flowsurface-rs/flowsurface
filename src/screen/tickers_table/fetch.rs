@@ -11,17 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often to refresh stats while the ticker table is visible (seconds).
-pub(super) const ACTIVE_UPDATE_INTERVAL: u64 = 13;
-
-/// How often to refresh stats while the ticker table is hidden (seconds).
-pub(super) const INACTIVE_UPDATE_INTERVAL: u64 = 300;
-
-/// Wait this long after exchange toggles before firing one merged stats fetch (milliseconds).
-const EXCHANGE_TOGGLE_DEBOUNCE_MS: u64 = 1_000;
-
-/// Internal tick for debounce checks and loading-dot animation updates (milliseconds).
-pub(super) const EXCHANGE_TOGGLE_DEBOUNCE_TICK_MS: u64 = 200;
+pub(super) const ACTIVE_UPDATE_INTERVAL: Duration = Duration::from_secs(13);
+pub(super) const INACTIVE_UPDATE_INTERVAL: Duration = Duration::from_secs(300);
+const EXCHANGE_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(1_000);
+pub(super) const EXCHANGE_TOGGLE_DEBOUNCE_TICK: Duration = Duration::from_millis(200);
 
 pub(super) fn available_markets(venue: Venue) -> &'static [MarketKind] {
     match venue {
@@ -134,7 +127,7 @@ impl VenueFeeds {
                 .begin_fetch(venue)
                 .then(|| fetch_metadata_task_with_cache(&self.handles, &self.metadata, venue))
         } else {
-            self.stats.on_exchange_enabled(venue, Instant::now());
+            self.stats.arm_debounce(Instant::now());
             None
         }
     }
@@ -185,7 +178,6 @@ impl VenueFeeds {
 
         if self.metadata.usable_entries_for(venue).is_empty() {
             self.unavailable.insert(venue);
-            self.stats.on_exchange_disabled(venue);
             return true;
         }
 
@@ -195,18 +187,15 @@ impl VenueFeeds {
         false
     }
 
-    pub(super) fn exchange_disabled(&mut self, venue: Venue) {
-        self.stats.on_exchange_disabled(venue);
-    }
-
     pub(super) fn stats_task(&mut self, venues: FxHashSet<Venue>) -> Option<Task<Message>> {
         if venues.is_empty() {
             return None;
         }
 
         let now = Instant::now();
-        let min_interval = Duration::from_secs(ACTIVE_UPDATE_INTERVAL);
-        let scheduled = self.stats.schedule_venues(venues, now, min_interval);
+        let scheduled = self
+            .stats
+            .schedule_venues(venues, now, ACTIVE_UPDATE_INTERVAL);
 
         if scheduled.is_empty() {
             return None;
@@ -257,7 +246,6 @@ impl VenueFeeds {
 struct VenueStatsFetch {
     in_flight: bool,
     last_started_at: Option<Instant>,
-    force_refresh: bool,
 }
 
 /// Keeps ticker-stats fetch behavior predictable and spam-safe.
@@ -277,21 +265,10 @@ impl Default for StatsFetchState {
 }
 
 impl StatsFetchState {
-    fn on_exchange_enabled(&mut self, venue: Venue, now: Instant) {
-        let entry = self.venues.entry(venue).or_default();
-        if entry.last_started_at.is_none() {
-            entry.force_refresh = true;
-        }
-
+    fn arm_debounce(&mut self, now: Instant) {
         self.debounce = DebounceState::Waiting {
-            deadline: now + Duration::from_millis(EXCHANGE_TOGGLE_DEBOUNCE_MS),
+            deadline: now + EXCHANGE_TOGGLE_DEBOUNCE,
         };
-    }
-
-    fn on_exchange_disabled(&mut self, venue: Venue) {
-        if let Some(entry) = self.venues.get_mut(&venue) {
-            entry.force_refresh = false;
-        }
     }
 
     fn debounce_is_ready(&self, now: Instant) -> bool {
@@ -316,21 +293,16 @@ impl StatsFetchState {
 
         for venue in venues {
             let entry = self.venues.entry(venue).or_default();
-            if entry.in_flight {
-                continue;
-            }
-
-            let within_cooldown = entry
-                .last_started_at
-                .is_some_and(|last| now.duration_since(last) < min_interval);
-
-            if within_cooldown && !entry.force_refresh {
+            if entry.in_flight
+                || entry
+                    .last_started_at
+                    .is_some_and(|last| now.duration_since(last) < min_interval)
+            {
                 continue;
             }
 
             entry.in_flight = true;
             entry.last_started_at = Some(now);
-            entry.force_refresh = false;
             scheduled.push(venue);
         }
 
