@@ -19,7 +19,7 @@ pub struct Config {
     #[serde(deserialize_with = "ok_or_default", default)]
     pub time_format: TimeFormat,
     pub trade_size_filter: f32,
-    #[serde(default = "default_buffer_filter")]
+    #[serde(default = "default_trade_retention")]
     pub trade_retention: Duration,
     #[serde(deserialize_with = "ok_or_default", default)]
     pub stacked_bar: Option<StackedBar>,
@@ -31,7 +31,7 @@ impl Default for Config {
             ticker_display: TickerDisplay::default(),
             time_format: TimeFormat::default(),
             trade_size_filter: 0.0,
-            trade_retention: Duration::from_millis(TRADE_RETENTION_MS),
+            trade_retention: default_trade_retention(),
             stacked_bar: StackedBar::Compact(StackedBarRatio::default()).into(),
         }
     }
@@ -78,7 +78,7 @@ impl std::fmt::Display for TimeFormat {
     }
 }
 
-fn default_buffer_filter() -> Duration {
+fn default_trade_retention() -> Duration {
     Duration::from_millis(TRADE_RETENTION_MS)
 }
 
@@ -184,29 +184,6 @@ impl TapeTrade {
 
     pub fn passes_filter(&self, threshold: f32) -> bool {
         self.notional.to_f32_lossy() >= threshold
-    }
-
-    pub fn merge_into(target: &mut VecDeque<Self>, mut incoming: Vec<Self>) {
-        if incoming.is_empty() {
-            return;
-        }
-        incoming.sort_by_key(|entry| entry.time);
-        if target
-            .back()
-            .is_none_or(|last| last.time <= incoming[0].time)
-        {
-            target.extend(incoming);
-            return;
-        }
-        let merge_start = target.partition_point(|entry| entry.time <= incoming[0].time);
-        let mut previous = target.split_off(merge_start);
-        for entry in incoming {
-            while previous.front().is_some_and(|old| old.time <= entry.time) {
-                target.push_back(previous.pop_front().unwrap());
-            }
-            target.push_back(entry);
-        }
-        target.append(&mut previous);
     }
 }
 
@@ -318,11 +295,7 @@ impl HistAgg {
                 Some(HistAggValues::Count { buy, sell })
             }
             StackedBarRatio::Volume => {
-                let buy = self.buy_sum.to_f32_lossy();
-                let sell = self.sell_sum.to_f32_lossy();
-                let total = buy + sell;
-
-                if total <= 0.0 {
+                if self.buy_sum.units.saturating_add(self.sell_sum.units) <= 0 {
                     return None;
                 }
 

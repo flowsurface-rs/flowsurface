@@ -35,67 +35,6 @@ pub enum Message {
     Invalidate(Option<Instant>),
 }
 
-impl TimeAndSales {
-    pub fn update(&mut self, message: Message) {
-        match message {
-            Message::Scrolled(delta) => self.scroll(delta),
-            Message::ResetScroll => self.reset_scroll(),
-            Message::Invalidate(now) => self.invalidate(now),
-        }
-    }
-
-    fn scroll(&mut self, delta: f32) {
-        self.scroll_offset -= delta;
-        self.clamp_scroll();
-        self.sync_pause_with_scroll();
-        self.invalidate(Some(Instant::now()));
-    }
-
-    fn sync_pause_with_scroll(&mut self) {
-        if self.scroll_offset > self.stacked_bar_height() + TRADE_ROW_HEIGHT {
-            self.is_paused = true;
-        } else if self.is_paused {
-            self.is_paused = false;
-
-            self.resume_buffer();
-
-            self.prune_by_time();
-        }
-    }
-
-    fn reset_scroll(&mut self) {
-        self.scroll_offset = 0.0;
-        self.is_paused = false;
-
-        self.resume_buffer();
-
-        self.prune_by_time();
-
-        self.invalidate(Some(Instant::now()));
-    }
-
-    fn is_empty(&self) -> bool {
-        self.recent_trades.is_empty() && self.paused_trades_buffer.is_empty()
-    }
-
-    pub fn view<'a>(&'a self, timezone: data::UserTimezone) -> Element<'a, Message> {
-        if self.is_empty() {
-            return center(text("Waiting for data...").size(crate::style::text_size::TITLE)).into();
-        }
-
-        container(
-            Canvas::new(TimeAndSalesView {
-                timezone,
-                panel: self,
-            })
-            .width(iced::Length::Fill)
-            .height(iced::Length::Fill),
-        )
-        .padding(padding::left(1).right(1).bottom(1))
-        .into()
-    }
-}
-
 pub struct TimeAndSales {
     sources: Vec<TickerInfo>,
     recent_trades: VecDeque<TapeTrade>,
@@ -125,6 +64,58 @@ impl TimeAndSales {
             last_tick: Instant::now(),
             scroll_offset: 0.0,
         }
+    }
+
+    pub fn update(&mut self, message: Message) {
+        match message {
+            Message::Scrolled(delta) => self.scroll(delta),
+            Message::ResetScroll => self.reset_scroll(),
+            Message::Invalidate(now) => self.invalidate(now),
+        }
+    }
+
+    fn scroll(&mut self, delta: f32) {
+        self.scroll_offset -= delta;
+        self.clamp_scroll();
+        self.sync_pause_with_scroll();
+        self.invalidate(Some(Instant::now()));
+    }
+
+    fn sync_pause_with_scroll(&mut self) {
+        if self.scroll_offset > self.stacked_bar_height() + TRADE_ROW_HEIGHT {
+            self.is_paused = true;
+        } else if self.is_paused {
+            self.is_paused = false;
+            self.resume_buffer();
+            self.prune_by_time();
+        }
+    }
+
+    fn reset_scroll(&mut self) {
+        self.scroll_offset = 0.0;
+        self.sync_pause_with_scroll();
+        self.invalidate(Some(Instant::now()));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.recent_trades.is_empty() && self.paused_trades_buffer.is_empty()
+    }
+
+    pub fn view<'a>(&'a self, timezone: data::UserTimezone) -> Element<'a, Message> {
+        if self.is_empty() {
+            return center(text("Waiting for data...").size(crate::style::text_size::TITLE)).into();
+        }
+
+        container(
+            Canvas::new(TimeAndSalesView {
+                timezone,
+                panel: self,
+            })
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill),
+        )
+        .padding(padding::left(1).right(1).bottom(1))
+        .into()
     }
 
     fn multiple_tickers(&self) -> bool {
@@ -167,34 +158,33 @@ impl TimeAndSales {
 
         let source_id = self.intern_source(ticker_info);
         let size_unit = volume_size_unit();
-        let incoming: Vec<_> = trades_buffer
-            .iter()
-            .map(|trade| TapeTrade::new(source_id, ticker_info, *trade, size_unit))
-            .collect();
 
         if self.is_paused {
-            TapeTrade::merge_into(&mut self.paused_trades_buffer, incoming);
+            for trade in trades_buffer {
+                self.paused_trades_buffer.push_back(TapeTrade::new(
+                    source_id,
+                    ticker_info,
+                    *trade,
+                    size_unit,
+                ));
+            }
             while self.paused_trades_buffer.len() > MAX_PAUSED_TRADES {
                 self.paused_trades_buffer.pop_front();
             }
         } else {
             let has_filter = self.has_size_filter();
             let multiple_tickers = self.multiple_tickers();
-            let mut filtered_incoming = Vec::new();
-            for entry in &incoming {
+            for trade in trades_buffer {
+                let entry = TapeTrade::new(source_id, ticker_info, *trade, size_unit);
                 let quantity = entry.quantity(multiple_tickers);
                 self.hist_agg.add(entry.is_sell, quantity);
                 if entry.passes_filter(self.config.trade_size_filter) {
                     self.max_filtered_qty = self.max_filtered_qty.max(quantity);
                     if has_filter {
-                        filtered_incoming.push(*entry);
+                        self.filtered_trades.push_back(entry);
                     }
                 }
-            }
-
-            TapeTrade::merge_into(&mut self.recent_trades, incoming);
-            if has_filter {
-                TapeTrade::merge_into(&mut self.filtered_trades, filtered_incoming);
+                self.recent_trades.push_back(entry);
             }
 
             self.evict_recent_while(|_, len| len > MAX_TRADES);
@@ -204,9 +194,8 @@ impl TimeAndSales {
     }
 
     fn resume_buffer(&mut self) {
-        let incoming = self.paused_trades_buffer.drain(..).collect();
+        self.recent_trades.append(&mut self.paused_trades_buffer);
         shrink_trade_buffer(&mut self.paused_trades_buffer);
-        TapeTrade::merge_into(&mut self.recent_trades, incoming);
         while self.recent_trades.len() > MAX_TRADES {
             self.recent_trades.pop_front();
         }
@@ -363,6 +352,15 @@ impl TimeAndSales {
         self.stacked_bar_height().max(METRICS_HEIGHT_COMPACT) + TRADE_ROW_HEIGHT
     }
 
+    fn pause_overlay_bounds(&self, origin: Point, width: f32) -> Rectangle {
+        Rectangle {
+            x: origin.x,
+            y: origin.y,
+            width,
+            height: self.pause_overlay_height(),
+        }
+    }
+
     fn prune_by_time(&mut self) {
         let (slack_cutoff, retention_cutoff) =
             retention_cutoffs(self.config.trade_retention, UnixMs::now());
@@ -411,13 +409,8 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                         Some(canvas::Action::publish(Message::ResetScroll).and_capture())
                     }
                     mouse::Button::Left => {
-                        let paused_box_height = self.panel.pause_overlay_height();
-                        let paused_box = Rectangle {
-                            x: 0.0,
-                            y: 0.0,
-                            width: bounds.width,
-                            height: paused_box_height,
-                        };
+                        let paused_box =
+                            self.panel.pause_overlay_bounds(Point::ORIGIN, bounds.width);
 
                         if self.panel.is_paused && paused_box.contains(cursor_position) {
                             Some(canvas::Action::publish(Message::ResetScroll).and_capture())
@@ -468,108 +461,96 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
         let content = self.panel.cache.draw(renderer, bounds.size(), |frame| {
             let content_top_y = -self.panel.scroll_offset;
 
-            if let Some(hist) = &self.panel.config.stacked_bar {
-                let ratio_kind = match hist {
-                    StackedBar::Compact(r) | StackedBar::Full(r) => *r,
+            if let Some(hist) = &self.panel.config.stacked_bar
+                && let Some(values) = self.panel.hist_agg.values_for(hist.ratio())
+            {
+                let (buy_ratio, buy_text_content, sell_text_content) = match values {
+                    HistAggValues::Count { buy, sell } => {
+                        let total = buy.saturating_add(sell) as f32;
+                        let buy_ratio = if total > 0.0 { buy as f32 / total } else { 0.5 };
+                        (buy_ratio, buy.to_string(), sell.to_string())
+                    }
+                    HistAggValues::Qty { buy, sell } => {
+                        let buy_val = buy.to_f32_lossy();
+                        let sell_val = sell.to_f32_lossy();
+                        let total = buy_val + sell_val;
+                        let buy_ratio = if total > 0.0 { buy_val / total } else { 0.5 };
+
+                        (
+                            buy_ratio,
+                            format!(
+                                "{quantity_prefix}{}",
+                                data::util::abbr_large_numbers(buy_val as f64)
+                            ),
+                            format!(
+                                "{quantity_prefix}{}",
+                                data::util::abbr_large_numbers(sell_val as f64)
+                            ),
+                        )
+                    }
                 };
 
-                if let Some(values) = self.panel.hist_agg.values_for(ratio_kind) {
-                    let draw_stacked_bar =
-                        |frame: &mut canvas::Frame, buy_bar_width: f32, sell_bar_width: f32| {
-                            frame.fill_rectangle(
-                                Point {
-                                    x: 0.0,
-                                    y: content_top_y,
-                                },
-                                Size {
-                                    width: buy_bar_width,
-                                    height: stacked_bar_h,
-                                },
-                                palette.success.weak.color,
-                            );
+                let buy_bar_width = (bounds.width * buy_ratio).round();
+                let sell_bar_width = bounds.width - buy_bar_width;
 
-                            frame.fill_rectangle(
-                                Point {
-                                    x: buy_bar_width,
-                                    y: content_top_y,
-                                },
-                                Size {
-                                    width: sell_bar_width,
-                                    height: stacked_bar_h,
-                                },
-                                palette.danger.weak.color,
-                            );
-                        };
+                frame.fill_rectangle(
+                    Point {
+                        x: 0.0,
+                        y: content_top_y,
+                    },
+                    Size {
+                        width: buy_bar_width,
+                        height: stacked_bar_h,
+                    },
+                    palette.success.weak.color,
+                );
+                frame.fill_rectangle(
+                    Point {
+                        x: buy_bar_width,
+                        y: content_top_y,
+                    },
+                    Size {
+                        width: sell_bar_width,
+                        height: stacked_bar_h,
+                    },
+                    palette.danger.weak.color,
+                );
 
-                    let (buy_ratio, buy_text_content, sell_text_content) = match values {
-                        HistAggValues::Count { buy, sell } => {
-                            let total = buy.saturating_add(sell) as f32;
-                            let buy_ratio = if total > 0.0 { buy as f32 / total } else { 0.5 };
-                            (buy_ratio, buy.to_string(), sell.to_string())
-                        }
-                        HistAggValues::Qty { buy, sell } => {
-                            let buy_val = buy.to_f32_lossy();
-                            let sell_val = sell.to_f32_lossy();
-                            let total = buy_val + sell_val;
-                            let buy_ratio = if total > 0.0 { buy_val / total } else { 0.5 };
+                if matches!(hist, StackedBar::Full(_)) {
+                    let center_y = content_top_y + (stacked_bar_h / 2.0);
 
-                            let prefix = quantity_prefix;
-                            (
-                                buy_ratio,
-                                format!(
-                                    "{prefix}{}",
-                                    data::util::abbr_large_numbers(buy_val as f64)
-                                ),
-                                format!(
-                                    "{prefix}{}",
-                                    data::util::abbr_large_numbers(sell_val as f64)
-                                ),
-                            )
-                        }
+                    let buy_text = Text {
+                        content: buy_text_content,
+                        position: Point {
+                            x: 8.0,
+                            y: center_y,
+                        },
+                        size: TEXT_SIZE,
+                        font: style::AZERET_MONO,
+                        color: palette.success.weak.text,
+                        align_x: Alignment::Start.into(),
+                        align_y: Alignment::Center.into(),
+                        ..Default::default()
                     };
+                    frame.fill_text(buy_text);
 
-                    let buy_bar_width = (bounds.width * buy_ratio).round();
-                    let sell_bar_width = bounds.width - buy_bar_width;
-
-                    draw_stacked_bar(frame, buy_bar_width, sell_bar_width);
-
-                    if matches!(hist, StackedBar::Full(_)) {
-                        let center_y = content_top_y + (stacked_bar_h / 2.0);
-
-                        let buy_text = Text {
-                            content: buy_text_content,
-                            position: Point {
-                                x: 8.0,
-                                y: center_y,
-                            },
-                            size: TEXT_SIZE,
-                            font: style::AZERET_MONO,
-                            color: palette.success.weak.text,
-                            align_x: Alignment::Start.into(),
-                            align_y: Alignment::Center.into(),
-                            ..Default::default()
-                        };
-                        frame.fill_text(buy_text);
-
-                        let sell_text = Text {
-                            content: sell_text_content,
-                            position: Point {
-                                x: bounds.width - 8.0,
-                                y: center_y,
-                            },
-                            size: TEXT_SIZE,
-                            font: style::AZERET_MONO,
-                            color: palette.danger.weak.text,
-                            align_x: Alignment::End.into(),
-                            align_y: Alignment::Center.into(),
-                            ..Default::default()
-                        };
-                        frame.fill_text(sell_text);
-                    }
+                    let sell_text = Text {
+                        content: sell_text_content,
+                        position: Point {
+                            x: bounds.width - 8.0,
+                            y: center_y,
+                        },
+                        size: TEXT_SIZE,
+                        font: style::AZERET_MONO,
+                        color: palette.danger.weak.text,
+                        align_x: Alignment::End.into(),
+                        align_y: Alignment::Center.into(),
+                        ..Default::default()
+                    };
+                    frame.fill_text(sell_text);
                 }
             }
 
-            // Feed
             let row_height = TRADE_ROW_HEIGHT;
             let row_width = bounds.width;
             let [source_column, price_column, size_column, time_column] = trade_column_bounds(
@@ -752,45 +733,25 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
             }
 
             if is_scroll_paused {
-                let pause_overlay_height = self.panel.pause_overlay_height();
-                let pause_overlay_y = 0.0;
-
-                let cursor_position = cursor.position_in(bounds);
-
-                let paused_box = Rectangle {
-                    x: 0.0,
-                    y: pause_overlay_y,
-                    width: frame.width(),
-                    height: pause_overlay_height,
-                };
-
-                let bg_color = if let Some(cursor) = cursor_position {
-                    if paused_box.contains(cursor) {
-                        palette.background.strong.color
-                    } else {
-                        palette.background.weak.color
-                    }
+                let paused_box = self
+                    .panel
+                    .pause_overlay_bounds(Point::ORIGIN, frame.width());
+                let bg_color = if cursor
+                    .position_in(bounds)
+                    .is_some_and(|position| paused_box.contains(position))
+                {
+                    palette.background.strong.color
                 } else {
                     palette.background.weak.color
                 };
 
-                frame.fill_rectangle(
-                    Point {
-                        x: 0.0,
-                        y: pause_overlay_y,
-                    },
-                    Size {
-                        width: frame.width(),
-                        height: pause_overlay_height,
-                    },
-                    bg_color,
-                );
+                frame.fill_rectangle(paused_box.position(), paused_box.size(), bg_color);
 
                 frame.fill_text(Text {
                     content: "Paused".to_string(),
                     position: Point {
                         x: frame.width() * 0.5,
-                        y: pause_overlay_y + (pause_overlay_height / 2.0),
+                        y: paused_box.height * 0.5,
                     },
                     size: 12.0.into(),
                     font: style::AZERET_MONO,
@@ -811,18 +772,13 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
         bounds: iced::Rectangle,
         cursor: iced_core::mouse::Cursor,
     ) -> iced_core::mouse::Interaction {
-        if self.panel.is_paused {
-            let stacked_bar_h = self.panel.stacked_bar_height();
-            let paused_box = Rectangle {
-                x: bounds.x,
-                y: bounds.y,
-                width: bounds.width,
-                height: stacked_bar_h.max(METRICS_HEIGHT_COMPACT) + TRADE_ROW_HEIGHT,
-            };
-
-            if cursor.is_over(paused_box) {
-                return mouse::Interaction::Pointer;
-            }
+        if self.panel.is_paused
+            && cursor.is_over(
+                self.panel
+                    .pause_overlay_bounds(bounds.position(), bounds.width),
+            )
+        {
+            return mouse::Interaction::Pointer;
         }
 
         mouse::Interaction::default()

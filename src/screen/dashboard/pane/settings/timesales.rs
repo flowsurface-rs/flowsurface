@@ -144,10 +144,7 @@ pub fn timesales_cfg_view<'a>(cfg: timesales::Config) -> InspectorContent<'a, Me
             .spacing(4);
 
             let metric_picklist = pick_list(StackedBarRatio::ALL, Some(ratio), move |new_ratio| {
-                let new_hist = Some(match cfg.stacked_bar {
-                    Some(StackedBar::Full(_)) => StackedBar::Full(new_ratio),
-                    _ => StackedBar::Compact(new_ratio),
-                });
+                let new_hist = cfg.stacked_bar.map(|hist| hist.with_ratio(new_ratio));
                 Message::VisualConfigChanged {
                     config: VisualConfig::TimeAndSales(timesales::Config {
                         stacked_bar: new_hist,
