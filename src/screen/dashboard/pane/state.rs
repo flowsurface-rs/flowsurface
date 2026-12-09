@@ -250,10 +250,8 @@ impl State {
                         .visual_config
                         .clone()
                         .and_then(|cfg| cfg.time_and_sales());
-                    let content = Content::TimeAndSales(Some(Box::new(TimeAndSales::new(
-                        config,
-                        tickers.len(),
-                    ))));
+                    let content =
+                        Content::TimeAndSales(Some(Box::new(TimeAndSales::new(config, &tickers))));
 
                     let streams = tickers
                         .iter()

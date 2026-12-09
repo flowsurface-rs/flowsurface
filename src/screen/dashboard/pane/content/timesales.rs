@@ -3,7 +3,8 @@ use data::config::theme::{darken, lighten};
 use data::config::timezone::TimeLabelKind;
 pub use data::panel::timesales::Config;
 use data::panel::timesales::{
-    HistAgg, HistAggValues, StackedBar, TapeTrade, TickerDisplay, TimeFormat, prune_trades,
+    HistAgg, HistAggValues, MAX_PAUSED_TRADES, MAX_TRADES, StackedBar, TapeTrade, TickerDisplay,
+    TimeFormat, prune_trades, quantity_prefix, retention_cutoffs,
 };
 use data::tickers_table::market_suffix;
 use exchange::unit::Qty;
@@ -45,7 +46,7 @@ impl TimeAndSales {
 
     fn scroll(&mut self, delta: f32) {
         self.scroll_offset -= delta;
-        self.clamp_scroll_to_filter();
+        self.clamp_scroll();
         self.sync_pause_with_scroll();
         self.invalidate(Some(Instant::now()));
     }
@@ -96,12 +97,13 @@ impl TimeAndSales {
 }
 
 pub struct TimeAndSales {
+    sources: Vec<TickerInfo>,
     recent_trades: VecDeque<TapeTrade>,
+    filtered_trades: VecDeque<TapeTrade>,
     paused_trades_buffer: VecDeque<TapeTrade>,
     hist_agg: HistAgg,
     is_paused: bool,
     max_filtered_qty: Qty,
-    multiple_tickers: bool,
     pub config: Config,
     cache: canvas::Cache,
     last_tick: Instant,
@@ -109,37 +111,93 @@ pub struct TimeAndSales {
 }
 
 impl TimeAndSales {
-    pub fn new(config: Option<Config>, ticker_count: usize) -> Self {
+    pub fn new(config: Option<Config>, tickers: &[TickerInfo]) -> Self {
         Self {
+            sources: tickers.to_vec(),
             recent_trades: VecDeque::new(),
+            filtered_trades: VecDeque::new(),
             paused_trades_buffer: VecDeque::new(),
             hist_agg: HistAgg::default(),
             is_paused: false,
             config: config.unwrap_or_default(),
             max_filtered_qty: Qty::ZERO,
-            multiple_tickers: ticker_count > 1,
             cache: canvas::Cache::default(),
             last_tick: Instant::now(),
             scroll_offset: 0.0,
         }
     }
 
+    fn multiple_tickers(&self) -> bool {
+        self.sources.len() > 1
+    }
+
+    fn intern_source(&mut self, ticker_info: TickerInfo) -> u16 {
+        if let Some(index) = self
+            .sources
+            .iter()
+            .position(|info| info.ticker == ticker_info.ticker)
+        {
+            index as u16
+        } else {
+            self.sources.push(ticker_info);
+            (self.sources.len() - 1) as u16
+        }
+    }
+
+    fn source_info(&self, source_id: u16) -> TickerInfo {
+        self.sources[source_id as usize]
+    }
+
+    fn has_size_filter(&self) -> bool {
+        self.config.trade_size_filter > 0.0
+    }
+
+    fn visible_trades(&self) -> &VecDeque<TapeTrade> {
+        if self.has_size_filter() {
+            &self.filtered_trades
+        } else {
+            &self.recent_trades
+        }
+    }
+
     pub fn insert_buffer(&mut self, ticker_info: TickerInfo, trades_buffer: &[Trade]) {
+        if trades_buffer.is_empty() {
+            return;
+        }
+
+        let source_id = self.intern_source(ticker_info);
+        let size_unit = volume_size_unit();
         let incoming: Vec<_> = trades_buffer
             .iter()
-            .map(|trade| TapeTrade::new(ticker_info, *trade, volume_size_unit()))
+            .map(|trade| TapeTrade::new(source_id, ticker_info, *trade, size_unit))
             .collect();
+
         if self.is_paused {
             TapeTrade::merge_into(&mut self.paused_trades_buffer, incoming);
+            while self.paused_trades_buffer.len() > MAX_PAUSED_TRADES {
+                self.paused_trades_buffer.pop_front();
+            }
         } else {
+            let has_filter = self.has_size_filter();
+            let multiple_tickers = self.multiple_tickers();
+            let mut filtered_incoming = Vec::new();
             for entry in &incoming {
-                let quantity = entry.quantity(self.multiple_tickers);
+                let quantity = entry.quantity(multiple_tickers);
                 self.hist_agg.add(entry.is_sell, quantity);
                 if entry.passes_filter(self.config.trade_size_filter) {
                     self.max_filtered_qty = self.max_filtered_qty.max(quantity);
+                    if has_filter {
+                        filtered_incoming.push(*entry);
+                    }
                 }
             }
+
             TapeTrade::merge_into(&mut self.recent_trades, incoming);
+            if has_filter {
+                TapeTrade::merge_into(&mut self.filtered_trades, filtered_incoming);
+            }
+
+            self.evict_recent_while(|_, len| len > MAX_TRADES);
             self.prune_by_time();
         }
         self.prune_paused_by_time();
@@ -147,63 +205,116 @@ impl TimeAndSales {
 
     fn resume_buffer(&mut self) {
         let incoming = self.paused_trades_buffer.drain(..).collect();
+        shrink_trade_buffer(&mut self.paused_trades_buffer);
         TapeTrade::merge_into(&mut self.recent_trades, incoming);
+        while self.recent_trades.len() > MAX_TRADES {
+            self.recent_trades.pop_front();
+        }
         self.rebuild_metrics();
+    }
+
+    fn evict_recent_while(&mut self, mut should_evict: impl FnMut(&TapeTrade, usize) -> bool) {
+        let mut evicted = false;
+        let mut max_evicted = false;
+        let has_filter = self.has_size_filter();
+        let multiple_tickers = self.multiple_tickers();
+
+        while self
+            .recent_trades
+            .front()
+            .is_some_and(|front| should_evict(front, self.recent_trades.len()))
+        {
+            let entry = self.recent_trades.pop_front().unwrap();
+            let quantity = entry.quantity(multiple_tickers);
+            self.hist_agg.sub(entry.is_sell, quantity);
+            if entry.passes_filter(self.config.trade_size_filter) {
+                if has_filter {
+                    self.filtered_trades.pop_front();
+                }
+                if quantity >= self.max_filtered_qty {
+                    max_evicted = true;
+                }
+            }
+            evicted = true;
+        }
+
+        if max_evicted {
+            self.max_filtered_qty = self
+                .visible_trades()
+                .iter()
+                .map(|entry| entry.quantity(multiple_tickers))
+                .max()
+                .unwrap_or(Qty::ZERO);
+        }
+
+        if evicted {
+            shrink_trade_buffer(&mut self.recent_trades);
+            if has_filter {
+                shrink_trade_buffer(&mut self.filtered_trades);
+            }
+            self.clamp_scroll();
+            self.cache.clear();
+        }
     }
 
     fn rebuild_metrics(&mut self) {
         self.hist_agg = HistAgg::default();
         self.max_filtered_qty = Qty::ZERO;
-        let mut visible_trades = 0;
+        self.filtered_trades.clear();
+
+        let has_filter = self.has_size_filter();
+        let multiple_tickers = self.multiple_tickers();
         for entry in &self.recent_trades {
-            let quantity = entry.quantity(self.multiple_tickers);
+            let quantity = entry.quantity(multiple_tickers);
             self.hist_agg.add(entry.is_sell, quantity);
             if entry.passes_filter(self.config.trade_size_filter) {
-                visible_trades += 1;
+                if has_filter {
+                    self.filtered_trades.push_back(*entry);
+                }
                 self.max_filtered_qty = self.max_filtered_qty.max(quantity);
             }
         }
-        self.clamp_scroll(visible_trades);
+
+        shrink_trade_buffer(&mut self.recent_trades);
+        shrink_trade_buffer(&mut self.filtered_trades);
+        self.clamp_scroll();
         self.cache.clear();
     }
 
-    fn clamp_scroll_to_filter(&mut self) {
-        if self.scroll_offset <= 0.0 {
-            self.scroll_offset = 0.0;
-            return;
-        }
-        let rows_needed = ((self.scroll_offset - self.stacked_bar_height()).max(0.0)
-            / TRADE_ROW_HEIGHT)
-            .ceil() as usize;
-        let visible_trades = self
-            .recent_trades
-            .iter()
-            .rev()
-            .filter(|entry| entry.passes_filter(self.config.trade_size_filter))
-            .take(rows_needed.saturating_add(1))
-            .count();
-        self.clamp_scroll(visible_trades);
-    }
-
-    fn clamp_scroll(&mut self, visible_trades: usize) {
-        let height = visible_trades as f32 * TRADE_ROW_HEIGHT + self.stacked_bar_height();
+    fn clamp_scroll(&mut self) {
+        let height =
+            self.visible_trades().len() as f32 * TRADE_ROW_HEIGHT + self.stacked_bar_height();
         self.scroll_offset = self
             .scroll_offset
             .clamp(0.0, (height - TRADE_ROW_HEIGHT).max(0.0));
     }
 
     pub fn set_sources(&mut self, tickers: &[TickerInfo]) {
-        self.multiple_tickers = tickers.len() > 1;
-        self.recent_trades.retain(|entry| {
-            tickers
-                .iter()
-                .any(|info| info.ticker == entry.ticker_info().ticker)
-        });
-        self.paused_trades_buffer.retain(|entry| {
-            tickers
-                .iter()
-                .any(|info| info.ticker == entry.ticker_info().ticker)
-        });
+        let remap: Vec<Option<u16>> = self
+            .sources
+            .iter()
+            .map(|old| {
+                tickers
+                    .iter()
+                    .position(|info| info.ticker == old.ticker)
+                    .map(|idx| idx as u16)
+            })
+            .collect();
+
+        let retain_remapped = |trades: &mut VecDeque<TapeTrade>| {
+            trades.retain_mut(|entry| {
+                if let Some(new_id) = remap.get(entry.source_id() as usize).copied().flatten() {
+                    entry.set_source_id(new_id);
+                    true
+                } else {
+                    false
+                }
+            });
+        };
+
+        retain_remapped(&mut self.recent_trades);
+        retain_remapped(&mut self.paused_trades_buffer);
+        self.sources = tickers.to_vec();
         self.rebuild_metrics();
         self.sync_pause_with_scroll();
     }
@@ -216,7 +327,7 @@ impl TimeAndSales {
         if filter_changed {
             self.rebuild_metrics();
         } else if height_changed {
-            self.clamp_scroll_to_filter();
+            self.clamp_scroll();
         }
         if filter_changed || height_changed {
             self.sync_pause_with_scroll();
@@ -253,21 +364,26 @@ impl TimeAndSales {
     }
 
     fn prune_by_time(&mut self) {
-        if prune_trades(
-            &mut self.recent_trades,
-            self.config.trade_retention,
-            UnixMs::now(),
-        ) {
-            self.rebuild_metrics();
+        let (slack_cutoff, retention_cutoff) =
+            retention_cutoffs(self.config.trade_retention, UnixMs::now());
+        if self
+            .recent_trades
+            .front()
+            .is_none_or(|oldest| oldest.time >= slack_cutoff)
+        {
+            return;
         }
+        self.evict_recent_while(|oldest, _| oldest.time < retention_cutoff);
     }
 
     fn prune_paused_by_time(&mut self) {
-        prune_trades(
+        if prune_trades(
             &mut self.paused_trades_buffer,
             self.config.trade_retention,
             UnixMs::now(),
-        );
+        ) {
+            shrink_trade_buffer(&mut self.paused_trades_buffer);
+        }
     }
 }
 
@@ -343,9 +459,10 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
     ) -> Vec<canvas::Geometry> {
         let palette = theme.extended_palette();
         let is_scroll_paused = self.panel.is_paused;
+        let multiple_tickers = self.panel.multiple_tickers();
         let stacked_bar_h = self.panel.stacked_bar_height();
-        let quantity_prefix = self.panel.recent_trades.front().map_or("", |entry| {
-            entry.quantity_prefix(self.panel.multiple_tickers, volume_size_unit())
+        let quantity_prefix = self.panel.sources.first().map_or("", |info| {
+            quantity_prefix(*info, multiple_tickers, volume_size_unit())
         });
 
         let content = self.panel.cache.draw(renderer, bounds.size(), |frame| {
@@ -495,9 +612,8 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
 
             let trades_to_draw = self
                 .panel
-                .recent_trades
+                .visible_trades()
                 .iter()
-                .filter(|entry| entry.passes_filter(self.panel.config.trade_size_filter))
                 .rev()
                 .skip(start_index)
                 .take(visible_rows + 2);
@@ -528,8 +644,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                 };
 
                 let bg_color_alpha = if max_filtered_qty_f32 > 0.0 {
-                    (entry.quantity(self.panel.multiple_tickers).to_f32_lossy()
-                        / max_filtered_qty_f32)
+                    (entry.quantity(multiple_tickers).to_f32_lossy() / max_filtered_qty_f32)
                         .clamp(0.02, 1.0)
                 } else {
                     0.02
@@ -560,13 +675,13 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     bg_color.scale_alpha(bg_color_alpha.min(0.9)),
                 );
 
+                let ticker_info = self.panel.source_info(entry.source_id());
+
                 draw_cell(
                     frame,
                     Text {
-                        content: char::from(style::venue_icon(
-                            entry.ticker_info().exchange().venue(),
-                        ))
-                        .to_string(),
+                        content: char::from(style::venue_icon(ticker_info.exchange().venue()))
+                            .to_string(),
                         position: Point {
                             x: (icon_column.0 + icon_column.1) / 2.0,
                             y: y_position + row_height / 2.0,
@@ -581,7 +696,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     icon_column,
                 );
                 if show_ticker {
-                    let (mut label, market) = entry.ticker_info().ticker.display_symbol_and_type();
+                    let (mut label, market) = ticker_info.ticker.display_symbol_and_type();
                     label.push_str(market_suffix(market));
                     draw_cell(
                         frame,
@@ -598,7 +713,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     );
                 }
                 let trade_price = create_text(
-                    entry.price.to_string(entry.ticker_info().min_ticksize),
+                    entry.price.to_string(ticker_info.min_ticksize),
                     Point {
                         x: price_column.0,
                         y: y_position,
@@ -609,7 +724,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                 draw_cell(frame, trade_price, price_column);
 
                 let trade_qty = create_text(
-                    entry.quantity_text(self.panel.multiple_tickers),
+                    entry.quantity_text(ticker_info, multiple_tickers),
                     Point {
                         x: size_column.0,
                         y: y_position,
@@ -711,6 +826,14 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
         }
 
         mouse::Interaction::default()
+    }
+}
+
+fn shrink_trade_buffer(buf: &mut VecDeque<TapeTrade>) {
+    const MIN_SHRINK_CAP: usize = 16_384;
+
+    if buf.capacity() > MIN_SHRINK_CAP && buf.capacity() > buf.len().saturating_mul(4) {
+        buf.shrink_to(buf.len().saturating_mul(2).max(MIN_SHRINK_CAP));
     }
 }
 

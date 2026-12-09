@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::util::ok_or_default;
 
 const TRADE_RETENTION_MS: u64 = 120_000;
+pub const MAX_TRADES: usize = 1_000_000;
+pub const MAX_PAUSED_TRADES: usize = 500_000;
 
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -130,8 +132,8 @@ impl StackedBarRatio {
 #[derive(Clone, Copy)]
 pub struct TapeTrade {
     trade: Trade,
-    ticker_info: TickerInfo,
     notional: Qty,
+    source_id: u16,
 }
 
 impl std::ops::Deref for TapeTrade {
@@ -143,7 +145,7 @@ impl std::ops::Deref for TapeTrade {
 }
 
 impl TapeTrade {
-    pub fn new(ticker_info: TickerInfo, trade: Trade, size_unit: SizeUnit) -> Self {
+    pub fn new(source_id: u16, ticker_info: TickerInfo, trade: Trade, size_unit: SizeUnit) -> Self {
         let notional = Qty::from_f64(ticker_info.market_type().qty_in_quote_value(
             trade.qty,
             trade.price,
@@ -151,19 +153,23 @@ impl TapeTrade {
         ));
         Self {
             trade,
-            ticker_info,
             notional,
+            source_id,
         }
     }
 
-    pub fn ticker_info(&self) -> TickerInfo {
-        self.ticker_info
+    pub fn source_id(&self) -> u16 {
+        self.source_id
     }
 
-    pub fn quantity_text(&self, multiple_tickers: bool) -> String {
+    pub fn set_source_id(&mut self, source_id: u16) {
+        self.source_id = source_id;
+    }
+
+    pub fn quantity_text(&self, ticker_info: TickerInfo, multiple_tickers: bool) -> String {
         format!(
             "{}{}",
-            self.quantity_prefix(multiple_tickers, volume_size_unit()),
+            quantity_prefix(ticker_info, multiple_tickers, volume_size_unit()),
             crate::util::abbr_large_numbers(self.quantity(multiple_tickers).to_f64())
         )
     }
@@ -178,17 +184,6 @@ impl TapeTrade {
 
     pub fn passes_filter(&self, threshold: f32) -> bool {
         self.notional.to_f32_lossy() >= threshold
-    }
-
-    pub fn quantity_prefix(&self, multiple_tickers: bool, size_unit: SizeUnit) -> &'static str {
-        if multiple_tickers
-            || size_unit == SizeUnit::Quote
-            || self.ticker_info.market_type() == exchange::adapter::MarketKind::InversePerps
-        {
-            "$"
-        } else {
-            ""
-        }
     }
 
     pub fn merge_into(target: &mut VecDeque<Self>, mut incoming: Vec<Self>) {
@@ -215,11 +210,31 @@ impl TapeTrade {
     }
 }
 
-pub fn prune_trades(trades: &mut VecDeque<TapeTrade>, retention: Duration, now: UnixMs) -> bool {
+pub fn quantity_prefix(
+    ticker_info: TickerInfo,
+    multiple_tickers: bool,
+    size_unit: SizeUnit,
+) -> &'static str {
+    if multiple_tickers
+        || size_unit == SizeUnit::Quote
+        || ticker_info.market_type() == exchange::adapter::MarketKind::InversePerps
+    {
+        "$"
+    } else {
+        ""
+    }
+}
+
+pub fn retention_cutoffs(retention: Duration, now: UnixMs) -> (UnixMs, UnixMs) {
     let retention_ms = retention.as_millis() as u64;
     let prune_slack_ms = retention_ms / 10;
     let retention_cutoff = now.saturating_sub(retention_ms);
     let slack_cutoff = now.saturating_sub(retention_ms.saturating_add(prune_slack_ms));
+    (slack_cutoff, retention_cutoff)
+}
+
+pub fn prune_trades(trades: &mut VecDeque<TapeTrade>, retention: Duration, now: UnixMs) -> bool {
+    let (slack_cutoff, retention_cutoff) = retention_cutoffs(retention, now);
 
     if trades
         .front()
@@ -276,6 +291,16 @@ impl HistAgg {
         } else {
             self.buy_count += 1;
             self.buy_sum = Qty::from_units(self.buy_sum.units.saturating_add(qty.units));
+        }
+    }
+
+    pub fn sub(&mut self, is_sell: bool, qty: Qty) {
+        if is_sell {
+            self.sell_count = self.sell_count.saturating_sub(1);
+            self.sell_sum = Qty::from_units(self.sell_sum.units.saturating_sub(qty.units));
+        } else {
+            self.buy_count = self.buy_count.saturating_sub(1);
+            self.buy_sum = Qty::from_units(self.buy_sum.units.saturating_sub(qty.units));
         }
     }
 
