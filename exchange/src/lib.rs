@@ -339,7 +339,7 @@ impl Ticker {
     }
 
     #[inline]
-    fn display_as_str(&self) -> &str {
+    pub fn display_as_str(&self) -> &str {
         if self.has_display_symbol {
             let end = self
                 .display_bytes

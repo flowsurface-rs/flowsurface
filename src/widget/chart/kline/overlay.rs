@@ -1,4 +1,4 @@
-use super::chrome::{PreparedChrome, SERIES_END_LABEL_GAP, series_display_name};
+use super::chrome::{PreparedChrome, SERIES_END_LABEL_GAP};
 use super::drawing::{AxisBadgeFilter, DrawingView};
 use super::layout::place_non_overlapping_labels;
 use super::painting::{self, PaintInputs, PixelGeometry};
@@ -422,7 +422,7 @@ impl OverlayView<'_> {
                 label_height,
                 value.chars().count() as f32 * CHAR_W,
             );
-            let label = series_display_name(series);
+            let label = series.ticker_info.ticker.display_as_str().to_owned();
             let label_width = label.chars().count() as f32 * CHAR_W + 8.0;
             let rect = Rectangle {
                 x: value_rect.x - label_width,
