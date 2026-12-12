@@ -254,25 +254,16 @@ impl Flowsurface {
                         {
                             self.ticker_store
                                 .insert_depth(subscription, depth, update_t);
+                            self.ticker_store
+                                .enforce_budget(Some(subscription.ticker_info));
                         }
-                        let task = dashboard.ingest_live_depth(
-                            &stream,
-                            &self.ticker_store,
-                            main_window_id,
-                        );
-                        return self.map_dashboard_task(task, None);
+                        return Task::none();
                     }
-                    exchange::Event::TradesReceived(stream, update_t, buffer) => {
+                    exchange::Event::TradesReceived(stream, _update_t, buffer) => {
                         let ticker = stream.ticker_info();
                         self.ticker_store.push_trades(ticker, &buffer);
                         self.ticker_store.enforce_budget(Some(ticker));
-                        let task = dashboard.ingest_live_trades(
-                            &stream,
-                            &buffer,
-                            update_t,
-                            &self.ticker_store,
-                            main_window_id,
-                        );
+                        let task = dashboard.buffer_live_trades(&stream, &buffer, main_window_id);
 
                         if let Some(msg) = self.audio_stream.try_play_sound(&stream, &buffer) {
                             self.notifications.push(Toast::error(msg));
@@ -292,10 +283,10 @@ impl Flowsurface {
                             let starts_new_minute = timeframe == exchange::Timeframe::M1
                                 && self
                                     .ticker_store
-                                    .kline_time_index(ticker_info, timeframe)
-                                    .last()
+                                    .kline_bars(ticker_info, timeframe)
+                                    .and_then(|bars| bars.keys().next_back())
                                     .is_none_or(|&last| kline.time > last);
-                            let wakeups = self.ticker_store.upsert_live_kline(
+                            self.ticker_store.upsert_live_kline(
                                 ticker_info,
                                 timeframe,
                                 kline,
@@ -303,15 +294,12 @@ impl Flowsurface {
                                 now,
                             );
 
-                            let task = dashboard.ingest_candle_wakeups(
-                                &wakeups,
-                                &self.ticker_store,
-                                main_window_id,
-                                true,
-                            );
-                            let routed = self.map_dashboard_task(task, None);
+                            let interests = dashboard.trade_retention_interests(main_window_id);
+                            self.ticker_store.set_trade_interests(interests);
+                            self.ticker_store.enforce_budget(Some(ticker_info));
+
                             if starts_new_minute {
-                                let repairs = self
+                                return self
                                     .fetch_coordinator
                                     .repair_live_klines(
                                         &self.data_sources,
@@ -321,9 +309,8 @@ impl Flowsurface {
                                         now,
                                     )
                                     .map(Message::FetchEvent);
-                                return Task::batch([routed, repairs]);
                             }
-                            return routed;
+                            return Task::none();
                         }
 
                         return Task::none();
@@ -335,11 +322,8 @@ impl Flowsurface {
                     return Task::none();
                 }
 
-                let mut candle_wakeups: rustc_hash::FxHashSet<(
-                    exchange::TickerInfo,
-                    exchange::Timeframe,
-                )> = rustc_hash::FxHashSet::default();
-                let mut wake_all_panes = false;
+                let mut refresh_budget = false;
+                let mut keep = None;
                 match event {
                     connector::fetcher::FetchEvent::TradeBatch {
                         ticker,
@@ -348,9 +332,10 @@ impl Flowsurface {
                         to,
                         ..
                     } => {
+                        self.refresh_trade_retention();
                         self.ticker_store
                             .insert_trade_history(ticker, from, to, batch);
-                        wake_all_panes = true;
+                        refresh_budget = true;
                     }
                     connector::fetcher::FetchEvent::OpenInterest {
                         ticker,
@@ -362,38 +347,32 @@ impl Flowsurface {
                     } => {
                         self.ticker_store
                             .insert_oi_batch(ticker, timeframe, &series);
+                        keep = Some(ticker);
                         self.fetch_coordinator.defer_ranges(
                             connector::fetcher::FetchKey::OpenInterest { ticker, timeframe },
                             self.ticker_store
                                 .missing_oi_ranges(ticker, timeframe, from, to),
                         );
-                        wake_all_panes = true;
+                        refresh_budget = true;
                     }
                     connector::fetcher::FetchEvent::KlineBatch {
                         ticker,
                         timeframe,
                         bars,
                         ..
-                    } if !bars.is_empty() => {
+                    } => {
+                        keep = Some(ticker);
                         if timeframe == exchange::Timeframe::M1 {
-                            let active_higher = self
-                                .layout_manager
-                                .active_dashboard_mut()
-                                .map(|dashboard| {
-                                    dashboard
-                                        .active_higher_kline_timeframes(ticker, self.main_window.id)
-                                })
-                                .unwrap_or_default();
-                            candle_wakeups.extend(self.ticker_store.insert_1m_backfill(
+                            let active_higher = self.active_higher_kline_timeframes(ticker);
+                            self.ticker_store.insert_1m_backfill(
                                 ticker,
                                 &bars,
                                 &active_higher,
                                 exchange::UnixMs::now(),
-                            ));
+                            );
                         } else {
                             self.ticker_store
                                 .insert_kline_batch(ticker, timeframe, &bars);
-                            candle_wakeups.insert((ticker, timeframe));
                         }
                     }
                     connector::fetcher::FetchEvent::Failed { error, .. } => {
@@ -401,68 +380,44 @@ impl Flowsurface {
                     }
                     _ => {}
                 }
-                if wake_all_panes || !candle_wakeups.is_empty() {
-                    let main_window_id = self.main_window.id;
-                    if let Some(dashboard) = self.layout_manager.active_dashboard_mut() {
-                        if wake_all_panes {
-                            dashboard.sync_all_panes(&self.ticker_store, main_window_id);
-                        }
-                        if !candle_wakeups.is_empty() {
-                            let _ = dashboard.ingest_candle_wakeups(
-                                &candle_wakeups,
-                                &self.ticker_store,
-                                main_window_id,
-                                false,
-                            );
-                        }
-                    }
+                if refresh_budget || keep.is_some() {
+                    self.refresh_trade_retention();
+                    self.ticker_store.enforce_budget(keep);
                 }
                 return Task::none();
             }
             Message::Tick(now) => {
                 let main_window_id = self.main_window.id;
-                let dashboard = self.layout_manager.active_dashboard_mut();
-
-                let interests = if connector::fetcher::is_trade_fetch_enabled() {
-                    dashboard.as_ref().map_or_else(Vec::new, |dashboard| {
-                        dashboard.trade_interests(&self.ticker_store, main_window_id)
-                    })
-                } else {
-                    Vec::new()
-                };
-                let (windows, gaps): (Vec<_>, Vec<_>) = interests.into_iter().unzip();
-                self.ticker_store.set_trade_interests(windows);
-                self.ticker_store.enforce_budget(None);
-                let recovery_demands = if connector::fetcher::is_trade_fetch_enabled() {
-                    match &dashboard {
-                        Some(dashboard) => dashboard.trade_recovery_demands(
+                let task = self.layout_manager.active_dashboard_mut().map_or_else(
+                    Task::none,
+                    |dashboard| {
+                        dashboard.tick(
+                            now,
+                            &self.data_sources,
                             &self.ticker_store,
+                            &self.fetch_coordinator,
                             main_window_id,
-                        ),
-                        None => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                };
+                        )
+                    },
+                );
+
+                if self.refresh_trade_retention() {
+                    self.ticker_store.enforce_budget(None);
+                }
+                let gaps =
+                    self.layout_manager
+                        .active_dashboard_mut()
+                        .map_or_else(Vec::new, |dashboard| {
+                            dashboard.trade_fetch_demands(
+                                &self.ticker_store,
+                                main_window_id,
+                                connector::fetcher::is_trade_fetch_enabled(),
+                            )
+                        });
                 let trades = self
                     .fetch_coordinator
-                    .dispatch_trade_interests(
-                        &self.data_sources,
-                        &self.ticker_store,
-                        gaps.into_iter().flatten().chain(recovery_demands),
-                    )
+                    .dispatch_trade_interests(&self.data_sources, &self.ticker_store, gaps)
                     .map(Message::FetchEvent);
-
-                let Some(dashboard) = dashboard else {
-                    return trades;
-                };
-                let task = dashboard.tick(
-                    now,
-                    &self.data_sources,
-                    &self.ticker_store,
-                    &self.fetch_coordinator,
-                    main_window_id,
-                );
                 return Task::batch([trades, self.map_dashboard_task(task, None)]);
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
@@ -525,8 +480,6 @@ impl Flowsurface {
                 };
 
                 if let Some(dashboard) = self.layout_manager.active_dashboard_mut() {
-                    self.ticker_store
-                        .set_pinned(dashboard.active_tickers(main_window.id));
                     self.fetch_coordinator
                         .reconcile(&dashboard.active_fetch_keys(main_window.id));
                 }
@@ -632,6 +585,7 @@ impl Flowsurface {
                     None => Task::none(),
                 };
 
+                self.refresh_store_policy();
                 return self
                     .map_dashboard_task(main_task, Some(layout_id))
                     .chain(additional_task);
@@ -647,6 +601,7 @@ impl Flowsurface {
 
                 match action {
                     Some(modal::layout_manager::Action::Select(layout)) => {
+                        self.refresh_store_policy();
                         let active_popout_keys = self
                             .active_dashboard()
                             .popout
@@ -855,6 +810,7 @@ impl Flowsurface {
                             )
                         };
 
+                        self.refresh_store_policy();
                         return self.map_dashboard_task(dashboard_task, None);
                     }
                     Some(screen::sidebar::Action::ErrorOccurred(err)) => {
@@ -900,7 +856,6 @@ impl Flowsurface {
                     pixel_ratio,
                     &self.theme,
                     self.layout_manager.chart_resources(),
-                    &self.ticker_store,
                     &self.fetch_coordinator,
                 )
                 .map(move |msg| Message::Dashboard {
@@ -953,7 +908,6 @@ impl Flowsurface {
                         pixel_ratio,
                         &self.theme,
                         self.layout_manager.chart_resources(),
-                        &self.ticker_store,
                         &self.fetch_coordinator,
                     )
                     .map(move |msg| Message::Dashboard {
@@ -1045,6 +999,17 @@ impl Flowsurface {
             .expect("No active dashboard")
     }
 
+    fn active_higher_kline_timeframes(
+        &mut self,
+        ticker: exchange::TickerInfo,
+    ) -> rustc_hash::FxHashSet<exchange::Timeframe> {
+        let main_window = self.main_window.id;
+        self.layout_manager
+            .active_dashboard_mut()
+            .map(|dashboard| dashboard.active_higher_kline_timeframes(ticker, main_window))
+            .unwrap_or_default()
+    }
+
     fn update_shared_chart_resources(&mut self, message: manifest::Message) -> Task<Message> {
         self.layout_manager
             .update_chart_resources(message, &self.data_sources.api_http)
@@ -1108,6 +1073,7 @@ impl Flowsurface {
                 if window_id != main_window {
                     self.window_scale_factors.remove(window_id);
                     self.active_dashboard_mut().popout.remove(&window_id);
+                    self.refresh_store_policy();
                     return window::close(window_id);
                 }
 
@@ -1125,6 +1091,28 @@ impl Flowsurface {
         }
     }
 
+    fn refresh_trade_retention(&mut self) -> bool {
+        let interests = self
+            .layout_manager
+            .active_dashboard_mut()
+            .map_or_else(Vec::new, |dashboard| {
+                dashboard.trade_retention_interests(self.main_window.id)
+            });
+        self.ticker_store.set_trade_interests(interests)
+    }
+
+    fn refresh_store_policy(&mut self) {
+        let tickers = self
+            .layout_manager
+            .active_dashboard_mut()
+            .map_or_else(Vec::new, |dashboard| {
+                dashboard.active_tickers(self.main_window.id)
+            });
+        self.ticker_store.set_pinned(tickers);
+        self.refresh_trade_retention();
+        self.ticker_store.enforce_budget(None);
+    }
+
     fn load_layout(&mut self, layout_uid: uuid::Uuid, main_window: window::Id) -> Task<Message> {
         if let Err(err) = self.layout_manager.set_active_layout(layout_uid) {
             log::error!("Failed to set active layout: {}", err);
@@ -1134,11 +1122,11 @@ impl Flowsurface {
         self.layout_manager
             .park_inactive_layouts(layout_uid, main_window);
 
-        let ticker_store = &self.ticker_store;
         let task = self
             .layout_manager
             .get_mut(layout_uid)
-            .map(|layout| layout.dashboard.load_layout(main_window, ticker_store));
+            .map(|layout| layout.dashboard.load_layout(main_window));
+        self.refresh_store_policy();
 
         task.map(|task| self.map_dashboard_task(task, Some(layout_uid)))
             .unwrap_or_else(|| {

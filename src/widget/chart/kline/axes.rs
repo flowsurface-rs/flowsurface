@@ -437,32 +437,28 @@ impl AxisView<'_> {
         if matches!(scene.x.axis, XAxis::Tick { .. }) {
             let target_spacing = data::chart::ticks::x_label_spacing_px(TEXT_SIZE);
             let mut last_x: Option<f32> = None;
-            scene.for_each_bar(
-                self.coordinates.series,
-                self.coordinates.ticker_store,
-                |series_index, _, _, unit, _| {
-                    if series_index != 0 {
-                        return;
-                    }
-                    let x = pixels.snap_x_to_cell(scene.map_x_plot(unit));
-                    if last_x.is_some_and(|previous| (x - previous).abs() < target_spacing) {
-                        return;
-                    }
-                    let Some(time) = self.coordinates.tick_time_for_unit(scene.x.axis, unit) else {
-                        return;
-                    };
-                    let Some(content) = self.coordinates.timezone.format_with_kind(
-                        time.as_u64() as i64,
-                        data::config::timezone::TimeLabelKind::Axis {
-                            timeframe: Timeframe::MS100,
-                        },
-                    ) else {
-                        return;
-                    };
-                    inputs.push_x_label(bounds, content, x, AxisLabelColor::Primary);
-                    last_x = Some(x);
-                },
-            );
+            scene.for_each_bar(self.coordinates.series, |series_index, _, _, unit, _| {
+                if series_index != 0 {
+                    return;
+                }
+                let x = pixels.snap_x_to_cell(scene.map_x_plot(unit));
+                if last_x.is_some_and(|previous| (x - previous).abs() < target_spacing) {
+                    return;
+                }
+                let Some(time) = self.coordinates.tick_time_for_unit(scene.x.axis, unit) else {
+                    return;
+                };
+                let Some(content) = self.coordinates.timezone.format_with_kind(
+                    time.as_u64() as i64,
+                    data::config::timezone::TimeLabelKind::Axis {
+                        timeframe: Timeframe::MS100,
+                    },
+                ) else {
+                    return;
+                };
+                inputs.push_x_label(bounds, content, x, AxisLabelColor::Primary);
+                last_x = Some(x);
+            });
             return inputs;
         }
 

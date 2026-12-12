@@ -221,6 +221,11 @@ impl IndicatorPresentationContext {
         })
     }
 
+    pub(super) fn is_status_loading(&self, value_id: PanelValueId) -> bool {
+        self.presentation(value_id)
+            .is_some_and(|presentation| presentation.status.is_loading())
+    }
+
     pub fn unavailable_message(&self, value_id: PanelValueId) -> Option<&str> {
         self.presentation(value_id)
             .and_then(|presentation| presentation.status.message())
@@ -374,20 +379,59 @@ fn table_style_slots(
         .collect()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct IndicatorView<'a> {
     pub(super) series: &'a [KlineSeries],
-    pub(super) ticker_store: &'a data::TickerStore,
+
     pub(super) composition: &'a ChartComposition,
     pub(super) host: &'a data::chart::kline::IndicatorHost,
     pub(super) instances: &'a data::chart::kline::IndicatorInstanceStore,
     pub(super) presentation: &'a IndicatorPresentationContext,
-    pub(super) force_unavailable: bool,
+    ready: Arc<rustc_hash::FxHashSet<PanelValueId>>,
+}
+
+/// The one presentation-filtered indicator resolution for a widget
+/// construction: selected indicators with host outputs, minus the
+/// indicators whose presentation is unavailable.
+pub(super) fn resolve_indicator_ids(
+    host: &data::chart::kline::IndicatorHost,
+    selected_ids: &[PanelValueId],
+    presentation: &IndicatorPresentationContext,
+) -> Arc<rustc_hash::FxHashSet<PanelValueId>> {
+    Arc::new(
+        selected_ids
+            .iter()
+            .copied()
+            .filter(|id| host.has_entries(&[*id]) && !presentation.is_unavailable(*id))
+            .collect(),
+    )
 }
 
 impl<'a> IndicatorView<'a> {
+    pub(super) fn new(
+        series: &'a [KlineSeries],
+        composition: &'a ChartComposition,
+        host: &'a data::chart::kline::IndicatorHost,
+        instances: &'a data::chart::kline::IndicatorInstanceStore,
+        presentation: &'a IndicatorPresentationContext,
+        ready: Arc<rustc_hash::FxHashSet<PanelValueId>>,
+    ) -> Self {
+        Self {
+            series,
+            composition,
+            host,
+            instances,
+            presentation,
+            ready,
+        }
+    }
+
+    pub(super) fn has_output(&self, value_id: PanelValueId) -> bool {
+        self.ready.contains(&value_id)
+    }
+
     pub(super) fn indicator_is_unavailable(&self, value_id: Option<PanelValueId>) -> bool {
-        self.force_unavailable || value_id.is_some_and(|id| self.presentation.is_unavailable(id))
+        value_id.is_some_and(|id| !self.ready.contains(&id))
     }
 
     pub(super) fn panel_output_layers(&self, panel_index: usize) -> Vec<ResolvedIndicatorLayer> {
@@ -596,11 +640,9 @@ impl<'a> IndicatorView<'a> {
             .map(|spec| i64::from(spec.offset_bars))
             .unwrap_or_default();
         let source_unit = scene.x.axis.source_unit(target_unit, offset);
-        self.series.get(series_index)?.bar_index_at_or_before_unit(
-            scene.x.axis,
-            source_unit,
-            self.ticker_store,
-        )
+        self.series
+            .get(series_index)?
+            .bar_index_at_or_before_unit(scene.x.axis, source_unit)
     }
 
     pub(super) fn indicator_source_value_for_latest_bar_with_offset(
@@ -610,7 +652,7 @@ impl<'a> IndicatorView<'a> {
         offset_bars: i32,
     ) -> Option<f64> {
         let series = self.series.first()?;
-        let bar_index = series.point_count(self.ticker_store).checked_sub(1)?;
+        let bar_index = series.point_count().checked_sub(1)?;
         self.indicator_source_value_for_series_at_with_offset(
             series,
             value_id,
@@ -658,7 +700,6 @@ impl<'a> IndicatorView<'a> {
             series: self.series,
             windows: bar_units,
             axis: x_axis,
-            ticker_store: self.ticker_store,
         }
         .for_each_output(min_x_unit, max_x_unit, offset, f);
     }
@@ -716,7 +757,7 @@ impl<'a> IndicatorView<'a> {
             .map(|spec| i64::from(spec.offset_bars))
             .unwrap_or_default();
         let end = series
-            .point_count(self.ticker_store)
+            .point_count()
             .saturating_sub(units.start_index())
             .min(units.values().len());
         let range = units.output_range(
@@ -756,12 +797,10 @@ impl<'a> IndicatorView<'a> {
         };
         let visible_end = units
             .global_index(end)
-            .unwrap_or_else(|| series.point_count(self.ticker_store));
+            .unwrap_or_else(|| series.point_count());
 
         for source_index in (0..visible_start).rev() {
-            let Some(unit) =
-                series.bar_unit_at_index(scene.x.axis, source_index, self.ticker_store)
-            else {
+            let Some(unit) = series.bar_unit_at_index(scene.x.axis, source_index) else {
                 break;
             };
             match f(series, source_index, scene.x.axis.output_unit(unit, offset)) {
@@ -781,10 +820,8 @@ impl<'a> IndicatorView<'a> {
             let _ = f(series, source_index, output_unit);
         }
 
-        for source_index in visible_end..series.point_count(self.ticker_store) {
-            let Some(unit) =
-                series.bar_unit_at_index(scene.x.axis, source_index, self.ticker_store)
-            else {
+        for source_index in visible_end..series.point_count() {
+            let Some(unit) = series.bar_unit_at_index(scene.x.axis, source_index) else {
                 break;
             };
             match f(series, source_index, scene.x.axis.output_unit(unit, offset)) {
@@ -871,13 +908,13 @@ impl<'a> IndicatorView<'a> {
         channel_id: &str,
         source_index: usize,
     ) -> Option<OutputValue> {
-        if self.presentation.is_unavailable(value_id) {
-            return None;
-        }
-        let source_index =
-            series.indicator_source_index_for_visual(source_index, self.ticker_store)?;
-        self.host
-            .output_value_for(value_id, channel_id, source_index)
+        let source_index = series.indicator_source_index_for_visual(source_index)?;
+        self.has_output(value_id)
+            .then(|| {
+                self.host
+                    .output_value_for(value_id, channel_id, source_index)
+            })
+            .flatten()
     }
 
     fn indicator_raw_numeric_output_value_for_series_at(
@@ -896,13 +933,13 @@ impl<'a> IndicatorView<'a> {
         output: &IndicatorOutputRef,
         visual_index: usize,
     ) -> Option<indicator_engine::OhlcOutput> {
-        if self.presentation.is_unavailable(output.instance_id) {
-            return None;
-        }
-        let source_index =
-            series.indicator_source_index_for_visual(visual_index, self.ticker_store)?;
-        self.host
-            .ohlc_output_for(output.instance_id, &output.channel_id, source_index)
+        let source_index = series.indicator_source_index_for_visual(visual_index)?;
+        self.has_output(output.instance_id)
+            .then(|| {
+                self.host
+                    .ohlc_output_for(output.instance_id, &output.channel_id, source_index)
+            })
+            .flatten()
     }
 
     pub(super) fn indicator_range_output_for_series_at(
@@ -911,13 +948,13 @@ impl<'a> IndicatorView<'a> {
         output: &IndicatorOutputRef,
         visual_index: usize,
     ) -> Option<indicator_engine::RangeOutput> {
-        if self.presentation.is_unavailable(output.instance_id) {
-            return None;
-        }
-        let source_index =
-            series.indicator_source_index_for_visual(visual_index, self.ticker_store)?;
-        self.host
-            .range_output_for(output.instance_id, &output.channel_id, source_index)
+        let source_index = series.indicator_source_index_for_visual(visual_index)?;
+        self.has_output(output.instance_id)
+            .then(|| {
+                self.host
+                    .range_output_for(output.instance_id, &output.channel_id, source_index)
+            })
+            .flatten()
     }
 
     pub(super) fn indicator_markers_for_series_at(
@@ -926,15 +963,14 @@ impl<'a> IndicatorView<'a> {
         value_id: PanelValueId,
         visual_index: usize,
     ) -> Vec<indicator_engine::MarkerOutput> {
-        if self.presentation.is_unavailable(value_id) {
-            return Vec::new();
-        }
-        let Some(source_index) =
-            series.indicator_source_index_for_visual(visual_index, self.ticker_store)
-        else {
+        let Some(source_index) = series.indicator_source_index_for_visual(visual_index) else {
             return Vec::new();
         };
-        self.host.marker_outputs_for(value_id, source_index)
+        if self.has_output(value_id) {
+            self.host.marker_outputs_for(value_id, source_index)
+        } else {
+            Vec::new()
+        }
     }
 
     pub(super) fn indicator_segments(
@@ -943,20 +979,18 @@ impl<'a> IndicatorView<'a> {
         source_range: Range<usize>,
         scene: &Scene,
     ) -> Vec<indicator_engine::SegmentOutput> {
-        if self.presentation.is_unavailable(value_id) {
-            return Vec::new();
-        }
         let Some(series) = self.series.first() else {
             return Vec::new();
         };
+        if !self.has_output(value_id) {
+            return Vec::new();
+        }
         self.host
             .segment_outputs_for(value_id, source_range, |start, end| {
-                let Some(start) = series.bar_unit_at_index(scene.x.axis, start, self.ticker_store)
-                else {
+                let Some(start) = series.bar_unit_at_index(scene.x.axis, start) else {
                     return false;
                 };
-                let Some(end) = series.bar_unit_at_index(scene.x.axis, end, self.ticker_store)
-                else {
+                let Some(end) = series.bar_unit_at_index(scene.x.axis, end) else {
                     return false;
                 };
                 start.min(end) <= scene.x.max_unit && start.max(end) >= scene.x.min_unit
@@ -967,10 +1001,11 @@ impl<'a> IndicatorView<'a> {
         &self,
         value_id: PanelValueId,
     ) -> Vec<indicator_engine::HorizontalLevelOutput> {
-        if self.presentation.is_unavailable(value_id) {
-            return Vec::new();
+        if self.has_output(value_id) {
+            self.host.level_outputs_for(value_id)
+        } else {
+            Vec::new()
         }
-        self.host.level_outputs_for(value_id)
     }
 
     pub(super) fn indicator_regions(
@@ -978,11 +1013,12 @@ impl<'a> IndicatorView<'a> {
         value_id: PanelValueId,
         source_range: Range<usize>,
     ) -> Vec<indicator_engine::RegionOutput> {
-        if self.presentation.is_unavailable(value_id) {
-            return Vec::new();
+        if self.has_output(value_id) {
+            self.host
+                .region_outputs_for_range(value_id, Some(source_range))
+        } else {
+            Vec::new()
         }
-        self.host
-            .region_outputs_for_range(value_id, Some(source_range))
     }
 
     pub(super) fn indicator_layer_values_at(
@@ -991,11 +1027,7 @@ impl<'a> IndicatorView<'a> {
         layer: &ResolvedIndicatorLayer,
         bar_index: usize,
     ) -> Option<IndicatorBarValues> {
-        if self
-            .presentation
-            .is_unavailable(layer.base_output.instance_id)
-            || !self.indicator_input_available_at(series, bar_index, layer.required_input)
-        {
+        if !self.indicator_input_available_at(series, bar_index, layer.required_input) {
             return None;
         }
 
@@ -1020,11 +1052,7 @@ impl<'a> IndicatorView<'a> {
         layer: &ResolvedIndicatorLayer,
         source_index: usize,
     ) -> Option<IndicatorBarValues> {
-        if self
-            .presentation
-            .is_unavailable(layer.base_output.instance_id)
-            || !self.indicator_input_available_at(series, source_index, layer.required_input)
-        {
+        if !self.indicator_input_available_at(series, source_index, layer.required_input) {
             return None;
         }
 
@@ -1061,8 +1089,7 @@ impl<'a> IndicatorView<'a> {
             IndicatorInputCoverageState::Unknown => true,
             IndicatorInputCoverageState::Missing => false,
             IndicatorInputCoverageState::Available => {
-                let Some(runtime_index) =
-                    series.indicator_source_index_for_visual(visual_index, self.ticker_store)
+                let Some(runtime_index) = series.indicator_source_index_for_visual(visual_index)
                 else {
                     return false;
                 };
@@ -1360,7 +1387,7 @@ impl<'a> IndicatorView<'a> {
         if style_by.is_some()
             && value_id.is_some()
             && let (Some(series), Some(output)) = (self.series.first(), output)
-            && let Some(source_index) = series.point_count(self.ticker_store).checked_sub(1)
+            && let Some(source_index) = series.point_count().checked_sub(1)
         {
             return self.overlay_channel_color_for_output_at(
                 series,
@@ -1447,14 +1474,15 @@ impl<'a> IndicatorView<'a> {
         palette: &Extended,
         generated_accents: &[iced::Color; ACCENT_COUNT],
     ) -> iced::Color {
-        let runtime_index =
-            series.indicator_source_index_for_visual(source_index, self.ticker_store);
-        if !self.presentation.is_unavailable(output_instance_id)
-            && let Some(color) = runtime_index.and_then(|source_index| {
-                self.host
-                    .output_color_for(output_instance_id, output_channel, source_index)
-            })
-        {
+        let runtime_index = series.indicator_source_index_for_visual(source_index);
+        if let Some(color) = runtime_index.and_then(|source_index| {
+            self.has_output(output_instance_id)
+                .then(|| {
+                    self.host
+                        .output_color_for(output_instance_id, output_channel, source_index)
+                })
+                .flatten()
+        }) {
             return super::painting::resolve_indicator_color(color);
         }
         let style_by = channel.style_by.or_else(|| {

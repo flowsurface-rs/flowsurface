@@ -1,6 +1,5 @@
 pub(super) mod domain;
 pub(super) mod viewport;
-use super::KlineWidgetEvent;
 use super::chrome::{ChromeClick, StudiesLegend};
 use super::chrome::{
     CornerControlHit, CornerControlKind, FootprintLegendHit, FootprintLegendIconKind,
@@ -17,6 +16,8 @@ use super::layout::KlinePanelKind;
 use super::layout::PanelLayoutTree;
 use super::studies::LayerHit;
 use super::{KlineSeries, YUnit};
+use super::{KlineWidgetEvent, SceneKey};
+
 use data::chart::kline::viewport::YUnitRange;
 use data::{UserTimezone, chart::Basis};
 
@@ -372,33 +373,33 @@ pub(super) struct SceneCache {
 
 #[derive(Debug)]
 pub(super) struct SceneCacheEntry {
-    version: u64,
+    version: SceneKey,
     pub(super) base: SceneBase,
     pub(super) y_axis_labels: super::axes::AxisInputs,
 }
 
 impl SceneCacheEntry {
-    fn matches(&self, version: u64, layout: &PanelLayoutTree) -> bool {
-        self.version == version && self.base.layout == *layout
+    fn matches(&self, version: &SceneKey, layout: &PanelLayoutTree) -> bool {
+        self.version == *version && self.base.layout == *layout
     }
 }
 
 impl SceneCache {
-    pub(super) fn get(&self, version: u64) -> Option<&SceneCacheEntry> {
+    pub(super) fn get(&self, version: &SceneKey) -> Option<&SceneCacheEntry> {
         let entry = self.entry.as_ref()?;
-        (entry.version == version).then_some(entry)
+        (entry.version == *version).then_some(entry)
     }
 
     pub(super) fn get_or_build(
         &mut self,
-        version: u64,
+        version: SceneKey,
         layout: PanelLayoutTree,
         build: impl FnOnce(PanelLayoutTree) -> Option<(SceneBase, super::axes::AxisInputs)>,
     ) -> Option<&SceneCacheEntry> {
         let cache_hit = self
             .entry
             .as_ref()
-            .is_some_and(|entry| entry.matches(version, &layout));
+            .is_some_and(|entry| entry.matches(&version, &layout));
 
         if !cache_hit {
             self.entry = build(layout).map(|(base, y_axis_labels)| SceneCacheEntry {
@@ -873,7 +874,6 @@ fn format_value(value: f32, step: f32) -> String {
 #[derive(Clone, Copy)]
 pub struct ChartCoordinates<'a> {
     pub(super) series: &'a [KlineSeries],
-    pub(super) ticker_store: &'a data::TickerStore,
     pub(super) composition: &'a ChartComposition,
     pub(super) basis: Basis,
     pub(super) timezone: UserTimezone,
@@ -887,7 +887,7 @@ impl<'a> ChartCoordinates<'a> {
         target_unit: i64,
     ) -> Option<usize> {
         let series = self.series.get(series_index)?;
-        series.bar_index_at_or_before_unit(scene.x.axis, target_unit, self.ticker_store)
+        series.bar_index_at_or_before_unit(scene.x.axis, target_unit)
     }
 
     pub(super) fn panel_index_for_id(&self, panel_id: PanelId) -> Option<usize> {
@@ -945,9 +945,9 @@ impl<'a> ChartCoordinates<'a> {
         let from_latest = usize::try_from(x_axis.tick_from_unit(unit)?.as_u64()).ok()?;
         let series = self.series.first()?;
         let index = series
-            .point_count(self.ticker_store)
+            .point_count()
             .checked_sub(from_latest.checked_add(1)?)?;
-        series.time_at_index(index, self.ticker_store)
+        series.time_at_index(index)
     }
 
     pub(super) fn format_x_label(&self, x_axis: XAxis, unit: i64, step_units: i64) -> String {
@@ -1060,16 +1060,14 @@ impl Scene {
     pub(super) fn for_each_bar(
         &self,
         series: &[KlineSeries],
-        ticker_store: &data::TickerStore,
         f: impl FnMut(usize, usize, &KlineSeries, i64, data::chart::kline::series::KlineSeriesPoint<'_>),
     ) {
         data::chart::kline::series::KlineWindows {
             series,
             windows: &self.bar_units,
             axis: self.x.axis,
-            ticker_store,
         }
-        .for_each_point(self.x.min_unit, self.x.max_unit, ticker_store, f);
+        .for_each_point(self.x.min_unit, self.x.max_unit, f);
     }
 }
 

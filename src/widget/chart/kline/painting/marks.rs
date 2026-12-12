@@ -53,7 +53,6 @@ struct IndicatorLineRun {
 
 pub struct MarkRenderer<'a> {
     pub indicators: IndicatorView<'a>,
-    pub ticker_store: &'a data::TickerStore,
     pub scene: &'a Scene,
     pub palette: &'a Extended,
     pub generated_accents: &'a [iced::Color; ACCENT_COUNT],
@@ -75,7 +74,6 @@ impl MarkRenderer<'_> {
         let in_visible_range = |unit| unit >= scene.x.min_unit && unit <= scene.x.max_unit;
         scene.for_each_bar(
             self.indicators.series,
-            self.ticker_store,
             |series_index, bar_index, series, x_unit, _bar| {
                 if series_index != 0 || !in_visible_range(x_unit) {
                     return;
@@ -236,7 +234,6 @@ impl MarkRenderer<'_> {
         let in_visible_range = |unit| unit >= scene.x.min_unit && unit <= scene.x.max_unit;
         scene.for_each_bar(
             self.indicators.series,
-            self.ticker_store,
             |series_index, _, _series, x_unit, point| {
                 if series_index != 0 || !in_visible_range(x_unit) {
                     return;
@@ -285,7 +282,6 @@ impl MarkRenderer<'_> {
         let path = canvas::Path::new(|builder| {
             scene.for_each_bar(
                 self.indicators.series,
-                self.ticker_store,
                 |iter_series_index, _, _series, x_unit, point| {
                     if iter_series_index != series_index || !in_visible_range(x_unit) {
                         return;
@@ -522,7 +518,6 @@ impl MarkRenderer<'_> {
             series: self.indicators.series,
             windows: &scene.bar_units,
             axis: scene.x.axis,
-            ticker_store: self.ticker_store,
         }
         .unit_at_index(series_index, point_index)
     }
@@ -921,7 +916,7 @@ impl MarkRenderer<'_> {
             return;
         };
 
-        let point_count = series.point_count(self.ticker_store);
+        let point_count = series.point_count();
         let visible_range = units.index_range(scene.x.min_unit, scene.x.max_unit);
         let (visible_start, visible_end) = (visible_range.start, visible_range.end);
         let visible_start = units
@@ -1025,7 +1020,6 @@ impl MarkRenderer<'_> {
         self.draw_indicator_segments(frame, value_id, &map_y);
         scene.for_each_bar(
             self.indicators.series,
-            self.ticker_store,
             |series_index, bar_index, series, x_unit, _point| {
                 if series_index != 0 {
                     return;
@@ -1113,13 +1107,13 @@ impl MarkRenderer<'_> {
             return;
         };
         let start = series
-            .bar_index_at_or_before_unit(scene.x.axis, scene.x.min_unit, self.ticker_store)
+            .bar_index_at_or_before_unit(scene.x.axis, scene.x.min_unit)
             .unwrap_or(0);
         let end = series
-            .bar_index_at_or_before_unit(scene.x.axis, scene.x.max_unit, self.ticker_store)
+            .bar_index_at_or_before_unit(scene.x.axis, scene.x.max_unit)
             .map_or(0, |index| index.saturating_add(1))
             .saturating_add(1)
-            .min(series.point_count(self.ticker_store));
+            .min(series.point_count());
         let source_index_to_unit =
             |source_index: usize| self.bar_unit_at_series_index(0, source_index);
         for segment in self
@@ -1240,7 +1234,7 @@ impl MarkRenderer<'_> {
         let mut points = BTreeMap::<i64, (Option<f64>, Option<f64>, Option<bool>)>::new();
         let style_channel = fill.style_by.as_deref();
         let end = series
-            .point_count(self.ticker_store)
+            .point_count()
             .saturating_sub(units.start_index())
             .min(units.values().len());
         for (source_index, &unit) in units.values().iter().enumerate().take(end) {
@@ -1609,7 +1603,6 @@ impl MarkRenderer<'_> {
                 let mut values = Vec::new();
                 scene.for_each_bar(
                     self.indicators.series,
-                    self.ticker_store,
                     |series_index, bar_index, series, x_unit, _bar| {
                         if series_index != 0
                             || x_unit < scene.x.min_unit

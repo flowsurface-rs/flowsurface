@@ -5,7 +5,7 @@ pub(super) mod timesales;
 
 use super::{
     ChartAction,
-    state::{Event, Message},
+    state::{Event, Message, TickMode},
 };
 use crate::{
     connector::fetcher::{FetchCoordinator, FetchDemand, FetchKey},
@@ -20,17 +20,58 @@ use data::{
     chart::Basis,
     layout::pane::{ContentKind, Settings, VisualConfig},
 };
-use exchange::{TickerInfo, Timeframe, Trade, UnixMs, adapter::StreamKind};
+use exchange::{TickerInfo, Timeframe, Trade, adapter::StreamKind};
 use iced::{
     Alignment, Element,
     widget::{button, pane_grid, row, space},
 };
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use heatmap::HeatmapContent;
-use kline::{ChartCommand, DataUpdate, KlineChart};
+use kline::{ChartCommand, KlineChart};
 use ladder::Ladder;
 use timesales::TimeAndSales;
+
+const MAX_BUFFERED_TRADES: usize = 500_000;
+
+#[derive(Default)]
+struct TradeBuffer {
+    batches: VecDeque<(TickerInfo, Vec<Trade>)>,
+}
+
+impl TradeBuffer {
+    fn buffer(&mut self, ticker: TickerInfo, trades: &[Trade]) {
+        if trades.is_empty() {
+            return;
+        }
+
+        self.batches.push_back((ticker, trades.to_vec()));
+
+        let mut excess = self.buffered_len().saturating_sub(MAX_BUFFERED_TRADES);
+        while excess > 0 {
+            let Some((front_ticker, mut front)) = self.batches.pop_front() else {
+                break;
+            };
+
+            if front.len() > excess {
+                front.drain(..excess);
+                self.batches.push_front((front_ticker, front));
+                break;
+            }
+
+            excess -= front.len();
+        }
+    }
+
+    fn buffered_len(&self) -> usize {
+        self.batches.iter().map(|(_, trades)| trades.len()).sum()
+    }
+
+    fn take(&mut self) -> VecDeque<(TickerInfo, Vec<Trade>)> {
+        std::mem::take(&mut self.batches)
+    }
+}
 
 #[derive(Default)]
 pub enum Content {
@@ -61,12 +102,12 @@ impl Content {
         settings: &Settings,
         ticker_store: &data::TickerStore,
     ) -> Self {
-        let Some(_base_ticker) = tickers.first().copied() else {
+        if tickers.is_empty() {
             return Content::Kline {
                 chart: None,
                 layout: None,
             };
-        };
+        }
 
         let basis = settings
             .selected_basis
@@ -205,13 +246,12 @@ impl Content {
         &mut self,
         now: Instant,
         ticker_store: &data::TickerStore,
-        fetch_coordinator: Option<&FetchCoordinator>,
     ) -> Option<ChartAction> {
         match self {
             Content::Starter => None,
             Content::Kline { chart, .. } => chart
                 .as_mut()
-                .and_then(|chart| chart.invalidate(Some(now), ticker_store, fetch_coordinator)),
+                .and_then(|chart| chart.maintain(now, ticker_store)),
             Content::TimeAndSales(panel) => {
                 if let Some(panel) = panel {
                     panel.invalidate(Some(now));
@@ -220,15 +260,11 @@ impl Content {
             }
             Content::Ladder(panel) => {
                 if let Some(panel) = panel {
-                    panel.sync_from_store(ticker_store);
                     panel.invalidate(Some(now));
                 }
                 None
             }
-            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                chart.sync_from_store(ticker_store);
-                chart.invalidate(Some(now))
-            }
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart.invalidate(Some(now)),
             Content::ShaderHeatmap(HeatmapContent::Parked(_)) => None,
         }
     }
@@ -237,12 +273,16 @@ impl Content {
         &mut self,
         now: Instant,
         ticker_store: &data::TickerStore,
-        fetch_coordinator: &FetchCoordinator,
+        mode: TickMode,
     ) -> Option<ChartAction> {
         let invalidate_interval = self.update_interval();
         let last_tick = self.last_tick();
 
-        self.redraw_data_if_due(now, ticker_store);
+        self.sync_and_drain(ticker_store, now);
+
+        if mode == TickMode::SyncOnly {
+            return None;
+        }
 
         match (invalidate_interval, last_tick) {
             (Some(interval_ms), Some(previous_tick_time))
@@ -250,12 +290,12 @@ impl Content {
                     && now.duration_since(previous_tick_time)
                         >= std::time::Duration::from_millis(interval_ms) =>
             {
-                return self.invalidate(now, ticker_store, Some(fetch_coordinator));
+                return self.invalidate(now, ticker_store);
             }
             (Some(interval_ms), None) if interval_ms > 0 => {
-                return self.invalidate(now, ticker_store, Some(fetch_coordinator));
+                return self.invalidate(now, ticker_store);
             }
-            (None, _) => return self.invalidate(now, ticker_store, Some(fetch_coordinator)),
+            (None, _) => return self.invalidate(now, ticker_store),
             _ => {}
         }
 
@@ -264,14 +304,13 @@ impl Content {
 
     pub(super) fn background_task(
         &mut self,
-        ticker_store: &data::TickerStore,
         fetch_coordinator: &FetchCoordinator,
     ) -> Option<iced::Task<Event>> {
         match self {
             Content::Kline {
                 chart: Some(chart), ..
             } => chart
-                .rebuild_indicators(ticker_store, fetch_coordinator)
+                .rebuild_indicators(fetch_coordinator)
                 .map(|task| task.map(Event::KlineInteraction)),
             Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart
                 .rebuild_indicators()
@@ -286,102 +325,44 @@ impl Content {
         }
     }
 
-    pub fn sync_from_store(&mut self, ticker_store: &data::TickerStore) {
+    fn sync_and_drain(&mut self, ticker_store: &data::TickerStore, now: Instant) {
         match self {
             Content::Kline {
                 chart: Some(chart), ..
-            } => chart.activate_from_store(ticker_store),
-            Content::Ladder(Some(panel)) => panel.sync_from_store(ticker_store),
-            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                chart.sync_from_store(ticker_store);
+            } => {
+                chart.refresh_market(ticker_store, now);
             }
+            Content::Ladder(Some(panel)) => {
+                panel.sync_depth_from_store(ticker_store.depth_view());
+                panel.drain_trades();
+            }
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                chart.sync_depth_from_store(ticker_store.depth_view());
+                chart.drain_trades();
+            }
+            Content::TimeAndSales(Some(panel)) => panel.drain_trades(),
             _ => {}
         }
     }
 
-    pub(super) fn redraw_data_if_due(&mut self, now: Instant, ticker_store: &data::TickerStore) {
-        if let Content::Kline {
-            chart: Some(chart), ..
-        } = self
-        {
-            chart.redraw_data_if_due(now, ticker_store);
-        }
-    }
-
-    pub fn wants_candle_wakeup(
-        &self,
-        wakeups: &rustc_hash::FxHashSet<(TickerInfo, Timeframe)>,
-    ) -> bool {
-        match self {
-            Self::Kline {
-                chart: Some(chart), ..
-            } => chart.wants_candle_wakeup(wakeups),
-            _ => false,
-        }
-    }
-
-    pub fn reconcile_candle_wakeup(&mut self, ticker_store: &data::TickerStore) {
-        if let Self::Kline {
-            chart: Some(chart), ..
-        } = self
-        {
-            chart.reconcile_candle_wakeup(ticker_store);
-        }
-    }
-
-    pub fn ingest_live_trades(
-        &mut self,
-        stream: &StreamKind,
-        trades: &[Trade],
-        _update_t: UnixMs,
-        ticker_store: &data::TickerStore,
-    ) {
+    pub fn buffer_live_trades(&mut self, stream: &StreamKind, trades: &[Trade]) {
         match self {
             Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                chart.sync_from_store(ticker_store);
+                chart.buffer_trades(trades);
             }
             Self::ShaderHeatmap(HeatmapContent::Parked(_)) => {}
-            Self::Kline {
-                chart: Some(chart), ..
-            } => {
-                if chart.basis().is_time() {
-                    return;
-                }
-                let ticker_info = stream.ticker_info();
-                chart.apply_data(
-                    DataUpdate::TickTrades {
-                        ticker_info: &ticker_info,
-                        trades,
-                    },
-                    ticker_store,
-                );
-            }
             Self::TimeAndSales(panel) => {
                 if let Some(panel) = panel {
-                    panel.insert_buffer(stream.ticker_info(), trades);
+                    panel.buffer_trades(stream.ticker_info(), trades);
                 }
             }
             Self::Ladder(panel) => {
                 if let Some(panel) = panel {
-                    panel.sync_from_store(ticker_store);
+                    panel.buffer_trades(trades);
                 }
             }
+            Self::Kline { .. } => {}
             _ => log::error!("No chart found for the stream: {stream:?}"),
-        }
-    }
-
-    pub fn ingest_live_depth(&mut self, ticker_store: &data::TickerStore) {
-        match self {
-            Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                chart.sync_from_store(ticker_store);
-            }
-            Self::ShaderHeatmap(HeatmapContent::Parked(_)) => {}
-            Self::Ladder(panel) => {
-                if let Some(panel) = panel {
-                    panel.sync_from_store(ticker_store);
-                }
-            }
-            _ => log::error!("No chart found for depth update"),
         }
     }
 

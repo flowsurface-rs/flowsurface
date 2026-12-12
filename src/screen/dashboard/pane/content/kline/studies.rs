@@ -1,5 +1,4 @@
 use super::profile::{ProfilePlan, ProfileState, TpoEditCommand};
-use super::updates::{DataUpdate, DataUpdateEffect};
 use crate::widget::chart::kline::studies::{
     BigTradesObject, ProfileBarSource, StudyObject, StudyObjectEvent, TpoInteraction, TpoObject,
     VolumeProfileObject,
@@ -45,6 +44,13 @@ pub(super) enum StudyAvailability {
     SourceConflict(StudyDataSource),
 }
 
+/// Study entries resolved once at the pane boundary: the same resolved
+/// entries register drawable objects on the widget and derive the
+/// availability carried by the scene key.
+pub(super) struct ResolvedStudies {
+    pub(super) availability: Vec<(KlineStudyId, bool)>,
+}
+
 pub(super) struct StudyState {
     profiles: ProfileState,
     active: Vec<KlineStudyId>,
@@ -64,17 +70,15 @@ impl Default for StudyState {
 }
 
 impl StudyState {
-    pub(super) fn sync_kline_profiles(
+    pub(super) fn reconcile_kline_profiles(
         &mut self,
         basis: Basis,
         data: &KlineData,
         store: &data::TickerStore,
     ) -> bool {
         let plan = self.profile_plan(basis, data);
-        plan.kline_source_timeframe.is_some_and(|timeframe| {
-            self.profiles
-                .sync_kline_profiles(&plan, basis, data, timeframe, store)
-        })
+        self.profiles
+            .reconcile_kline_profiles(&plan, basis, data, store)
     }
 
     fn active_big_trades_threshold(&self) -> Option<u64> {
@@ -103,10 +107,12 @@ impl StudyState {
             self.profiles.clear_kline_source();
         }
         self.profiles
-            .configure_recurring_profiles(&plan, basis, data, ticker_store);
-        data.configure_recurring_profile_intervals(&plan.recurring_trade_profiles, ticker_store);
-        let big_trades_threshold = self.active_big_trades_threshold();
-        data.configure_big_trades_threshold(big_trades_threshold, ticker_store);
+            .configure_recurring_profiles(&plan, basis, data);
+        data.configure_trade_studies(
+            &plan.recurring_trade_profiles,
+            self.active_big_trades_threshold(),
+            ticker_store,
+        );
         if plan.tpo_study.is_none() {
             self.profiles.clear_tpo_source();
         }
@@ -139,16 +145,12 @@ impl StudyState {
                     price_step,
                     source_timeframe,
                     now,
-                    ticker_store,
                 )
             }
             StudyDataSource::Trades => {
                 let series = data.base_series();
                 let shared;
                 let trades = if basis.is_time() {
-                    if series.is_none_or(|series| !series.time_trades_are_current(ticker_store)) {
-                        return false;
-                    }
                     shared = ticker_store.time_chart_trades(data.base_ticker());
                     &shared
                 } else {
@@ -157,6 +159,7 @@ impl StudyState {
                         .unwrap_or_default()
                 };
                 let trade_sequence_id = series.map(|series| series.trade_sequence_id());
+                let (trade_revision, tick_identity) = self.tpo_source_inputs(basis, data);
 
                 let profile_status = move |_: UnixMs, end: UnixMs| {
                     if end > now {
@@ -172,10 +175,42 @@ impl StudyState {
                     trade_sequence_id,
                     price_step,
                     now,
+                    data.base_ticker(),
+                    trade_revision,
+                    tick_identity,
                     profile_status,
                 )
             }
         }
+    }
+
+    pub(super) fn bounded_trade_windows(&self, window: (UnixMs, UnixMs)) -> Vec<(UnixMs, UnixMs)> {
+        use data::chart::kline::VolumeProfileSchedule;
+        let mut windows = Vec::new();
+        for study in self
+            .active()
+            .filter(|study| study.source() == StudyDataSource::Trades)
+        {
+            if let Some(VolumeProfileSchedule::Recurring { interval }) =
+                study.volume_profile_schedule()
+            {
+                windows.push((
+                    window.0.floor_to(interval),
+                    window
+                        .1
+                        .saturating_sub(1)
+                        .floor_to(interval)
+                        .offset_by_timeframe(interval, 1),
+                ));
+            }
+            if let Some(anchor) = study.tpo_anchor() {
+                windows.extend(
+                    self.profiles
+                        .profile_ranges_overlapping(window.0, window.1, anchor),
+                );
+            }
+        }
+        windows
     }
 
     pub(super) fn fetch_ranges(
@@ -200,10 +235,10 @@ impl StudyState {
             .configure_source_retention(&windows, visible_span, now, timeframe);
         if !self
             .profiles
-            .sync_kline_profiles(&plan, basis, data, timeframe, store)
+            .reconcile_kline_profiles(&plan, basis, data, store)
         {
             self.profiles
-                .configure_recurring_profiles(&plan, basis, data, store);
+                .configure_recurring_profiles(&plan, basis, data);
         }
 
         let Some((retained_start, retained_end)) = self.profiles.profile_source_range(timeframe)
@@ -237,21 +272,23 @@ impl StudyState {
             .collect()
     }
 
-    pub(super) fn apply_live_kline(
-        &mut self,
+    fn tpo_source_inputs(
+        &self,
         basis: Basis,
         data: &KlineData,
-        timeframe: Timeframe,
-        ticker: TickerInfo,
-        time: UnixMs,
-        store: &data::TickerStore,
-    ) -> bool {
-        let plan = self.profile_plan(basis, data);
-        ticker == data.base_ticker()
-            && plan.kline_source_timeframe == Some(timeframe)
-            && self
-                .profiles
-                .sync_live_kline(&plan, basis, data, timeframe, time, store)
+    ) -> (
+        Option<data::store::TradeRevision>,
+        Option<(uuid::Uuid, usize)>,
+    ) {
+        match basis {
+            Basis::Time(_) => (data.base_series().and_then(|s| s.trade_revision()), None),
+            Basis::Tick(_) => {
+                let tick = data
+                    .base_series()
+                    .map(|series| (series.trade_sequence_id(), series.tick_trade_log().len()));
+                (None, tick)
+            }
+        }
     }
 
     pub(super) fn configure_widget<'a>(
@@ -259,57 +296,79 @@ impl StudyState {
         chart: KlineWidget<'a>,
         basis: Basis,
         data: &KlineData,
-        trade_data_enabled: bool,
-        store: &data::TickerStore,
-    ) -> KlineWidget<'a> {
+        trades_ready: bool,
+    ) -> (KlineWidget<'a>, ResolvedStudies) {
         let plan = self.profile_plan(basis, data);
         let active_studies = self.active();
         let tpo_study = active_studies.clone().find(|study| study.is_tpo_profile());
         let tpo_colors = tpo_study
             .filter(|study| study.visible())
             .and_then(|study| study.tpo_colors());
-        let profile_bars = plan
-            .kline_source_timeframe
-            .and_then(|timeframe| {
-                let retained = self.profiles.profile_source_range(timeframe)?;
-                Some(ProfileBarSource::Store {
-                    timeframe,
-                    retained,
-                    version: store.kline_version(data.base_ticker(), timeframe),
-                })
+        let profile_bars = plan.kline_source_timeframe.and_then(|timeframe| {
+            let retained = self.profiles.profile_source_range(timeframe)?;
+            Some(ProfileBarSource {
+                retained,
+                bars: self.profiles.bars()?,
             })
-            .unwrap_or(ProfileBarSource::Empty);
-        let chart = if let Some(study) = tpo_study {
+        });
+        let (trade_revision, tick_identity) = self.tpo_source_inputs(basis, data);
+        let tpo_view = tpo_study.and_then(|study| {
+            self.profiles
+                .tpo_ready_view(&study, data, trade_revision, tick_identity)
+        });
+        let mut availability = Vec::new();
+        if let Some(study) = tpo_study {
+            availability.push((study.id(), tpo_view.is_some()));
+        }
+        let chart = if let (Some(study), Some((profiles, edits))) = (tpo_study, tpo_view) {
             chart.with_study_object(StudyObject::Tpo(TpoObject::new(
                 study.id(),
-                self.profiles.profiles(),
-                self.profiles.edits(),
+                profiles,
+                edits,
                 tpo_colors,
             )))
         } else {
             chart
         };
-        let chart = if active_studies
+        let ready_profile_studies = active_studies
             .clone()
-            .any(|study| study.volume_profile_schedule().is_some())
-        {
+            .filter(|study| {
+                if study.volume_profile_schedule().is_none() {
+                    return false;
+                }
+                match study.source() {
+                    StudyDataSource::Kline => profile_bars.is_some(),
+                    StudyDataSource::Trades => trades_ready,
+                }
+            })
+            .collect::<Vec<_>>();
+        for study in active_studies.clone() {
+            if study.volume_profile_schedule().is_some() {
+                let ready = ready_profile_studies
+                    .iter()
+                    .any(|ready| ready.id() == study.id());
+                availability.push((study.id(), ready));
+            }
+        }
+        let chart = if !ready_profile_studies.is_empty() {
             chart.with_study_object(StudyObject::VolumeProfiles(VolumeProfileObject::new(
-                active_studies.clone().collect(),
+                ready_profile_studies,
                 profile_bars,
                 self.profiles.recurring_profiles(),
             )))
         } else {
             chart
         };
-        let chart = if let Some(config) = active_studies
+        let big_trades = active_studies
             .clone()
             .filter(|study| study.visible())
-            .find_map(|study| study.big_trades())
-        {
-            chart.with_study_object(StudyObject::BigTrades(BigTradesObject::new(
-                config,
-                trade_data_enabled,
-            )))
+            .find_map(|study| study.big_trades().map(|config| (study.id(), config)));
+        let big_trades_entry = big_trades.map(|(id, config)| (id, config, trades_ready));
+        if let Some((id, _, ready)) = &big_trades_entry {
+            availability.push((*id, *ready));
+        }
+        let chart = if let Some((_, config, true)) = big_trades_entry {
+            chart.with_study_object(StudyObject::BigTrades(BigTradesObject::new(config)))
         } else {
             chart
         };
@@ -325,27 +384,14 @@ impl StudyState {
                 .collect(),
         };
 
-        chart.with_study_legend(study_legend)
+        (
+            chart.with_study_legend(study_legend),
+            ResolvedStudies { availability },
+        )
     }
 
-    pub(super) fn apply_data_update(
-        &mut self,
-        update: &DataUpdate<'_>,
-        effect: &DataUpdateEffect,
-        base_ticker: TickerInfo,
-    ) {
-        if matches!(effect, DataUpdateEffect::Unchanged) {
-            return;
-        }
-        match update {
-            DataUpdate::TickTrades {
-                ticker_info,
-                trades,
-            } if **ticker_info == base_ticker => {
-                self.profiles.apply_trade_update(trades);
-            }
-            _ => {}
-        }
+    pub(super) fn apply_tick_trades(&mut self, trades: &[exchange::Trade]) {
+        self.profiles.apply_trade_update(trades);
     }
 
     pub(super) fn apply_interaction(
@@ -354,6 +400,16 @@ impl StudyState {
         basis: Basis,
         data: &KlineData,
     ) {
+        let Some(study) = self.profile_plan(basis, data).tpo_study else {
+            return;
+        };
+        let (trade_revision, tick_identity) = self.tpo_source_inputs(basis, data);
+        if !self
+            .profiles
+            .tpo_is_ready(&study, data, trade_revision, tick_identity)
+        {
+            return;
+        }
         let command = match event {
             StudyObjectEvent::Tpo(interaction) => match interaction {
                 TpoInteraction::SplitAt { boundary } => TpoEditCommand::SplitAt(boundary),

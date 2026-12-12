@@ -1,6 +1,7 @@
 use data::TickerStore;
 use data::chart::kline::OpenInterestSeries;
 use data::chart::kline::fetch_plan::supports_open_interest;
+use data::store::CandleSource;
 use exchange::adapter::{AdapterError, AdapterHandles, Exchange, KlinePage, TradePage};
 use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs};
 use iced::{
@@ -83,7 +84,11 @@ pub enum FetchEvent {
         ticker: TickerInfo,
         timeframe: Timeframe,
         bars: Vec<Kline>,
-        is_done: bool,
+    },
+    KlinesFinished {
+        id: Uuid,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
     },
     KlineRangeFinished {
         id: Uuid,
@@ -129,6 +134,7 @@ impl FetchEvent {
         match self {
             Self::Failed { id, .. } => *id,
             Self::KlineBatch { id, .. }
+            | Self::KlinesFinished { id, .. }
             | Self::KlineRangeFinished { id, .. }
             | Self::OpenInterest { id, .. }
             | Self::OpenInterestFinished { id, .. }
@@ -140,6 +146,9 @@ impl FetchEvent {
     pub fn key(&self) -> FetchKey {
         match self {
             Self::KlineBatch {
+                ticker, timeframe, ..
+            }
+            | Self::KlinesFinished {
                 ticker, timeframe, ..
             }
             | Self::KlineRangeFinished {
@@ -245,7 +254,12 @@ impl FetchCoordinator {
         store: &TickerStore,
         gaps: impl IntoIterator<Item = FetchDemand>,
     ) -> Task<FetchEvent> {
-        let interests = store.trade_interests();
+        let fetch_enabled = is_trade_fetch_enabled();
+        let interests = if fetch_enabled {
+            store.trade_interests()
+        } else {
+            &[]
+        };
         for (key, states) in &mut self.entries {
             if let FetchKey::Trades { ticker } = key {
                 states.retain(|state| match state {
@@ -258,7 +272,11 @@ impl FetchCoordinator {
                 });
             }
         }
-        self.dispatch(sources, store, gaps)
+        if fetch_enabled {
+            self.dispatch(sources, store, gaps)
+        } else {
+            Task::none()
+        }
     }
 
     pub fn on_event(&mut self, event: &FetchEvent) -> bool {
@@ -276,7 +294,7 @@ impl FetchCoordinator {
         };
 
         match event {
-            FetchEvent::KlineBatch { is_done: false, .. } => {}
+            FetchEvent::KlineBatch { .. } => {}
             FetchEvent::KlineRangeFinished {
                 from, to, empty, ..
             } => {
@@ -292,16 +310,15 @@ impl FetchCoordinator {
                 }
                 return false;
             }
-            FetchEvent::KlineBatch { is_done: true, .. } => {
+            FetchEvent::KlinesFinished { .. }
+            | FetchEvent::OpenInterestFinished { .. }
+            | FetchEvent::TradesFinished { .. } => {
                 states.remove(pos);
             }
             FetchEvent::OpenInterest { from, to, .. } => {
                 if let RangeState::Pending { ranges, .. } = &mut states[pos] {
                     ranges.retain(|&range| range != (*from, *to));
                 }
-            }
-            FetchEvent::OpenInterestFinished { .. } => {
-                states.remove(pos);
             }
             FetchEvent::TradeBatch { batch, to, .. } => {
                 if let RangeState::Pending {
@@ -315,9 +332,6 @@ impl FetchCoordinator {
                         *start = *to;
                     }
                 }
-            }
-            FetchEvent::TradesFinished { .. } => {
-                states.remove(pos);
             }
             FetchEvent::Failed { .. } => {
                 let removed = states.remove(pos);
@@ -356,7 +370,7 @@ impl FetchCoordinator {
             self.dispatch_m1_tail(sources, ticker, missing, now, &mut tasks);
         }
         for &timeframe in higher_timeframes {
-            if let Some(range) = store.incomplete_closed_kline_range(ticker, timeframe, now) {
+            if let Some(range) = self.incomplete_closed_kline_range(store, ticker, timeframe, now) {
                 let key = FetchKey::Kline { ticker, timeframe };
                 let ranges = self.subtract_tracked(key, vec![range], now);
                 if !ranges.is_empty() {
@@ -424,6 +438,24 @@ impl FetchCoordinator {
                     failed_at,
                 }));
         }
+    }
+
+    fn push_pending(
+        &mut self,
+        key: FetchKey,
+        id: Uuid,
+        ranges: Vec<(UnixMs, UnixMs)>,
+        handle: Handle,
+    ) {
+        self.entries
+            .entry(key)
+            .or_default()
+            .push(RangeState::Pending {
+                id,
+                ranges,
+                _handle: handle.abort_on_drop(),
+                received_trades: 0,
+            });
     }
 
     fn prune_expired_failed(&mut self, key: FetchKey, now: UnixMs) {
@@ -497,15 +529,55 @@ impl FetchCoordinator {
         }
 
         let now_1m = now.floor_to(Timeframe::M1);
-        let plan = store.plan_kline_fetch(ticker, timeframe, from, to, now_1m);
+        let missing = store.missing_kline_ranges(ticker, timeframe, from, to);
 
         let key = FetchKey::Kline { ticker, timeframe };
-        let to_fetch = self.subtract_tracked(key, plan.missing, now);
+        let to_fetch = self.subtract_tracked(key, missing, now);
         if !to_fetch.is_empty() {
             self.spawn_kline_ranges(sources.exchange.clone(), ticker, timeframe, to_fetch, tasks);
         }
 
-        self.dispatch_m1_tail(sources, ticker, plan.missing_live_1m, now, tasks);
+        let tail = self.missing_live_1m_tail(store, ticker, timeframe, to, now_1m);
+        self.dispatch_m1_tail(sources, ticker, tail, now, tasks);
+    }
+
+    fn missing_live_1m_tail(
+        &self,
+        store: &TickerStore,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+        to: UnixMs,
+        now_1m: UnixMs,
+    ) -> Vec<(UnixMs, UnixMs)> {
+        if timeframe == Timeframe::M1 {
+            return Vec::new();
+        }
+
+        let bucket_start = now_1m.floor_to(timeframe);
+        if to < bucket_start || bucket_start >= now_1m {
+            return Vec::new();
+        }
+
+        store.missing_kline_ranges(ticker, Timeframe::M1, bucket_start, now_1m)
+    }
+
+    fn incomplete_closed_kline_range(
+        &self,
+        store: &TickerStore,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+        now: UnixMs,
+    ) -> Option<(UnixMs, UnixMs)> {
+        let current_bucket = now.floor_to(timeframe);
+        let (start, source) = store.last_closed_kline(ticker, timeframe, current_bucket)?;
+        if source == CandleSource::RestClosed {
+            return None;
+        }
+        let end = start.offset_by_timeframe(timeframe, 1);
+        (!store
+            .missing_kline_ranges(ticker, Timeframe::M1, start, end)
+            .is_empty())
+        .then_some((start, end))
     }
 
     fn dispatch_m1_tail(
@@ -547,7 +619,6 @@ impl FetchCoordinator {
                     ticker,
                     timeframe,
                     bars,
-                    is_done: false,
                 },
                 KlineRangeProgress::RangeFinished { from, to, has_data } => {
                     FetchEvent::KlineRangeFinished {
@@ -561,12 +632,10 @@ impl FetchCoordinator {
                 }
             },
             move |result| match result {
-                Ok(_) => FetchEvent::KlineBatch {
+                Ok(()) => FetchEvent::KlinesFinished {
                     id,
                     ticker,
                     timeframe,
-                    bars: Vec::new(),
-                    is_done: true,
                 },
                 Err(err) => {
                     log::error!("Kline fetch failed: {err}");
@@ -580,15 +649,7 @@ impl FetchCoordinator {
         )
         .abortable();
 
-        self.entries
-            .entry(key)
-            .or_default()
-            .push(RangeState::Pending {
-                id,
-                ranges: tracked_ranges,
-                _handle: handle.abort_on_drop(),
-                received_trades: 0,
-            });
+        self.push_pending(key, id, tracked_ranges, handle);
         tasks.push(task);
     }
 
@@ -663,15 +724,7 @@ impl FetchCoordinator {
         )
         .abortable();
 
-        self.entries
-            .entry(key)
-            .or_default()
-            .push(RangeState::Pending {
-                id,
-                ranges: tracked_ranges,
-                _handle: handle.abort_on_drop(),
-                received_trades: 0,
-            });
+        self.push_pending(key, id, tracked_ranges, handle);
         tasks.push(task);
     }
 
@@ -779,15 +832,7 @@ impl FetchCoordinator {
         )
         .abortable();
 
-        self.entries
-            .entry(key)
-            .or_default()
-            .push(RangeState::Pending {
-                id,
-                ranges: vec![(span_from, span_to)],
-                _handle: handle.abort_on_drop(),
-                received_trades: 0,
-            });
+        self.push_pending(key, id, vec![(span_from, span_to)], handle);
         tasks.push(task);
     }
 }
@@ -806,10 +851,8 @@ fn fetch_klines_ranges(
     ticker_info: TickerInfo,
     timeframe: Timeframe,
     ranges: Vec<(UnixMs, UnixMs)>,
-) -> impl Straw<bool, KlineRangeProgress, AdapterError> {
+) -> impl Straw<(), KlineRangeProgress, AdapterError> {
     sipper(async move |mut progress| {
-        let mut had_any_data = false;
-
         for (from_time, to_time) in ranges {
             let mut cursor = from_time;
             let mut range_has_data = false;
@@ -821,7 +864,6 @@ fn fetch_klines_ranges(
                 let next_cursor = advance_kline_page(cursor, to_time, &page)?;
                 if !page.data.is_empty() {
                     range_has_data = true;
-                    had_any_data = true;
                     progress.send(KlineRangeProgress::Page(page.data)).await;
                 }
                 cursor = next_cursor;
@@ -836,7 +878,7 @@ fn fetch_klines_ranges(
                 .await;
         }
 
-        Ok(had_any_data)
+        Ok(())
     })
 }
 

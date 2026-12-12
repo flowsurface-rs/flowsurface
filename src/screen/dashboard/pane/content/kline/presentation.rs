@@ -56,7 +56,6 @@ pub(super) struct IndicatorPresentationResolver<'a> {
     data: &'a KlineData,
     basis: Basis,
     trade_data_enabled: bool,
-    ticker_store: Option<&'a data::TickerStore>,
 }
 
 impl<'a> IndicatorPresentationResolver<'a> {
@@ -65,14 +64,12 @@ impl<'a> IndicatorPresentationResolver<'a> {
         data: &'a KlineData,
         basis: Basis,
         trade_data_enabled: bool,
-        ticker_store: Option<&'a data::TickerStore>,
     ) -> Self {
         Self {
             indicators,
             data,
             basis,
             trade_data_enabled,
-            ticker_store,
         }
     }
 
@@ -276,12 +273,9 @@ impl<'a> IndicatorPresentationResolver<'a> {
         };
 
         let available = self
-            .ticker_store
-            .and_then(|store| {
-                self.data
-                    .base_series()
-                    .map(|series| series.point_count(store))
-            })
+            .data
+            .base_series()
+            .map(|series| series.point_count())
             .unwrap_or(0);
         let required = required as usize;
         if available < required {

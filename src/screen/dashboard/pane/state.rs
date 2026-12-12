@@ -109,6 +109,16 @@ pub enum Event {
     MiniTickersListInteraction(modal::pane::mini_tickers_list::Message),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TickMode {
+    /// Syncs and drains, then runs gated maintenance: settings flush,
+    /// study rebuilds, fetch demands, and indicator recalculation.
+    Full,
+    /// Syncs and drains only. Maintenance is skipped, as for a pane
+    /// hidden under the maximized pane.
+    SyncOnly,
+}
+
 pub struct State {
     preset_editor: preset_editor::State,
     inspector: Option<InspectorPage>,
@@ -272,7 +282,7 @@ impl State {
                     panel.set_depth_subscription(data::store::DepthSubscription::from_stream(
                         &depth,
                     ));
-                    panel.sync_from_store(ticker_store);
+                    panel.sync_depth_from_store(ticker_store.depth_view());
                     let content = Content::Ladder(Some(Box::new(panel)));
 
                     let streams = vec![depth, trades_stream(&derived_plan)];
@@ -306,7 +316,7 @@ impl State {
                     chart.set_depth_subscription(data::store::DepthSubscription::from_stream(
                         &depth,
                     ));
-                    chart.sync_from_store(ticker_store);
+                    chart.sync_depth_from_store(ticker_store.depth_view());
                     let content = Content::ShaderHeatmap(HeatmapContent::Active(Box::new(chart)));
 
                     let streams = vec![depth, trades_stream(&derived_plan)];
@@ -365,7 +375,6 @@ impl State {
         tickers_table: &'a TickersTable,
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
-        ticker_store: &'a data::TickerStore,
         fetch_coordinator: &'a fetcher::FetchCoordinator,
     ) -> pane_grid::Content<'a, Message, Theme, Renderer> {
         let mut top_left_buttons = if Content::Starter == self.content {
@@ -537,7 +546,7 @@ impl State {
             }
             Content::TimeAndSales(panel) => {
                 if let Some(panel) = panel {
-                    panel.view(timezone, ticker_store).map(move |message| {
+                    panel.view(timezone).map(move |message| {
                         Message::PaneEvent(id, Event::TimeAndSalesInteraction(message))
                     })
                 } else {
@@ -569,7 +578,7 @@ impl State {
 
                     top_left_buttons = top_left_buttons.push(modifiers);
 
-                    panel.view(timezone, ticker_store).map(move |message| {
+                    panel.view(timezone).map(move |message| {
                         Message::PaneEvent(id, Event::LadderInteraction(message))
                     })
                 } else {
@@ -605,7 +614,6 @@ impl State {
                             pixel_ratio,
                             theme,
                             self.inspector.is_some(),
-                            ticker_store,
                             fetch_coordinator,
                         )
                         .map(move |message| {
@@ -617,11 +625,10 @@ impl State {
             }
             Content::ShaderHeatmap(heatmap) => {
                 if let HeatmapContent::Active(chart) = heatmap {
-                    let base = HeatmapShader::view(chart, timezone, pixel_ratio, ticker_store).map(
-                        move |message| {
+                    let base =
+                        HeatmapShader::view(chart, timezone, pixel_ratio).map(move |message| {
                             Message::PaneEvent(id, Event::HeatmapShaderInteraction(message))
-                        },
-                    );
+                        });
 
                     let ticker_info = self.stream_pair();
                     let exchange = ticker_info.as_ref().map(|info| info.ticker.exchange);
@@ -831,7 +838,7 @@ impl State {
                                                 c.indicator_config().clone(),
                                             );
                                             c.set_depth_subscription(saved_subscription);
-                                            c.sync_from_store(ticker_store);
+                                            c.sync_depth_from_store(ticker_store.depth_view());
                                         }
                                         Content::Kline { chart: Some(c), .. } => {
                                             let _ = c.apply_command(
@@ -863,11 +870,11 @@ impl State {
                                 match &mut self.content {
                                     Content::Ladder(Some(panel)) => {
                                         panel.set_depth_subscription(subscription);
-                                        panel.sync_from_store(ticker_store);
+                                        panel.sync_depth_from_store(ticker_store.depth_view());
                                     }
                                     Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
                                         chart.set_depth_subscription(subscription);
-                                        chart.sync_from_store(ticker_store);
+                                        chart.sync_depth_from_store(ticker_store.depth_view());
                                     }
                                     _ => {}
                                 }
@@ -922,7 +929,7 @@ impl State {
                                                 data::store::DepthSubscription::from_stream(stream)
                                             });
                                         c.set_depth_subscription(subscription);
-                                        c.sync_from_store(ticker_store);
+                                        c.sync_depth_from_store(ticker_store.depth_view());
 
                                         effect = Some(Effect::RefreshStreams);
                                     }
@@ -1573,12 +1580,6 @@ impl State {
         focus_widget_id.map(Effect::FocusWidget)
     }
 
-    pub fn invalidate(&mut self, now: Instant, ticker_store: &data::TickerStore) -> Option<Action> {
-        self.content
-            .invalidate(now, ticker_store, None)
-            .map(Action::Chart)
-    }
-
     pub fn park_for_inactive_layout(&mut self) {
         self.content.park();
     }
@@ -1589,13 +1590,17 @@ impl State {
         pane: pane_grid::Pane,
         ticker_store: &data::TickerStore,
         fetch_coordinator: &fetcher::FetchCoordinator,
+        mode: TickMode,
     ) -> (Option<Action>, iced::Task<Message>) {
-        let action = self.tick_action(now, ticker_store, fetch_coordinator);
-        let task = self
-            .content
-            .background_task(ticker_store, fetch_coordinator)
-            .map(|task| task.map(move |event| Message::PaneEvent(pane, event)))
-            .unwrap_or_else(iced::Task::none);
+        let action = self.tick_action(now, ticker_store, mode);
+        let task = if mode == TickMode::Full {
+            self.content
+                .background_task(fetch_coordinator)
+                .map(|task| task.map(move |event| Message::PaneEvent(pane, event)))
+                .unwrap_or_else(iced::Task::none)
+        } else {
+            iced::Task::none()
+        };
         (action, task)
     }
 
@@ -1603,7 +1608,7 @@ impl State {
         &mut self,
         now: Instant,
         ticker_store: &data::TickerStore,
-        fetch_coordinator: &fetcher::FetchCoordinator,
+        mode: TickMode,
     ) -> Option<Action> {
         if let Some(streams) = self.streams.due_streams_to_resolve(now) {
             return Some(Action::ResolveStreams(streams));
@@ -1614,7 +1619,7 @@ impl State {
         }
 
         self.content
-            .tick(now, ticker_store, fetch_coordinator)
+            .tick(now, ticker_store, mode)
             .map(Action::Chart)
     }
 

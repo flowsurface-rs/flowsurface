@@ -64,11 +64,7 @@ impl Ladder {
         self.grouped_asks().is_empty() && self.grouped_bids().is_empty() && self.trades.is_empty()
     }
 
-    pub fn view<'a>(
-        &'a self,
-        _timezone: data::UserTimezone,
-        _ticker_store: &'a data::TickerStore,
-    ) -> Element<'a, Message> {
+    pub fn view<'a>(&'a self, _timezone: data::UserTimezone) -> Element<'a, Message> {
         if self.is_empty() {
             return center(text("Waiting for data...").size(crate::style::text_size::TITLE)).into();
         }
@@ -95,6 +91,7 @@ pub struct Ladder {
     last_exchange_ts_ms: Option<UnixMs>,
     orderbook: [GroupedDepth; 2],
     trades: TradeStore,
+    pending_trades: super::TradeBuffer,
     pending_tick_size: Option<PriceStep>,
     raw_price_spread: Option<Price>,
 }
@@ -103,6 +100,7 @@ impl Ladder {
     pub fn new(config: Option<Config>, ticker_info: TickerInfo, step: PriceStep) -> Self {
         Self {
             trades: TradeStore::new(),
+            pending_trades: Default::default(),
             config: config.unwrap_or_default(),
             ticker_info,
             depth_subscription: None,
@@ -129,9 +127,9 @@ impl Ladder {
         }
     }
 
-    pub fn sync_from_store(&mut self, ticker_store: &data::TickerStore) {
+    pub fn sync_depth_from_store(&mut self, depth: data::store::DepthView<'_>) {
         if let Some(subscription) = self.depth_subscription
-            && let Some((depth, seq, update_t)) = ticker_store.depth(subscription)
+            && let Some((depth, seq, update_t)) = depth.depth(subscription)
             && seq != self.depth_cursor
         {
             self.depth_cursor = seq;
@@ -141,6 +139,16 @@ impl Ladder {
 
     pub fn insert_trades(&mut self, buffer: &[Trade]) {
         self.trades.insert_trades(buffer, self.step);
+    }
+
+    pub fn buffer_trades(&mut self, trades: &[Trade]) {
+        self.pending_trades.buffer(self.ticker_info, trades);
+    }
+
+    pub fn drain_trades(&mut self) {
+        for (_, batch) in self.pending_trades.take() {
+            self.insert_trades(&batch);
+        }
     }
 
     pub fn insert_depth(&mut self, depth: &Depth, update_t: UnixMs) {

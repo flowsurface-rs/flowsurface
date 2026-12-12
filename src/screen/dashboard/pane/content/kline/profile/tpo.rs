@@ -10,11 +10,51 @@ use std::collections::BTreeSet;
 use super::TpoEditCommand;
 
 #[derive(Clone, PartialEq, Eq)]
-struct TpoBuildKey {
-    source: StudyDataSource,
-    source_timeframe: Timeframe,
-    settings: TpoProfileSettings,
-    edits: TpoBoundaryEdits,
+pub(super) enum TpoSourceIdentity {
+    Kline(Option<(u64, u64)>),
+    Trades(data::store::TradeRevision),
+    Tick {
+        sequence_id: uuid::Uuid,
+        log_len: usize,
+    },
+}
+
+fn build_compatible(previous: &TpoBuildKey, next: &TpoBuildKey) -> bool {
+    previous.ticker == next.ticker
+        && previous.source == next.source
+        && previous.source_timeframe == next.source_timeframe
+        && previous.retained == next.retained
+        && previous.settings == next.settings
+        && previous.edits == next.edits
+}
+
+fn identity_forces_full(previous: &TpoSourceIdentity, next: &TpoSourceIdentity) -> bool {
+    match (previous, next) {
+        (TpoSourceIdentity::Kline(_), TpoSourceIdentity::Kline(_)) => false,
+        (TpoSourceIdentity::Trades(previous), TpoSourceIdentity::Trades(next)) => previous != next,
+        (
+            TpoSourceIdentity::Tick {
+                sequence_id: previous_id,
+                log_len: previous_len,
+            },
+            TpoSourceIdentity::Tick {
+                sequence_id: next_id,
+                log_len: next_len,
+            },
+        ) => previous_id != next_id || next_len < previous_len,
+        _ => true,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TpoBuildKey {
+    pub(super) ticker: exchange::TickerInfo,
+    pub(super) source: StudyDataSource,
+    pub(super) source_timeframe: Timeframe,
+    pub(super) settings: TpoProfileSettings,
+    pub(super) edits: TpoBoundaryEdits,
+    pub(super) retained: Option<(UnixMs, UnixMs)>,
+    pub(super) identity: TpoSourceIdentity,
 }
 
 #[derive(Default, Clone)]
@@ -41,6 +81,7 @@ pub(super) struct TpoState {
     edits: TpoBoundaryEdits,
     error: Option<TpoCalculationError>,
     build_key: Option<TpoBuildKey>,
+    completed_key: Option<TpoBuildKey>,
     rebuild_state: TpoRebuildState,
     last_rebuild_source: Option<UnixMs>,
     trade_cache: Option<TradeTpoCache>,
@@ -58,6 +99,7 @@ impl TpoState {
         self.profiles.clear();
         self.error = None;
         self.build_key = None;
+        self.completed_key = None;
         self.rebuild_state = TpoRebuildState::Clean;
         self.last_rebuild_source = None;
         self.trade_cache = None;
@@ -72,6 +114,9 @@ impl TpoState {
         price_step: PriceStep,
         source_timeframe: Timeframe,
         now: UnixMs,
+        ticker: exchange::TickerInfo,
+        retained: Option<(UnixMs, UnixMs)>,
+        identity: TpoSourceIdentity,
     ) -> bool {
         let Some(KlineStudy::TpoProfile {
             source: StudyDataSource::Kline,
@@ -93,10 +138,13 @@ impl TpoState {
             value_area_percent,
         };
         let key = TpoBuildKey {
+            ticker,
             source: StudyDataSource::Kline,
             source_timeframe,
             settings,
             edits: self.edits.clone(),
+            retained,
+            identity,
         };
         self.prepare_rebuild(&key, now);
         let Some(rebuild_state) = self.take_rebuild_state() else {
@@ -143,6 +191,8 @@ impl TpoState {
         trade_sequence_id: Option<uuid::Uuid>,
         price_step: PriceStep,
         now: UnixMs,
+        ticker: exchange::TickerInfo,
+        identity: TpoSourceIdentity,
         coverage: impl Fn(UnixMs, UnixMs) -> TpoProfileStatus,
     ) -> bool {
         let Some(KlineStudy::TpoProfile {
@@ -163,10 +213,13 @@ impl TpoState {
             value_area_percent,
         };
         let key = TpoBuildKey {
+            ticker,
             source: StudyDataSource::Trades,
             source_timeframe: TPO_TRADE_COVERAGE_TIMEFRAME,
             settings,
             edits: self.edits.clone(),
+            retained: None,
+            identity,
         };
         self.prepare_rebuild(&key, now);
         if self.trade_cache_sequence_id != trade_sequence_id
@@ -217,7 +270,18 @@ impl TpoState {
 
     fn prepare_rebuild(&mut self, key: &TpoBuildKey, now: UnixMs) -> bool {
         self.mark_active_profile_dirty(now, key.source_timeframe);
-        let changed = self.build_key.as_ref() != Some(key);
+        // Build compatibility decides the rebuild scope; the source
+        // identity is publication state. A new candle revision alone
+        // keeps a proved dirty-session rebuild incremental, while a
+        // changed time-chart trade revision stays a full rebuild and an
+        // appended tick log keeps its sequence identity.
+        let changed = match self.build_key.as_ref() {
+            None => true,
+            Some(previous) => {
+                !build_compatible(previous, key)
+                    || identity_forces_full(&previous.identity, &key.identity)
+            }
+        };
         if changed {
             self.rebuild_state = TpoRebuildState::Full;
         }
@@ -238,6 +302,7 @@ impl TpoState {
         now: UnixMs,
     ) -> bool {
         let source_timeframe = key.source_timeframe;
+        self.completed_key = Some(key.clone());
         self.build_key = Some(key);
         self.last_rebuild_source = Some(now.floor_to(source_timeframe));
         let changed = match result {
@@ -349,12 +414,6 @@ impl TpoState {
             .is_some_and(|key| key.source == source && key.source_timeframe == source_timeframe)
     }
 
-    pub(super) fn mark_kline_bars_dirty(&mut self, timeframe: Timeframe, bars: &[UnixMs]) {
-        if self.uses_source(StudyDataSource::Kline, timeframe) {
-            self.mark_times_dirty(bars.iter().copied());
-        }
-    }
-
     pub(super) fn mark_live_trades_dirty(&mut self, trades: &[Trade]) {
         if self.uses_source(StudyDataSource::Trades, TPO_TRADE_COVERAGE_TIMEFRAME) {
             self.mark_times_dirty(trades.iter().map(|trade| trade.time));
@@ -426,6 +485,18 @@ impl TpoState {
         &self.profiles
     }
 
+    /// Ready only when the completed build matches `key` and no session is
+    /// dirty. A dirty session keeps the previous profiles pending until
+    /// its replacement is installed.
+    pub(super) fn ready_for(&self, key: &TpoBuildKey) -> bool {
+        self.error.is_none()
+            && matches!(self.rebuild_state, TpoRebuildState::Clean)
+            && self.completed_key.as_ref() == Some(key)
+    }
+
+    /// A proved write outside the retained range does not change the
+    /// completed profiles; carry the source version forward so the build
+    /// stays ready.
     pub fn edits(&self) -> &TpoBoundaryEdits {
         &self.edits
     }

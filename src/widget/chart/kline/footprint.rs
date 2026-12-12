@@ -926,7 +926,6 @@ fn draw_footprint_candle(
 
 pub(super) struct FootprintRenderer<'a> {
     pub(super) series: &'a [KlineSeries],
-    pub(super) ticker_store: &'a data::TickerStore,
     pub(super) candlestick: &'a CandlestickConfig,
     pub(super) footprint: &'a FootprintConfig,
 }
@@ -977,24 +976,19 @@ impl FootprintRenderer<'_> {
 
         let mut pixel_rows = BTreeMap::new();
         if coalesce {
-            scene.for_each_bar(
-                self.series,
-                self.ticker_store,
-                |series_index, index, _, _, point| {
-                    if series_index != 0 || point.footprint.trades.is_empty() {
-                        return;
-                    }
-                    let mut rows = PixelRows::new(*scene.primary_plot(), pixels);
-                    for (price, group) in &point.footprint.trades {
-                        let y =
-                            scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor);
-                        rows.add(y, group.buy_qty, group.sell_qty);
-                    }
-                    if !rows.is_empty() {
-                        pixel_rows.insert(index, rows);
-                    }
-                },
-            );
+            scene.for_each_bar(self.series, |series_index, index, _, _, point| {
+                if series_index != 0 || point.footprint.trades.is_empty() {
+                    return;
+                }
+                let mut rows = PixelRows::new(*scene.primary_plot(), pixels);
+                for (price, group) in &point.footprint.trades {
+                    let y = scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor);
+                    rows.add(y, group.buy_qty, group.sell_qty);
+                }
+                if !rows.is_empty() {
+                    pixel_rows.insert(index, rows);
+                }
+            });
         }
         let max_cluster_qty = if coalesce {
             pixel_rows
@@ -1009,7 +1003,7 @@ impl FootprintRenderer<'_> {
                 let (start, end) = (range.start, range.end);
                 let end = end.min(units.values().len()).min(
                     base_series
-                        .point_count(self.ticker_store)
+                        .point_count()
                         .saturating_sub(units.start_index()),
                 );
                 units.global_range(start..end)
@@ -1023,7 +1017,6 @@ impl FootprintRenderer<'_> {
                             point_range,
                             lowest,
                             highest,
-                            self.ticker_store,
                         )
                         .to_f64()
                 })
@@ -1050,46 +1043,40 @@ impl FootprintRenderer<'_> {
         let mut minimum_row_height: Option<f32> = None;
         let mut maximum_content_chars = 0;
         if draw_clusters && !coalesce {
-            scene.for_each_bar(
-                self.series,
-                self.ticker_store,
-                |series_index, _, _series, x_unit, point| {
-                    if series_index != 0 || !in_visible_range(x_unit) {
-                        return;
+            scene.for_each_bar(self.series, |series_index, _, _series, x_unit, point| {
+                if series_index != 0 || !in_visible_range(x_unit) {
+                    return;
+                }
+
+                let footprint = point.footprint;
+                for (price, group) in &footprint.trades {
+                    let row_height =
+                        row_height(scene, *price, tick_size, anchor).max(min_row_height);
+                    let y = scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor);
+                    let cell_height = (row_height - min_row_height).max(min_row_height);
+                    let row_top = y - cell_height * 0.5;
+                    let row_bottom = row_top + cell_height;
+                    if row_bottom < primary_plot.y || row_top > primary_plot_bottom {
+                        continue;
                     }
 
-                    let footprint = point.footprint;
-                    for (price, group) in &footprint.trades {
-                        let row_height =
-                            row_height(scene, *price, tick_size, anchor).max(min_row_height);
-                        let y =
-                            scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor);
-                        let cell_height = (row_height - min_row_height).max(min_row_height);
-                        let row_top = y - cell_height * 0.5;
-                        let row_bottom = row_top + cell_height;
-                        if row_bottom < primary_plot.y || row_top > primary_plot_bottom {
-                            continue;
-                        }
+                    minimum_row_height = Some(
+                        minimum_row_height.map_or(row_height, |minimum| minimum.min(row_height)),
+                    );
 
-                        minimum_row_height = Some(
-                            minimum_row_height
-                                .map_or(row_height, |minimum| minimum.min(row_height)),
-                        );
-
-                        let [sell_chars, buy_chars] = footprint_text_content_lengths(
-                            self.footprint.cluster_kind,
-                            group.sell_qty.to_f64(),
-                            group.buy_qty.to_f64(),
-                        );
-                        let row_max_chars = sell_chars.max(buy_chars);
-                        if row_max_chars == 0 {
-                            continue;
-                        }
-
-                        maximum_content_chars = maximum_content_chars.max(row_max_chars);
+                    let [sell_chars, buy_chars] = footprint_text_content_lengths(
+                        self.footprint.cluster_kind,
+                        group.sell_qty.to_f64(),
+                        group.buy_qty.to_f64(),
+                    );
+                    let row_max_chars = sell_chars.max(buy_chars);
+                    if row_max_chars == 0 {
+                        continue;
                     }
-                },
-            );
+
+                    maximum_content_chars = maximum_content_chars.max(row_max_chars);
+                }
+            });
         }
         let text_mode = resolve_footprint_text_mode(
             footprint_width,
@@ -1103,7 +1090,6 @@ impl FootprintRenderer<'_> {
         frame.with_clip(primary_plot, |frame| {
             scene.for_each_bar(
                 self.series,
-                self.ticker_store,
                 |series_index, index, _series, x_unit, point| {
                     if series_index != 0 || !in_visible_range(x_unit) {
                         return;
@@ -1244,7 +1230,7 @@ impl FootprintRenderer<'_> {
         let Some(base_series) = self.series.first() else {
             return;
         };
-        let point_count = base_series.point_count(self.ticker_store);
+        let point_count = base_series.point_count();
         let (earliest, latest) = match scene.x.axis {
             XAxis::Time { .. } => {
                 let (Some(earliest), Some(latest)) = (
@@ -1274,7 +1260,7 @@ impl FootprintRenderer<'_> {
                 )
             }
         };
-        let lines = base_series.footprint_poc_lines(earliest, latest, self.ticker_store);
+        let lines = base_series.footprint_poc_lines(earliest, latest);
         if lines.is_empty() {
             return;
         }

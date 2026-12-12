@@ -1464,13 +1464,6 @@ impl ScriptIndicatorRuntime {
 }
 
 impl ScriptIndicatorRuntime {
-    pub(super) fn committed_index(&self) -> Option<usize> {
-        match &self.state {
-            ScriptRuntimeState::Active(instance) => instance.committed_index(),
-            ScriptRuntimeState::Quarantined(_) => None,
-        }
-    }
-
     pub(super) fn evaluate_closed(&mut self, frame: &IndicatorFrame) {
         let ScriptRuntimeState::Active(instance) = &mut self.state else {
             return;

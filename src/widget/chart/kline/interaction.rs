@@ -13,7 +13,7 @@ use iced::advanced::mouse::Interaction;
 use iced::event::Status;
 use iced::{Point, Vector, keyboard};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct LayerContext<'a> {
     pub(super) scene: &'a Scene,
     pub(super) coordinates: ChartCoordinates<'a>,

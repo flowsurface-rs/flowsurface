@@ -40,6 +40,7 @@ pub struct TimeAndSales {
     recent_trades: VecDeque<TapeTrade>,
     filtered_trades: VecDeque<TapeTrade>,
     paused_trades_buffer: VecDeque<TapeTrade>,
+    pending_trades: super::TradeBuffer,
     hist_agg: HistAgg,
     is_paused: bool,
     max_filtered_qty: Qty,
@@ -56,6 +57,7 @@ impl TimeAndSales {
             recent_trades: VecDeque::new(),
             filtered_trades: VecDeque::new(),
             paused_trades_buffer: VecDeque::new(),
+            pending_trades: Default::default(),
             hist_agg: HistAgg::default(),
             is_paused: false,
             config: config.unwrap_or_default(),
@@ -101,11 +103,7 @@ impl TimeAndSales {
         self.recent_trades.is_empty() && self.paused_trades_buffer.is_empty()
     }
 
-    pub fn view<'a>(
-        &'a self,
-        timezone: data::UserTimezone,
-        _ticker_store: &'a data::TickerStore,
-    ) -> Element<'a, Message> {
+    pub fn view<'a>(&'a self, timezone: data::UserTimezone) -> Element<'a, Message> {
         if self.is_empty() {
             return center(text("Waiting for data...").size(crate::style::text_size::TITLE)).into();
         }
@@ -152,6 +150,16 @@ impl TimeAndSales {
             &self.filtered_trades
         } else {
             &self.recent_trades
+        }
+    }
+
+    pub fn buffer_trades(&mut self, ticker_info: TickerInfo, trades: &[Trade]) {
+        self.pending_trades.buffer(ticker_info, trades);
+    }
+
+    pub fn drain_trades(&mut self) {
+        for (ticker_info, batch) in self.pending_trades.take() {
+            self.insert_buffer(ticker_info, &batch);
         }
     }
 

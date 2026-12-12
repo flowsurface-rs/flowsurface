@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::chart::Basis;
 use crate::chart::heatmap::HeatmapDataPoint;
 
-use exchange::unit::{Price, PriceStep};
+use exchange::unit::PriceStep;
 use exchange::{Timeframe, Trade, UnixMs};
 
 pub trait DataPoint {
@@ -16,11 +16,6 @@ pub struct TimeSeries<D: DataPoint> {
     pub datapoints: BTreeMap<UnixMs, D>,
     pub interval: Timeframe,
     pub tick_size: PriceStep,
-}
-
-pub(crate) struct TradeInsertReport {
-    pub earliest_updated: UnixMs,
-    pub previous_poc_prices: BTreeMap<UnixMs, Option<Price>>,
 }
 
 impl<D: DataPoint> TimeSeries<D> {

@@ -17,32 +17,35 @@ struct IndicatorRuntimeEntry {
     id: IndicatorInstanceId,
     kind: IndicatorId,
     config: IndicatorConfig,
+    config_fingerprint: u64,
     source_inputs: Vec<String>,
     source_bindings: BTreeMap<String, IndicatorOutputRef>,
     base_source_selections: BTreeMap<String, BaseSeriesSource>,
     runtime: ScriptIndicatorRuntime,
-    output_indices: Option<OutputIndexMap>,
 }
 
-enum OutputIndexMap {
-    Prefix(usize),
-    Explicit(Vec<Option<usize>>),
-}
-
-impl OutputIndexMap {
-    fn output_index(&self, index: usize) -> Option<usize> {
-        match self {
-            Self::Prefix(prefix) => index.checked_sub(*prefix),
-            Self::Explicit(indices) => indices.get(index).copied().flatten(),
-        }
+pub(crate) fn configuration_fingerprint(
+    kind: &IndicatorId,
+    config: &IndicatorConfig,
+    source_bindings: &BTreeMap<String, IndicatorOutputRef>,
+    base_source_selections: &BTreeMap<String, BaseSeriesSource>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    kind.id().hash(&mut hasher);
+    serde_json::to_string(config.value())
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    for (input_id, reference) in source_bindings {
+        input_id.hash(&mut hasher);
+        reference.instance_id.hash(&mut hasher);
+        reference.channel_id.hash(&mut hasher);
     }
-
-    fn current_index(&self, index: usize) -> Option<usize> {
-        match self {
-            Self::Prefix(prefix) => index.checked_add(*prefix),
-            Self::Explicit(indices) => indices.iter().position(|previous| *previous == Some(index)),
-        }
+    for (input_id, selection) in base_source_selections {
+        input_id.hash(&mut hasher);
+        format!("{selection:?}").hash(&mut hasher);
     }
+    hasher.finish()
 }
 
 impl IndicatorRuntimeEntry {
@@ -51,10 +54,17 @@ impl IndicatorRuntimeEntry {
             return Ok(None);
         };
         let runtime = registration.create_runtime(instance.config.clone())?;
+        let config_fingerprint = configuration_fingerprint(
+            &instance.kind,
+            &instance.config,
+            &instance.source_bindings,
+            &instance.base_source_selections,
+        );
         Ok(Some(Self {
             id: instance.id,
             kind: instance.kind.clone(),
             config: instance.config.clone(),
+            config_fingerprint,
             source_inputs: registration
                 .definition
                 .source_inputs
@@ -64,31 +74,7 @@ impl IndicatorRuntimeEntry {
             source_bindings: instance.source_bindings.clone(),
             base_source_selections: instance.base_source_selections.clone(),
             runtime,
-            output_indices: None,
         }))
-    }
-
-    fn output_index(&self, index: usize) -> Option<usize> {
-        self.output_indices
-            .as_ref()
-            .map_or(Some(index), |indices| indices.output_index(index))
-    }
-
-    fn current_index(&self, index: usize) -> Option<usize> {
-        self.output_indices
-            .as_ref()
-            .map_or(Some(index), |indices| indices.current_index(index))
-    }
-
-    fn runtime_range_for_source_range(&self, source_range: &Range<usize>) -> Option<Range<usize>> {
-        match &self.output_indices {
-            None => Some(source_range.clone()),
-            Some(OutputIndexMap::Prefix(prefix)) => Some(
-                source_range.start.saturating_sub(*prefix)
-                    ..source_range.end.saturating_sub(*prefix),
-            ),
-            Some(OutputIndexMap::Explicit(_)) => None,
-        }
     }
 }
 
@@ -137,55 +123,43 @@ impl IndicatorHost {
         self.runtime_diagnostics.insert(instance.id, error);
     }
 
-    pub fn remap_outputs(&mut self, previous_indices: &[Option<usize>]) {
-        for entry in &mut self.entries {
-            entry.output_indices = Some(OutputIndexMap::Explicit(
-                previous_indices
-                    .iter()
-                    .map(|index| index.and_then(|index| entry.output_index(index)))
-                    .collect(),
-            ));
-        }
-    }
-
-    pub fn remap_outputs_prefix(&mut self, prefix: usize) {
-        if prefix == 0 {
-            return;
-        }
-
-        for entry in &mut self.entries {
-            let output_indices = match entry.output_indices.take() {
-                None => OutputIndexMap::Prefix(prefix),
-                Some(OutputIndexMap::Prefix(previous_prefix)) => {
-                    OutputIndexMap::Prefix(previous_prefix.saturating_add(prefix))
-                }
-                Some(OutputIndexMap::Explicit(previous_indices)) => {
-                    let mut indices =
-                        Vec::with_capacity(prefix.saturating_add(previous_indices.len()));
-                    indices.resize(prefix, None);
-                    indices.extend(previous_indices);
-                    OutputIndexMap::Explicit(indices)
-                }
-            };
-            entry.output_indices = Some(output_indices);
-        }
-    }
-
     pub fn has_entries(&self, ids: &[IndicatorInstanceId]) -> bool {
         ids.iter().all(|id| self.entry_indices.contains_key(id))
     }
 
-    pub fn can_append_from(&self, ids: &[IndicatorInstanceId], start: usize) -> bool {
-        ids.iter().all(|id| {
-            self.entry_indices.get(id).is_some_and(|index| {
-                let entry = &self.entries[*index];
-                entry.output_indices.is_none()
-                    && entry
-                        .runtime
-                        .committed_index()
-                        .map_or(start == 0, |index| index.checked_add(1) == Some(start))
-            })
-        })
+    pub fn drop_all_outputs(&mut self) {
+        self.entries.clear();
+        self.entry_indices.clear();
+        self.execution_order.clear();
+        self.dependencies.clear();
+        self.dependents.clear();
+        self.runtime_diagnostics.clear();
+        self.graph_diagnostics.clear();
+        self.blocked_nodes.clear();
+    }
+
+    pub fn execution_order(&self) -> &[IndicatorInstanceId] {
+        &self.execution_order
+    }
+
+    pub fn dependencies_of(&self, id: IndicatorInstanceId) -> &[IndicatorInstanceId] {
+        self.dependencies
+            .get(&id)
+            .map_or(&[], |dependencies| dependencies.as_slice())
+    }
+
+    pub fn configuration_fingerprint(&self, id: IndicatorInstanceId) -> Option<u64> {
+        self.entry_indices
+            .get(&id)
+            .and_then(|index| self.entries.get(*index))
+            .map(|entry| entry.config_fingerprint)
+    }
+
+    pub fn indicator_kind(&self, id: IndicatorInstanceId) -> Option<IndicatorId> {
+        self.entry_indices
+            .get(&id)
+            .and_then(|index| self.entries.get(*index))
+            .map(|entry| entry.kind.clone())
     }
 
     pub fn dependent_ids(&self, roots: &[IndicatorInstanceId]) -> Vec<IndicatorInstanceId> {
@@ -564,11 +538,7 @@ impl IndicatorHost {
         self.entry_indices
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| {
-                entry
-                    .runtime
-                    .output_value(channel_id, entry.output_index(index)?)
-            })
+            .and_then(|entry| entry.runtime.output_value(channel_id, index))
     }
 
     pub fn output_color_for(
@@ -580,11 +550,7 @@ impl IndicatorHost {
         self.entry_indices
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| {
-                entry
-                    .runtime
-                    .output_color(channel_id, entry.output_index(index)?)
-            })
+            .and_then(|entry| entry.runtime.output_color(channel_id, index))
     }
 
     pub fn marker_outputs_for(
@@ -595,7 +561,7 @@ impl IndicatorHost {
         self.entry_indices
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| Some(entry.runtime.marker_outputs_at(entry.output_index(index)?)))
+            .map(|entry| entry.runtime.marker_outputs_at(index))
             .unwrap_or_default()
     }
 
@@ -612,29 +578,12 @@ impl IndicatorHost {
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
             .map(|entry| {
-                let inverse = match &entry.output_indices {
-                    Some(OutputIndexMap::Explicit(indices)) => Some(
-                        indices
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(current, previous)| {
-                                previous.map(|previous| (previous, current))
-                            })
-                            .collect::<FxHashMap<_, _>>(),
-                    ),
-                    _ => None,
-                };
-                let current_index = |index| match &inverse {
-                    Some(indices) => indices.get(&index).copied(),
-                    None => entry.current_index(index),
-                };
-
                 entry
                     .runtime
                     .segment_outputs()
                     .filter_map(|segment| {
-                        let start = current_index(segment.start_index)?;
-                        let end = current_index(segment.end_index)?;
+                        let start = segment.start_index;
+                        let end = segment.end_index;
                         if start.min(end) >= source_range.end
                             || start.max(end) < source_range.start
                             || !intersects_viewport(start, end)
@@ -671,11 +620,7 @@ impl IndicatorHost {
         self.entry_indices
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| {
-                entry
-                    .runtime
-                    .ohlc_output(channel_id, entry.output_index(index)?)
-            })
+            .and_then(|entry| entry.runtime.ohlc_output(channel_id, index))
     }
 
     pub fn range_output_for(
@@ -687,11 +632,7 @@ impl IndicatorHost {
         self.entry_indices
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| {
-                entry
-                    .runtime
-                    .range_output(channel_id, entry.output_index(index)?)
-            })
+            .and_then(|entry| entry.runtime.range_output(channel_id, index))
     }
 
     pub fn region_outputs_for_range(
@@ -703,20 +644,11 @@ impl IndicatorHost {
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
             .map(|entry| {
-                let runtime_range = source_range
-                    .as_ref()
-                    .and_then(|range| entry.runtime_range_for_source_range(range));
                 entry
                     .runtime
-                    .region_outputs_in_range(runtime_range)
+                    .region_outputs_in_range(source_range.clone())
                     .into_iter()
-                    .filter_map(|mut region| {
-                        region.left_index = entry.current_index(region.left_index)?;
-                        if !region.extend_right {
-                            region.right_index = entry.current_index(region.right_index)?;
-                        } else if let Some(right_index) = entry.current_index(region.right_index) {
-                            region.right_index = right_index;
-                        }
+                    .filter_map(|region| {
                         if let Some(source_range) = &source_range {
                             region_intersects_source_range(&region, source_range).then_some(region)
                         } else {
@@ -756,17 +688,6 @@ impl IndicatorHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn source_index_remapping_supports_region_endpoints() {
-        let explicit = OutputIndexMap::Explicit(vec![Some(10), None, Some(12)]);
-        assert_eq!(explicit.current_index(10), Some(0));
-        assert_eq!(explicit.current_index(12), Some(2));
-        assert_eq!(explicit.current_index(11), None);
-
-        let prefixed = OutputIndexMap::Prefix(3);
-        assert_eq!(prefixed.current_index(7), Some(10));
-    }
 
     #[test]
     fn region_culling_keeps_intersecting_finite_and_right_extending_zones() {

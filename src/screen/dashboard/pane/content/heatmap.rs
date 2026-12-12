@@ -92,6 +92,7 @@ pub struct HeatmapShader {
     depth_cursor: u64,
     pub config: data::chart::heatmap::Config,
     trades: TimeSeries<HeatmapDataPoint>,
+    pending_trades: super::TradeBuffer,
     depth_history: HistoricalDepth,
 
     base_price: Option<Price>,
@@ -149,6 +150,7 @@ impl HeatmapShader {
             depth_subscription: None,
             depth_cursor: 0,
             trades,
+            pending_trades: Default::default(),
             base_price: None,
             clock: view::ExchangeClock::Uninit,
             y_axis_gutter: DEFAULT_Y_AXIS_GUTTER,
@@ -323,7 +325,6 @@ impl HeatmapShader {
         &'a self,
         timezone: data::UserTimezone,
         pixel_ratio: crate::window::PixelRatio,
-        _ticker_store: &'a data::TickerStore,
     ) -> iced::Element<'a, Message> {
         if self.base_price.is_none() {
             return iced::widget::center(
@@ -471,15 +472,14 @@ impl HeatmapShader {
         }
     }
 
-    pub fn sync_from_store(&mut self, ticker_store: &data::TickerStore) {
+    pub fn sync_depth_from_store(&mut self, depth: data::store::DepthView<'_>) {
         if let Some(subscription) = self.depth_subscription
-            && let Some((depth, seq, update_t)) = ticker_store.depth(subscription)
+            && let Some((depth, seq, update_t)) = depth.depth(subscription)
             && seq != self.depth_cursor
         {
             self.depth_cursor = seq;
             self.insert_depth(&depth, update_t);
         }
-
     }
 
     pub fn insert_depth(&mut self, depth: &Depth, update_t: UnixMs) {
@@ -562,7 +562,7 @@ impl HeatmapShader {
         }
     }
 
-    fn insert_trades<'a>(&mut self, trades: impl Iterator<Item = &'a Trade>) {
+    pub(super) fn insert_trades<'a>(&mut self, trades: impl Iterator<Item = &'a Trade>) {
         let mut trades = trades.peekable();
         if trades.peek().is_none() {
             return;
@@ -573,6 +573,16 @@ impl HeatmapShader {
         self.canvas_invalidation.mark_overlay_tooltip();
         self.canvas_invalidation.mark_overlay_scale_labels();
         self.try_rebuild_instances();
+    }
+
+    pub(super) fn buffer_trades(&mut self, trades: &[Trade]) {
+        self.pending_trades.buffer(self.ticker_info, trades);
+    }
+
+    pub(super) fn drain_trades(&mut self) {
+        for (_, batch) in self.pending_trades.take() {
+            self.insert_trades(batch.iter());
+        }
     }
 
     pub fn indicator_config(&self) -> &HeatmapIndicatorConfig {

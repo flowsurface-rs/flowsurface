@@ -77,11 +77,7 @@ impl FetchPlanInput<'_> {
 
         let mut batches = Vec::new();
         let now_aligned = self.now.floor_to(timeframe);
-        for series in self
-            .series
-            .iter()
-            .filter(|series| series.is_empty(self.ticker_store))
-        {
+        for series in self.series.iter().filter(|series| series.is_empty()) {
             let span = default_span(series.ticker_info.exchange());
             let start = now_aligned.saturating_sub(span).floor_to(timeframe);
             if start < now_aligned {
@@ -97,7 +93,6 @@ impl FetchPlanInput<'_> {
             self.horizontal_offset,
             timeframe,
             self.visible_points,
-            self.ticker_store,
         ) {
             let indicator_warmup_start = if indicator_warmup_bars > 0 {
                 window_min
@@ -114,7 +109,7 @@ impl FetchPlanInput<'_> {
 
             let mut base_boundary_fetch_pending = false;
             for series in self.series {
-                let Some(series_min) = series.first_time(self.ticker_store) else {
+                let Some(series_min) = series.first_time() else {
                     continue;
                 };
 
@@ -144,8 +139,8 @@ impl FetchPlanInput<'_> {
                     .series
                     .iter()
                     .find(|series| series.ticker_info == self.base_ticker)
-                && let Some(series_earliest) = base_series.first_time(self.ticker_store)
-                && let Some(series_latest) = base_series.latest_time(self.ticker_store)
+                && let Some(series_earliest) = base_series.first_time()
+                && let Some(series_latest) = base_series.latest_time()
             {
                 let visible_span = window_max.as_u64().saturating_sub(window_min.as_u64());
                 let prefetch_earliest = window_min.saturating_sub(visible_span);
@@ -180,7 +175,7 @@ impl FetchPlanInput<'_> {
                 else {
                     return batches;
                 };
-                let Some(kline_latest) = base_series.latest_time(self.ticker_store) else {
+                let Some(kline_latest) = base_series.latest_time() else {
                     return batches;
                 };
                 let visible_window = visible_window(
@@ -188,7 +183,6 @@ impl FetchPlanInput<'_> {
                     self.horizontal_offset,
                     timeframe,
                     self.visible_points,
-                    self.ticker_store,
                 );
                 let visible_earliest = visible_window.map(|(start, _)| start).unwrap_or(window_min);
                 let visible_span = visible_window
@@ -229,29 +223,16 @@ impl FetchPlanInput<'_> {
             .series
             .iter()
             .find(|series| series.ticker_info == target_ticker)?;
-        if target_series.is_empty(self.ticker_store) {
+        if target_series.is_empty() {
             return None;
         }
 
-        let dt = timeframe.to_milliseconds().max(1);
-        let visible_points = self.visible_points.max(2);
-        let (visible_earliest, visible_latest) = visible_window(
+        padded_trade_window(
             std::slice::from_ref(target_series),
             self.horizontal_offset,
             timeframe,
-            visible_points,
-            self.ticker_store,
+            self.visible_points,
         )
-        .map(|(earliest, latest)| {
-            let half_interval = dt / 2;
-            let half_visible_span = latest.saturating_diff(earliest) / 2;
-            (
-                earliest.saturating_sub(half_visible_span.saturating_add(half_interval)),
-                latest.saturating_add(half_interval),
-            )
-        })?;
-
-        (visible_earliest < visible_latest).then_some((visible_earliest, visible_latest))
     }
 
     pub fn desired_trade_fetch_range(
@@ -263,11 +244,26 @@ impl FetchPlanInput<'_> {
             .series
             .iter()
             .find(|series| series.ticker_info == target_ticker)?;
-        let (gap_start, gap_end) = series.suggest_trade_fetch_range(from, to, self.ticker_store)?;
+        let (gap_start, gap_end) = series.suggest_trade_fetch_range(from, to)?;
         let start = from.max(gap_start);
         let end = to.min(gap_end);
         (start < end).then_some(FetchRange::Trades(start, end))
     }
+}
+
+pub fn padded_trade_window(
+    series: &[KlineSeries],
+    horizontal_offset: f32,
+    timeframe: Timeframe,
+    visible_points: u64,
+) -> Option<(UnixMs, UnixMs)> {
+    let (earliest, latest) =
+        visible_window(series, horizontal_offset, timeframe, visible_points.max(2))?;
+    let half_interval = timeframe.to_milliseconds().max(1) / 2;
+    let half_visible_span = latest.saturating_diff(earliest) / 2;
+    let earliest = earliest.saturating_sub(half_visible_span.saturating_add(half_interval));
+    let latest = latest.saturating_add(half_interval);
+    (earliest < latest).then_some((earliest, latest))
 }
 
 pub fn visible_window(
@@ -275,11 +271,10 @@ pub fn visible_window(
     horizontal_offset: f32,
     timeframe: Timeframe,
     visible_points: u64,
-    ticker_store: &TickerStore,
 ) -> Option<(UnixMs, UnixMs)> {
     let max_seen = series
         .iter()
-        .filter_map(|series| series.latest_time(ticker_store))
+        .filter_map(|series| series.latest_time())
         .max()?;
 
     let dt = timeframe.to_milliseconds().max(1);

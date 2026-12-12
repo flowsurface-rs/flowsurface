@@ -47,8 +47,7 @@ impl PlotRenderer<'_> {
             modifiers: keyboard::Modifiers::empty(),
         };
         let marks = MarkRenderer {
-            indicators: self.indicators,
-            ticker_store: self.coordinates.ticker_store,
+            indicators: self.indicators.clone(),
             scene,
             palette,
             generated_accents,
@@ -194,7 +193,7 @@ impl PlotRenderer<'_> {
                 );
                 self.study_objects.paint(
                     LayerPaintPhase::BeforeIndicators,
-                    context,
+                    context.clone(),
                     layers,
                     frame,
                     palette,
@@ -353,7 +352,7 @@ impl PlotRenderer<'_> {
         if layer == CanvasLayer::StudyUnderlay {
             self.study_objects.paint(
                 LayerPaintPhase::Underlay,
-                context,
+                context.clone(),
                 layers,
                 frame,
                 palette,

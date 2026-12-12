@@ -21,7 +21,7 @@ use data::{
     stream::PersistStreamKind,
 };
 use exchange::{
-    PushFrequency, StreamPairKind, TickerInfo, Timeframe, Trade, UnixMs,
+    PushFrequency, StreamPairKind, TickerInfo, Timeframe, Trade,
     adapter::{
         AdapterHandles, MAX_KLINE_STREAMS_PER_STREAM, MAX_TRADE_TICKERS_PER_STREAM, StreamConfig,
         StreamKind, StreamTicksize, UniqueStreams,
@@ -114,11 +114,7 @@ impl Dashboard {
         }
     }
 
-    pub fn load_layout(
-        &mut self,
-        main_window: window::Id,
-        ticker_store: &data::TickerStore,
-    ) -> Task<Message> {
+    pub fn load_layout(&mut self, main_window: window::Id) -> Task<Message> {
         debug_assert!(window::MULTI_WINDOW_SUPPORTED || self.popout.is_empty());
 
         let mut open_popouts_tasks: Vec<Task<Message>> = vec![];
@@ -149,9 +145,6 @@ impl Dashboard {
         for (window, (pane, specs)) in new_popout {
             self.popout.insert(window, (pane, specs));
         }
-
-        self.iter_all_panes_mut(main_window)
-            .for_each(|(_, _, pane_state)| pane_state.content.sync_from_store(ticker_store));
 
         Task::batch(open_popouts_tasks).chain(self.refresh_streams(main_window))
     }
@@ -568,7 +561,6 @@ impl Dashboard {
         pixel_ratio: PixelRatio,
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
-        ticker_store: &'a data::TickerStore,
         fetch_coordinator: &'a fetcher::FetchCoordinator,
     ) -> Element<'a, Message> {
         let pane_grid: Element<_> = PaneGrid::new(&self.panes, |id, pane, maximized| {
@@ -585,7 +577,6 @@ impl Dashboard {
                 tickers_table,
                 theme,
                 chart_resources,
-                ticker_store,
                 fetch_coordinator,
             )
         })
@@ -609,7 +600,6 @@ impl Dashboard {
         pixel_ratio: PixelRatio,
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
-        ticker_store: &'a data::TickerStore,
         fetch_coordinator: &'a fetcher::FetchCoordinator,
     ) -> Element<'a, Message> {
         if let Some((state, _)) = self.popout.get(&window) {
@@ -628,7 +618,6 @@ impl Dashboard {
                         tickers_table,
                         theme,
                         chart_resources,
-                        ticker_store,
                         fetch_coordinator,
                     )
                 })
@@ -722,16 +711,7 @@ impl Dashboard {
                     .apply_settings_snapshot(snapshot, ticker_store);
             }
 
-            let task = match state.invalidate(Instant::now(), ticker_store) {
-                Some(pane::Action::Chart(pane::ChartAction::RequestFetch(demands)))
-                    if !demands.is_empty() =>
-                {
-                    Task::done(Message::DispatchFetches(demands))
-                }
-                _ => Task::none(),
-            };
-
-            (streams, task)
+            (streams, Task::none())
         };
 
         self.streams.extend(streams.iter());
@@ -854,30 +834,6 @@ impl Dashboard {
         }
     }
 
-    pub fn trade_recovery_demands(
-        &self,
-        store: &data::TickerStore,
-        main_window: window::Id,
-    ) -> Vec<FetchDemand> {
-        let maximized = self.panes.maximized();
-        self.iter_all_panes(main_window)
-            .flat_map(|(window, pane, state)| {
-                let pane::Content::Kline {
-                    chart: Some(chart), ..
-                } = &state.content
-                else {
-                    return Vec::new();
-                };
-                let hidden =
-                    window == main_window && maximized.is_some_and(|visible| pane != visible);
-                if hidden {
-                    return Vec::new();
-                }
-                chart.trade_recovery_demands(store).collect()
-            })
-            .collect()
-    }
-
     pub fn active_tickers(&self, main_window: window::Id) -> Vec<TickerInfo> {
         let mut tickers = Vec::new();
         for (_, _, pane_state) in self.iter_all_panes(main_window) {
@@ -891,24 +847,44 @@ impl Dashboard {
         tickers
     }
 
-    pub fn trade_interests(
+    pub fn trade_retention_interests(
+        &self,
+        main_window: window::Id,
+    ) -> Vec<data::store::TradeInterest> {
+        self.iter_all_panes(main_window)
+            .flat_map(|(_, _, state)| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } => chart.trade_retention_interests(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    pub fn trade_fetch_demands(
         &self,
         store: &data::TickerStore,
         main_window: window::Id,
-    ) -> Vec<(data::store::TradeInterest, Option<FetchDemand>)> {
+        fetch_enabled: bool,
+    ) -> Vec<FetchDemand> {
+        if !fetch_enabled {
+            return Vec::new();
+        }
         let maximized = self.panes.maximized();
         self.iter_all_panes(main_window)
-            .filter_map(|(window, pane, state)| {
-                let pane::Content::Kline {
+            .filter(|(window, pane, _)| {
+                *window != main_window || maximized.is_none_or(|visible| *pane == visible)
+            })
+            .filter_map(|(_, _, state)| match &state.content {
+                pane::Content::Kline {
                     chart: Some(chart), ..
-                } = &state.content
-                else {
-                    return None;
-                };
-                let (interest, gap) = chart.trade_interest(store)?;
-                let hidden =
-                    window == main_window && maximized.is_some_and(|visible| pane != visible);
-                Some((interest, if hidden { None } else { gap }))
+                } => Some(chart),
+                _ => None,
+            })
+            .flat_map(|chart| {
+                chart
+                    .trade_recovery_demands(store)
+                    .chain(chart.trade_fetch_demand(store))
             })
             .collect()
     }
@@ -943,67 +919,10 @@ impl Dashboard {
         timeframes
     }
 
-    pub fn ingest_candle_wakeups(
-        &mut self,
-        wakeups: &rustc_hash::FxHashSet<(TickerInfo, Timeframe)>,
-        ticker_store: &data::TickerStore,
-        main_window: window::Id,
-        refresh_on_unmatched: bool,
-    ) -> Task<Message> {
-        let mut found_match = false;
-
-        self.iter_all_panes_mut(main_window)
-            .for_each(|(_, _, pane_state)| {
-                if pane_state.content.wants_candle_wakeup(wakeups) {
-                    pane_state.content.reconcile_candle_wakeup(ticker_store);
-                    found_match = true;
-                }
-            });
-
-        if found_match || !refresh_on_unmatched {
-            Task::none()
-        } else {
-            log::debug!("Live kline wakeup {wakeups:?} had no matching panes - dropping");
-            self.refresh_streams(main_window)
-        }
-    }
-
-    pub fn sync_all_panes(&mut self, ticker_store: &data::TickerStore, main_window: window::Id) {
-        self.iter_all_panes_mut(main_window)
-            .for_each(|(_, _, pane_state)| {
-                pane_state.content.sync_from_store(ticker_store);
-            });
-    }
-
-    pub fn ingest_live_depth(
-        &mut self,
-        stream: &StreamKind,
-        ticker_store: &data::TickerStore,
-        main_window: window::Id,
-    ) -> Task<Message> {
-        let mut found_match = false;
-
-        self.iter_all_panes_mut(main_window)
-            .for_each(|(_, _, pane_state)| {
-                if pane_state.matches_stream(stream) {
-                    pane_state.content.ingest_live_depth(ticker_store);
-                    found_match = true;
-                }
-            });
-
-        if found_match {
-            Task::none()
-        } else {
-            self.refresh_streams(main_window)
-        }
-    }
-
-    pub fn ingest_live_trades(
+    pub fn buffer_live_trades(
         &mut self,
         stream: &StreamKind,
         buffer: &[Trade],
-        update_t: UnixMs,
-        ticker_store: &data::TickerStore,
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
@@ -1011,9 +930,7 @@ impl Dashboard {
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, pane_state)| {
                 if pane_state.matches_stream(stream) {
-                    pane_state
-                        .content
-                        .ingest_live_trades(stream, buffer, update_t, ticker_store);
+                    pane_state.content.buffer_live_trades(stream, buffer);
                     found_match = true;
                 }
             });
@@ -1023,17 +940,6 @@ impl Dashboard {
         } else {
             self.refresh_streams(main_window)
         }
-    }
-
-    pub fn invalidate_all_panes(
-        &mut self,
-        main_window: window::Id,
-        ticker_store: &data::TickerStore,
-    ) {
-        self.iter_all_panes_mut(main_window)
-            .for_each(|(_, _, state)| {
-                let _ = state.invalidate(Instant::now(), ticker_store);
-            });
     }
 
     pub fn park_for_inactive_layout(&mut self, main_window: window::Id) {
@@ -1053,9 +959,10 @@ impl Dashboard {
 
         let mut tick_state = |window: window::Id,
                               pane_id: pane_grid::Pane,
-                              state: &mut pane::State| {
+                              state: &mut pane::State,
+                              mode: pane::TickMode| {
             let (action, indicator_task) =
-                state.tick(now, pane_id, ticker_store, fetch_coordinator);
+                state.tick(now, pane_id, ticker_store, fetch_coordinator, mode);
             match action {
                 Some(pane::Action::Chart(action)) => match action {
                     pane::ChartAction::RequestFetch(demands) => {
@@ -1092,19 +999,18 @@ impl Dashboard {
             tasks.push(indicator_task.map(move |message| Message::Pane(window, message)));
         };
 
-        // tick only the maximized pane if there is any, otherwise tick all panes
         let maximized_pane = self.panes.maximized();
         for (pane_id, state) in self.panes.iter_mut() {
-            if maximized_pane.is_some_and(|maximized| *pane_id != maximized) {
-                continue;
-            }
-
-            tick_state(main_window, *pane_id, state);
+            let mode = match maximized_pane {
+                Some(maximized) if *pane_id != maximized => pane::TickMode::SyncOnly,
+                _ => pane::TickMode::Full,
+            };
+            tick_state(main_window, *pane_id, state, mode);
         }
 
         for (window, (popout_state, _)) in self.popout.iter_mut() {
             for (pane_id, state) in popout_state.iter_mut() {
-                tick_state(*window, *pane_id, state);
+                tick_state(*window, *pane_id, state, pane::TickMode::Full);
             }
         }
 

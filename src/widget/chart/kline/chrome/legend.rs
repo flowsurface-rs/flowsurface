@@ -73,7 +73,10 @@ impl<'a> LegendView<'a> {
     }
 
     pub fn indicator_marker(&self, value_id: PanelValueId) -> Option<(&'static str, bool)> {
-        if self.indicators.presentation.is_loading(value_id) {
+        let loading = self.indicators.presentation.is_loading(value_id);
+        let status_loading = self.indicators.presentation.is_status_loading(value_id);
+        let has_output = self.indicators.has_output(value_id);
+        if loading && (status_loading || !has_output) {
             return Some(("...", true));
         }
         self.indicator_unavailable_message(Some(value_id))
@@ -112,7 +115,7 @@ impl<'a> LegendView<'a> {
 
             let value_chars = if show_values && index == 0 {
                 series
-                    .latest_point(self.coordinates.ticker_store)
+                    .latest_point()
                     .map(|point| {
                         let bar = point.kline;
                         let precision = series.ticker_info.min_ticksize;
@@ -337,11 +340,7 @@ impl<'a> LegendView<'a> {
             .or_else(|| {
                 self.legend_visibility
                     .legend_values_always_visible()
-                    .then(|| {
-                        series
-                            .point_count(self.coordinates.ticker_store)
-                            .checked_sub(1)
-                    })
+                    .then(|| series.point_count().checked_sub(1))
                     .flatten()
             })
     }
@@ -771,21 +770,13 @@ impl<'a> LegendView<'a> {
             .readouts_visible()
             .then(|| {
                 scene.interaction.cursor.and_then(|cursor| {
-                    base_series.bar_at_or_before_unit(
-                        scene.x.axis,
-                        cursor.x_unit,
-                        self.coordinates.ticker_store,
-                    )
+                    base_series.bar_at_or_before_unit(scene.x.axis, cursor.x_unit)
                 })
             })
             .flatten()
             .or_else(|| {
                 persistent_values_visible
-                    .then(|| {
-                        base_series
-                            .latest_point(self.coordinates.ticker_store)
-                            .map(|point| point.kline)
-                    })
+                    .then(|| base_series.latest_point().map(|point| point.kline))
                     .flatten()
             })
         else {
@@ -969,15 +960,9 @@ impl<'a> LegendView<'a> {
             if let Some(series) = self.coordinates.series.get(index) {
                 let effective_bar = if show_values {
                     if let Some(target_x_unit) = target_x_unit {
-                        series.bar_at_or_before_unit(
-                            scene.x.axis,
-                            target_x_unit,
-                            self.coordinates.ticker_store,
-                        )
+                        series.bar_at_or_before_unit(scene.x.axis, target_x_unit)
                     } else if self.legend_visibility.legend_values_always_visible() {
-                        series
-                            .latest_point(self.coordinates.ticker_store)
-                            .map(|point| point.kline)
+                        series.latest_point().map(|point| point.kline)
                     } else {
                         None
                     }
@@ -1021,11 +1006,7 @@ impl<'a> LegendView<'a> {
                     }
                 } else if let Some(bar) = effective_bar {
                     let pct_text = series
-                        .bar_at_or_before_unit(
-                            scene.x.axis,
-                            scene.x.min_unit,
-                            self.coordinates.ticker_store,
-                        )
+                        .bar_at_or_before_unit(scene.x.axis, scene.x.min_unit)
                         .and_then(|anchor_bar| {
                             let anchor = anchor_bar.close.to_f32_lossy();
                             (anchor.abs() > f32::EPSILON)

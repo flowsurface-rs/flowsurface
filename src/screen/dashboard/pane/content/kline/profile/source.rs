@@ -1,4 +1,3 @@
-use data::TickerStore;
 use exchange::{TickerInfo, Timeframe, UnixMs};
 
 const PROFILE_KLINE_RETAINED_SPANS: u64 = 8;
@@ -8,46 +7,27 @@ const PROFILE_KLINE_MAX_BARS: u64 = 250_000;
 pub(super) struct ProfileKlineSource {
     timeframe: Option<Timeframe>,
     retained: Option<(UnixMs, UnixMs)>,
-    applied: Option<(TickerInfo, Option<(u64, u64)>)>,
+    applied: Option<(TickerInfo, Option<data::store::Candles>)>,
     revision: u64,
 }
 
 impl ProfileKlineSource {
-    pub(super) fn sync_version(
-        &mut self,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        timeframe: Timeframe,
-    ) -> bool {
-        if self.retained(timeframe).is_none() {
-            return false;
-        }
-        let applied = Some((ticker, store.kline_version(ticker, timeframe)));
-        if self.applied == applied {
-            return false;
-        }
-        self.applied = applied;
-        self.revision = self.revision.wrapping_add(1);
-        true
+    pub(super) fn applied_version(&self) -> Option<(TickerInfo, Option<(u64, u64)>)> {
+        self.applied
+            .as_ref()
+            .map(|(ticker, bars)| (*ticker, bars.as_ref().map(|b| (b.generation, b.revision))))
     }
 
-    pub(super) fn apply_next_version(
-        &mut self,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        timeframe: Timeframe,
-    ) -> bool {
-        let Some((generation, revision)) = store.kline_version(ticker, timeframe) else {
-            return false;
-        };
-        if self.retained(timeframe).is_none()
-            || self.applied != Some((ticker, Some((generation, revision.wrapping_sub(1)))))
-        {
-            return false;
-        }
-        self.applied = Some((ticker, Some((generation, revision))));
+    pub(super) fn bars(&self) -> Option<&data::store::Candles> {
+        self.applied.as_ref()?.1.as_ref()
+    }
+    pub(super) fn timeframe(&self) -> Option<Timeframe> {
+        self.timeframe
+    }
+
+    pub(super) fn advance_to(&mut self, ticker: TickerInfo, version: Option<data::store::Candles>) {
+        self.applied = Some((ticker, version));
         self.revision = self.revision.wrapping_add(1);
-        true
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -109,13 +89,6 @@ impl ProfileKlineSource {
         true
     }
 
-    pub fn is_active(&self, timeframe: Timeframe, time: UnixMs) -> bool {
-        self.timeframe == Some(timeframe)
-            && self
-                .retained
-                .is_some_and(|retained| contains(retained, time))
-    }
-
     pub fn retained(&self, timeframe: Timeframe) -> Option<(UnixMs, UnixMs)> {
         (self.timeframe == Some(timeframe))
             .then_some(self.retained)
@@ -129,10 +102,6 @@ impl ProfileKlineSource {
             self.revision = self.revision.wrapping_add(1);
         }
     }
-}
-
-fn contains((start, end): (UnixMs, UnixMs), time: UnixMs) -> bool {
-    time >= start && time < end
 }
 
 fn contains_range(
