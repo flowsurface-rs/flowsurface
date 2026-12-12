@@ -337,7 +337,11 @@ impl<'a> LegendView<'a> {
             .or_else(|| {
                 self.legend_visibility
                     .legend_values_always_visible()
-                    .then(|| series.point_count().checked_sub(1))
+                    .then(|| {
+                        series
+                            .point_count(self.coordinates.ticker_store)
+                            .checked_sub(1)
+                    })
                     .flatten()
             })
     }

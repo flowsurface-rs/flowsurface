@@ -1,4 +1,4 @@
-use data::chart::kline::FetchRange;
+use data::{TickerStore, chart::kline::FetchRange};
 use exchange::{Kline, TickerInfo, Timeframe, UnixMs};
 use std::collections::BTreeMap;
 
@@ -22,6 +22,30 @@ pub(super) struct ProfileKlineSource {
 }
 
 impl ProfileKlineSource {
+    pub(super) fn sync_bars(
+        &mut self,
+        ticker_store: &TickerStore,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+    ) -> bool {
+        let Some((start, end)) = self.retained(timeframe) else {
+            return false;
+        };
+        let bars = ticker_store
+            .kline_bars(ticker, timeframe)
+            .into_iter()
+            .flat_map(|bars| bars.range(start..end))
+            .map(|(&time, bar)| (time, bar.kline))
+            .collect();
+        if self.bars == bars {
+            return false;
+        }
+        self.bars = bars;
+        self.missing_plan = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
     pub(super) fn insert_bars(&mut self, timeframe: Timeframe, bars: &[Kline]) -> Vec<UnixMs> {
         if self.timeframe != Some(timeframe) {
             return Vec::new();
@@ -50,59 +74,6 @@ impl ProfileKlineSource {
             self.revision = self.revision.wrapping_add(1);
         }
         changed
-    }
-
-    pub(super) fn insert_empty_range(
-        &mut self,
-        timeframe: Timeframe,
-        from: UnixMs,
-        to: UnixMs,
-    ) -> bool {
-        if self.timeframe != Some(timeframe) {
-            return false;
-        }
-        let Some(retained) = self.retained else {
-            return false;
-        };
-        let timeframe_ms = timeframe.to_milliseconds();
-        let start = from.floor_to(timeframe).max(retained.0);
-        let end = to
-            .saturating_add(timeframe_ms.saturating_sub(1))
-            .floor_to(timeframe)
-            .min(retained.1);
-        if start >= end
-            || self
-                .empty_ranges
-                .iter()
-                .any(|(range_start, range_end)| *range_start <= start && *range_end >= end)
-        {
-            return false;
-        }
-
-        let mut merged = Vec::with_capacity(self.empty_ranges.len() + 1);
-        let (mut start, mut end) = (start, end);
-        let mut inserted = false;
-        for (range_start, range_end) in std::mem::take(&mut self.empty_ranges) {
-            if range_end < start {
-                merged.push((range_start, range_end));
-            } else if end < range_start {
-                if !inserted {
-                    merged.push((start, end));
-                    inserted = true;
-                }
-                merged.push((range_start, range_end));
-            } else {
-                start = start.min(range_start);
-                end = end.max(range_end);
-            }
-        }
-        if !inserted {
-            merged.push((start, end));
-        }
-        self.empty_ranges = merged;
-        self.missing_plan = None;
-        self.revision = self.revision.wrapping_add(1);
-        true
     }
 
     pub(super) fn bars_ref(&self, timeframe: Timeframe) -> Option<&BTreeMap<UnixMs, Kline>> {

@@ -132,7 +132,7 @@ impl BigTradesObject {
                 }
             }
             (Basis::Tick(tick_count), XAxis::Tick { .. }) => {
-                let point_count = series.point_count();
+                let point_count = series.point_count(context.coordinates.ticker_store);
                 let tick_count = usize::from(tick_count.0).max(1);
                 let start_bar = context
                     .coordinates

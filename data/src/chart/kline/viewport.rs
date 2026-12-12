@@ -1,4 +1,5 @@
 use super::series::KlineSeries;
+use crate::TickerStore;
 use crate::chart::Basis;
 pub use crate::chart::axis::{
     PanelYValueRange, PanelYViewportLimits, ZOOM_SENSITIVITY, autoscale_span_limits,
@@ -196,33 +197,47 @@ pub enum XAxis {
 }
 
 impl XAxis {
-    pub fn for_series(basis: Basis, series: &[KlineSeries]) -> Option<Self> {
+    pub fn for_series(
+        basis: Basis,
+        series: &[KlineSeries],
+        ticker_store: &TickerStore,
+    ) -> Option<Self> {
         match basis {
             Basis::Time(timeframe) => {
-                let anchor = series.iter().filter_map(KlineSeries::latest_time).max()?;
+                let anchor = series
+                    .iter()
+                    .filter_map(|series| series.latest_time(ticker_store))
+                    .max()?;
                 Some(Self::Time { timeframe, anchor })
             }
             Basis::Tick(_) => series
                 .iter()
-                .any(|series| series.point_count() > 0)
+                .any(|series| series.point_count(ticker_store) > 0)
                 .then_some(Self::Tick {
                     anchor: TickIndex::ZERO,
                 }),
         }
     }
 
-    pub fn data_bounds(self, series: &[KlineSeries]) -> Option<(i64, i64)> {
+    pub fn data_bounds(
+        self,
+        series: &[KlineSeries],
+        ticker_store: &TickerStore,
+    ) -> Option<(i64, i64)> {
         match self {
             Self::Time { .. } => series
                 .iter()
                 .filter_map(|series| {
-                    let first = series.first_time()?;
-                    let last = series.latest_time()?;
+                    let first = series.first_time(ticker_store)?;
+                    let last = series.latest_time(ticker_store)?;
                     Some((self.unit_from_time(first), self.unit_from_time(last)))
                 })
                 .reduce(|(min, max), (first, last)| (min.min(first), max.max(last))),
             Self::Tick { .. } => {
-                let point_count = series.iter().map(KlineSeries::point_count).max()?;
+                let point_count = series
+                    .iter()
+                    .map(|series| series.point_count(ticker_store))
+                    .max()?;
                 let last = self.unit_from_tick(TickIndex::ZERO);
                 let first =
                     self.unit_from_tick(TickIndex::from_u64(point_count.saturating_sub(1) as u64));

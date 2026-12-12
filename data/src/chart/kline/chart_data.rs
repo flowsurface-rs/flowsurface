@@ -1,6 +1,4 @@
-use super::indicators::{
-    IndicatorHost, IndicatorInputCoverage, IndicatorInputSource, OpenInterestSeries,
-};
+use super::indicators::{IndicatorHost, IndicatorInputCoverage};
 use super::series::KlineSeries;
 use super::{
     IndicatorInstanceId, IndicatorInstanceStore, IndicatorUpdateScope, KlineIndexChange,
@@ -9,6 +7,7 @@ use super::{
 };
 use crate::TickerStore;
 use crate::chart::Basis;
+use crate::store::CandleChange;
 use exchange::{Kline, TickMultiplier, TickerInfo, Timeframe, Trade, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
@@ -20,20 +19,6 @@ pub struct LiveIndicatorUpdate {
     pub closed_trade_correction: bool,
     pub coverage_frames: Vec<IndicatorFrame>,
     pub index_change: KlineIndexChange,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HistoricalInputUpdate {
-    Rejected,
-    NoData { has_consumer: bool },
-    Ignored,
-    Applied,
-}
-
-impl HistoricalInputUpdate {
-    pub fn needs_rebuild(self) -> bool {
-        matches!(self, Self::NoData { has_consumer: true } | Self::Applied)
-    }
 }
 
 pub struct KlineData {
@@ -298,13 +283,18 @@ impl KlineData {
         &self,
         ids: &[IndicatorInstanceId],
         scope: IndicatorUpdateScope,
+        ticker_store: &TickerStore,
     ) -> bool {
         let IndicatorUpdateScope::From(start) = scope else {
             return false;
         };
         self.indicator_host.can_append_from(ids, start)
             && self.base_series().is_none_or(|series| {
-                series.point_count().saturating_sub(1).saturating_sub(start) <= 1
+                series
+                    .point_count(ticker_store)
+                    .saturating_sub(1)
+                    .saturating_sub(start)
+                    <= 1
             })
     }
 
@@ -412,7 +402,7 @@ impl KlineData {
         let time = time?;
         let base_series = self.base_series()?;
 
-        let committed_len = base_series.point_count().saturating_sub(1);
+        let committed_len = base_series.point_count(ticker_store).saturating_sub(1);
         let point = base_series
             .points(ticker_store)
             .take(committed_len)
@@ -485,30 +475,37 @@ impl KlineData {
         &self,
         trades: &[Trade],
         timeframe: Timeframe,
+        ticker_store: &TickerStore,
     ) -> Option<usize> {
         let earliest_trade_bar = trades
             .iter()
             .map(|trade| trade.time.floor_to(timeframe))
             .min()?;
         let base_series = self.base_series()?;
-        let committed_len = base_series.point_count().saturating_sub(1);
-        let latest_closed_time = base_series.time_at_index(committed_len.checked_sub(1)?)?;
+        let committed_len = base_series.point_count(ticker_store).saturating_sub(1);
+        let latest_closed_time =
+            base_series.time_at_index(committed_len.checked_sub(1)?, ticker_store)?;
         if earliest_trade_bar > latest_closed_time {
             return None;
         }
 
         Some(
             base_series
-                .time_index_range(earliest_trade_bar, latest_closed_time)
+                .time_index_range(earliest_trade_bar, latest_closed_time, ticker_store)
                 .start
                 .min(committed_len),
         )
     }
 
-    pub fn has_closed_trade_correction(&self, trades: &[Trade], basis: Basis) -> bool {
+    pub fn has_closed_trade_correction(
+        &self,
+        trades: &[Trade],
+        basis: Basis,
+        ticker_store: &TickerStore,
+    ) -> bool {
         match basis {
             Basis::Time(timeframe) => self
-                .closed_trade_correction_start(trades, timeframe)
+                .closed_trade_correction_start(trades, timeframe, ticker_store)
                 .is_some(),
             Basis::Tick(_) => false,
         }
@@ -540,6 +537,19 @@ impl KlineData {
             .unwrap_or_default()
     }
 
+    pub fn sync_from_store(
+        &mut self,
+        ticker_store: &TickerStore,
+    ) -> Vec<(TickerInfo, KlineUpdate)> {
+        let mut updates = Vec::new();
+        for series in &mut self.series {
+            if let Some(update) = series.sync_from_store(ticker_store) {
+                updates.push((series.ticker_info, update));
+            }
+        }
+        updates
+    }
+
     pub fn insert_historical_klines(
         &mut self,
         ticker_info: TickerInfo,
@@ -552,28 +562,26 @@ impl KlineData {
         if klines.is_empty() {
             return None;
         }
-        self.series[idx].insert_klines(klines, basis, ticker_store)
+        self.series[idx].insert_klines(basis, ticker_store)
     }
 
     pub fn update_live_kline(
         &mut self,
         ticker_info: &TickerInfo,
-        kline: &Kline,
+        change: CandleChange,
         basis: Basis,
         indicator_ids: &[IndicatorInstanceId],
         trade_data_enabled: bool,
         ticker_store: &TickerStore,
     ) -> Option<LiveIndicatorUpdate> {
         let idx = self.series_index.get(ticker_info).copied()?;
-        let previous_time = self.series[idx].latest_time();
-        let next_time = kline.time;
+        let previous_time = self.series[idx].applied_latest_time();
+        let next_time = change.kline.time;
         let is_base = *ticker_info == self.base_ticker;
-        let starts_new_bar = previous_time.is_some_and(|time| next_time > time);
-        let update = self.series[idx].update_latest_kline(kline, basis, ticker_store)?;
-        let rebuild_scope = (is_base
-            && update.scope.is_full()
-            && previous_time.is_some_and(|time| next_time < time))
-        .then_some(IndicatorUpdateScope::Full);
+        let update = self.series[idx].update_latest_kline(change, basis, ticker_store)?;
+        let rebuild_scope = (is_base && update.scope.is_full()).then_some(update.scope);
+        let starts_new_bar =
+            rebuild_scope.is_none() && previous_time.is_some_and(|time| next_time > time);
         let coverage_frames = if starts_new_bar && is_base {
             let committed_frame = self.evaluate_closed_previous_frame(
                 previous_time,
@@ -613,13 +621,15 @@ impl KlineData {
         let is_base = *ticker_info == self.base_ticker;
         let correction_start = is_base
             .then(|| match basis {
-                Basis::Time(timeframe) => self.closed_trade_correction_start(trades, timeframe),
+                Basis::Time(timeframe) => {
+                    self.closed_trade_correction_start(trades, timeframe, ticker_store)
+                }
                 Basis::Tick(_) => None,
             })
             .flatten();
         let previous_committed_len = if is_base {
             self.base_series()
-                .map(|series| series.point_count().saturating_sub(1))
+                .map(|series| series.point_count(ticker_store).saturating_sub(1))
                 .unwrap_or_default()
         } else {
             0
@@ -630,7 +640,7 @@ impl KlineData {
         };
         let committed_len = if matches!(basis, Basis::Tick(_)) && is_base {
             self.base_series()
-                .map(|series| series.point_count().saturating_sub(1))
+                .map(|series| series.point_count(ticker_store).saturating_sub(1))
                 .unwrap_or_default()
         } else {
             previous_committed_len
@@ -701,33 +711,6 @@ impl KlineData {
             series.insert_time_trades(trades, ticker_store);
         }
         !trades.is_empty() || is_batches_done
-    }
-
-    pub fn insert_historical_open_interest(
-        &mut self,
-        ticker_info: TickerInfo,
-        series: &OpenInterestSeries,
-        indicators: &IndicatorInstanceStore,
-    ) -> HistoricalInputUpdate {
-        if ticker_info != self.base_ticker {
-            return HistoricalInputUpdate::Rejected;
-        }
-        if !self.series_index.contains_key(&ticker_info) {
-            return HistoricalInputUpdate::Rejected;
-        }
-
-        let has_open_interest_consumer = self
-            .indicator_host
-            .has_input_consumer(IndicatorInputSource::OpenInterest, indicators);
-        if series.is_empty() {
-            return HistoricalInputUpdate::NoData {
-                has_consumer: has_open_interest_consumer,
-            };
-        }
-        if !has_open_interest_consumer {
-            return HistoricalInputUpdate::Ignored;
-        }
-        HistoricalInputUpdate::Applied
     }
 
     pub fn recurring_profile_cache_requirements(

@@ -153,6 +153,7 @@ impl ViewState {
                     &chart.data,
                     chart.basis,
                     chart.trade_data_enabled(),
+                    None,
                 )
                 .unavailable_reason(&indicator);
 

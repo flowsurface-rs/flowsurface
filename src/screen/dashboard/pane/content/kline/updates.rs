@@ -1,15 +1,11 @@
-use super::fetch::FetchCoordinator;
 use super::layout::{IndicatorRebuildReason, IndicatorState};
 use data::chart::Basis;
-use data::chart::kline::{
-    HistoricalInputUpdate, IndicatorInputSource, IndicatorUpdateScope, KlineData, KlineIndexChange,
-    OpenInterestSeries,
-};
+use data::chart::kline::{IndicatorUpdateScope, KlineData, KlineIndexChange};
+use data::store::CandleChange;
 use exchange::{Kline, TickerInfo, Timeframe, Trade};
 
 pub enum DataUpdate<'a> {
     HistoricalKlines {
-        req_id: Option<uuid::Uuid>,
         timeframe: Timeframe,
         ticker_info: TickerInfo,
         klines: &'a [Kline],
@@ -21,7 +17,7 @@ pub enum DataUpdate<'a> {
     LiveKline {
         timeframe: Timeframe,
         ticker_info: &'a TickerInfo,
-        kline: &'a Kline,
+        change: CandleChange,
     },
     /// Updates a selected series' live trades and invalidates the open preview.
     LiveTrades {
@@ -32,12 +28,6 @@ pub enum DataUpdate<'a> {
         ticker_info: TickerInfo,
         trades: &'a [Trade],
         is_batches_done: bool,
-        req_id: Option<uuid::Uuid>,
-    },
-    HistoricalOpenInterest {
-        req_id: Option<uuid::Uuid>,
-        ticker_info: TickerInfo,
-        series: &'a OpenInterestSeries,
     },
 }
 
@@ -60,7 +50,6 @@ impl DataUpdate<'_> {
         &self,
         basis: Basis,
         data: &mut KlineData,
-        fetch: &mut FetchCoordinator,
         indicators: &mut IndicatorState,
         trade_data_enabled: bool,
         ticker_store: &data::TickerStore,
@@ -68,36 +57,20 @@ impl DataUpdate<'_> {
         let indicator_ids = indicators.incremental_ids();
         match self {
             DataUpdate::HistoricalKlines {
-                req_id,
                 ticker_info,
                 klines,
-                is_batches_done,
-                has_data,
                 ..
             } => {
-                if req_id.is_some_and(|req_id| !fetch.accepts_data(req_id)) {
-                    return DataUpdateEffect::Unchanged;
-                }
                 if !data
                     .series()
                     .iter()
                     .any(|series| series.ticker_info == *ticker_info)
                 {
-                    if let Some(req_id) = req_id {
-                        fetch.mark_failed_for(*ticker_info, *req_id);
-                    }
                     return DataUpdateEffect::Unchanged;
                 }
 
                 let change =
                     data.insert_historical_klines(*ticker_info, klines, basis, ticker_store);
-                if *is_batches_done && let Some(req_id) = req_id {
-                    if *has_data {
-                        fetch.mark_completed(*ticker_info, *req_id);
-                    } else {
-                        fetch.mark_no_data(*ticker_info, *req_id);
-                    }
-                }
                 let Some(update) = change else {
                     return DataUpdateEffect::Unchanged;
                 };
@@ -116,11 +89,13 @@ impl DataUpdate<'_> {
                 DataUpdateEffect::HistoricalChanged
             }
             DataUpdate::LiveKline {
-                ticker_info, kline, ..
+                ticker_info,
+                change,
+                ..
             } => {
                 let Some(update) = data.update_live_kline(
                     ticker_info,
-                    kline,
+                    *change,
                     basis,
                     &indicator_ids,
                     trade_data_enabled,
@@ -157,17 +132,22 @@ impl DataUpdate<'_> {
                 ticker_info,
                 trades,
             } => {
-                let update_indicator_ids = if data.has_closed_trade_correction(trades, basis) {
-                    indicator_ids
-                        .iter()
-                        .copied()
-                        .filter(|id| {
-                            !indicators.trade_request_affects_indicator(*id, data, **ticker_info)
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    indicator_ids
-                };
+                let update_indicator_ids =
+                    if data.has_closed_trade_correction(trades, basis, ticker_store) {
+                        indicator_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| {
+                                !indicators.trade_request_affects_indicator(
+                                    *id,
+                                    data,
+                                    **ticker_info,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        indicator_ids
+                    };
                 let Some(update) = data.insert_live_trades(
                     ticker_info,
                     trades,
@@ -206,12 +186,7 @@ impl DataUpdate<'_> {
                 ticker_info,
                 trades,
                 is_batches_done,
-                req_id,
             } => {
-                if req_id.is_some_and(|req_id| !fetch.accepts_data(req_id)) {
-                    return DataUpdateEffect::Unchanged;
-                }
-
                 let change = data.insert_historical_trades(
                     *ticker_info,
                     trades,
@@ -219,10 +194,6 @@ impl DataUpdate<'_> {
                     basis,
                     ticker_store,
                 );
-                if let Some(req_id) = req_id {
-                    fetch.record_trade_batch(*req_id, trades.len());
-                }
-                fetch.complete_trade_fetch(*ticker_info, *req_id, *is_batches_done);
                 if !change {
                     return DataUpdateEffect::Unchanged;
                 }
@@ -241,49 +212,11 @@ impl DataUpdate<'_> {
                 }
                 DataUpdateEffect::HistoricalChanged
             }
-            DataUpdate::HistoricalOpenInterest {
-                req_id,
-                ticker_info,
-                series,
-            } => {
-                if req_id.is_some_and(|req_id| !fetch.accepts_data(req_id)) {
-                    return DataUpdateEffect::Unchanged;
-                }
-
-                let change = data.insert_historical_open_interest(
-                    *ticker_info,
-                    series,
-                    &indicators.instances,
-                );
-                if let Some(req_id) = req_id {
-                    match change {
-                        HistoricalInputUpdate::Rejected => {
-                            fetch.mark_failed_for(*ticker_info, *req_id)
-                        }
-                        HistoricalInputUpdate::NoData { .. } => {
-                            fetch.mark_no_data(*ticker_info, *req_id);
-                        }
-                        HistoricalInputUpdate::Ignored | HistoricalInputUpdate::Applied => {
-                            fetch.mark_completed(*ticker_info, *req_id)
-                        }
-                    }
-                }
-                if change.needs_rebuild() {
-                    indicators.mark_for_inputs(
-                        data,
-                        &[IndicatorInputSource::OpenInterest],
-                        IndicatorRebuildReason::InputFetch,
-                    );
-                    DataUpdateEffect::HistoricalChanged
-                } else {
-                    DataUpdateEffect::Unchanged
-                }
-            }
         }
     }
 }
 
-fn remap_indicator_outputs(
+pub(super) fn remap_indicator_outputs(
     data: &mut KlineData,
     indicators: &mut IndicatorState,
     index_change: KlineIndexChange,

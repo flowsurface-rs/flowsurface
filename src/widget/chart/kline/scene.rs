@@ -887,7 +887,7 @@ impl<'a> ChartCoordinates<'a> {
         target_unit: i64,
     ) -> Option<usize> {
         let series = self.series.get(series_index)?;
-        series.bar_index_at_or_before_unit(scene.x.axis, target_unit)
+        series.bar_index_at_or_before_unit(scene.x.axis, target_unit, self.ticker_store)
     }
 
     pub(super) fn panel_index_for_id(&self, panel_id: PanelId) -> Option<usize> {
@@ -945,9 +945,9 @@ impl<'a> ChartCoordinates<'a> {
         let from_latest = usize::try_from(x_axis.tick_from_unit(unit)?.as_u64()).ok()?;
         let series = self.series.first()?;
         let index = series
-            .point_count()
+            .point_count(self.ticker_store)
             .checked_sub(from_latest.checked_add(1)?)?;
-        series.time_at_index(index)
+        series.time_at_index(index, self.ticker_store)
     }
 
     pub(super) fn format_x_label(&self, x_axis: XAxis, unit: i64, step_units: i64) -> String {
@@ -1067,6 +1067,7 @@ impl Scene {
             series,
             windows: &self.bar_units,
             axis: self.x.axis,
+            ticker_store,
         }
         .for_each_point(self.x.min_unit, self.x.max_unit, ticker_store, f);
     }

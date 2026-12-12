@@ -7,12 +7,8 @@ use exchange::{TickerInfo, Timeframe, UnixMs};
 
 const MAX_DEFAULT_FETCH_BARS: u64 = 1_000;
 
-// Reserve 1 bar of headroom for fetcher end-rounding (+1 bar) so default fetches fit in one page.
 fn default_fetch_bars(exchange: Exchange) -> u64 {
-    exchange
-        .max_kline_fetch_bars()
-        .saturating_sub(1)
-        .min(MAX_DEFAULT_FETCH_BARS)
+    exchange.max_kline_fetch_bars().min(MAX_DEFAULT_FETCH_BARS)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,12 +77,20 @@ impl FetchPlanInput<'_> {
         };
 
         let mut batches = Vec::new();
-        for series in self.series.iter().filter(|series| series.is_empty()) {
+        let now_aligned = self.now.floor_to(timeframe);
+        for series in self
+            .series
+            .iter()
+            .filter(|series| series.is_empty(self.ticker_store))
+        {
             let span = default_span(series.ticker_info.exchange());
-            batches.push(FetchBatch {
-                range: FetchRange::Kline(self.now.saturating_sub(span), self.now),
-                tickers: vec![series.ticker_info],
-            });
+            let start = now_aligned.saturating_sub(span).floor_to(timeframe);
+            if start < now_aligned {
+                batches.push(FetchBatch {
+                    range: FetchRange::Kline(start, now_aligned),
+                    tickers: vec![series.ticker_info],
+                });
+            }
         }
 
         if let Some((window_min, window_max)) = visible_window(
@@ -94,6 +98,7 @@ impl FetchPlanInput<'_> {
             self.horizontal_offset,
             timeframe,
             self.visible_points,
+            self.ticker_store,
         ) {
             let indicator_warmup_start = if indicator_warmup_bars > 0 {
                 window_min
@@ -110,7 +115,7 @@ impl FetchPlanInput<'_> {
 
             let mut base_boundary_fetch_pending = false;
             for series in self.series {
-                let Some(series_min) = series.first_time() else {
+                let Some(series_min) = series.first_time(self.ticker_store) else {
                     continue;
                 };
 
@@ -124,11 +129,14 @@ impl FetchPlanInput<'_> {
 
                 if target_min < series_min {
                     let end = series_min.floor_to(timeframe);
-                    batches.push(FetchBatch {
-                        range: FetchRange::Kline(end.saturating_sub(fetch_span), end),
-                        tickers: vec![series.ticker_info],
-                    });
-                    base_boundary_fetch_pending |= fetching_base_history;
+                    let start = end.saturating_sub(fetch_span).floor_to(timeframe);
+                    if start < end {
+                        batches.push(FetchBatch {
+                            range: FetchRange::Kline(start, end),
+                            tickers: vec![series.ticker_info],
+                        });
+                        base_boundary_fetch_pending |= fetching_base_history;
+                    }
                 }
             }
 
@@ -137,22 +145,29 @@ impl FetchPlanInput<'_> {
                     .series
                     .iter()
                     .find(|series| series.ticker_info == self.base_ticker)
-                && let Some(series_earliest) = base_series.first_time()
-                && let Some(series_latest) = base_series.latest_time()
+                && let Some(series_earliest) = base_series.first_time(self.ticker_store)
+                && let Some(series_latest) = base_series.latest_time(self.ticker_store)
             {
                 let visible_span = window_max.as_u64().saturating_sub(window_min.as_u64());
                 let prefetch_earliest = window_min.saturating_sub(visible_span);
-                let check_earliest = warmup_start.min(prefetch_earliest).max(series_earliest);
-                let check_latest = window_max.saturating_add(dt).min(series_latest);
+                let check_start = warmup_start
+                    .min(prefetch_earliest)
+                    .max(series_earliest)
+                    .floor_to(timeframe);
+                let check_end = window_max
+                    .floor_to(timeframe)
+                    .offset_by_timeframe(timeframe, 1)
+                    .min(series_latest.floor_to(timeframe))
+                    .min(now_aligned);
 
-                if let Some((missing_earliest, missing_latest)) =
-                    base_series.missing_kline_range(check_earliest, check_latest, self.ticker_store)
-                {
+                for (from, to) in self.ticker_store.missing_kline_ranges(
+                    self.base_ticker,
+                    timeframe,
+                    check_start,
+                    check_end,
+                ) {
                     batches.push(FetchBatch {
-                        range: FetchRange::Kline(
-                            missing_earliest.saturating_sub(dt),
-                            missing_latest.saturating_add(dt),
-                        ),
+                        range: FetchRange::Kline(from, to),
                         tickers: vec![self.base_ticker],
                     });
                 }
@@ -166,7 +181,7 @@ impl FetchPlanInput<'_> {
                 else {
                     return batches;
                 };
-                let Some(kline_latest) = base_series.latest_time() else {
+                let Some(kline_latest) = base_series.latest_time(self.ticker_store) else {
                     return batches;
                 };
                 let visible_window = visible_window(
@@ -174,6 +189,7 @@ impl FetchPlanInput<'_> {
                     self.horizontal_offset,
                     timeframe,
                     self.visible_points,
+                    self.ticker_store,
                 );
                 let visible_earliest = visible_window.map(|(start, _)| start).unwrap_or(window_min);
                 let visible_span = visible_window
@@ -231,7 +247,7 @@ impl FetchPlanInput<'_> {
             .series
             .iter()
             .find(|series| series.ticker_info == target_ticker)?;
-        if target_series.is_empty() {
+        if target_series.is_empty(self.ticker_store) {
             return None;
         }
 
@@ -242,6 +258,7 @@ impl FetchPlanInput<'_> {
             self.horizontal_offset,
             timeframe,
             visible_points,
+            self.ticker_store,
         )
         .map(|(earliest, latest)| {
             let half_interval = dt / 2;
@@ -273,10 +290,11 @@ pub fn visible_window(
     horizontal_offset: f32,
     timeframe: Timeframe,
     visible_points: u64,
+    ticker_store: &TickerStore,
 ) -> Option<(UnixMs, UnixMs)> {
     let max_seen = series
         .iter()
-        .filter_map(|series| series.latest_time())
+        .filter_map(|series| series.latest_time(ticker_store))
         .max()?;
 
     let dt = timeframe.to_milliseconds().max(1);

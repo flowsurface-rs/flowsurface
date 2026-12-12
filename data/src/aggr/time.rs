@@ -18,18 +18,6 @@ pub struct TimeSeries<D: DataPoint> {
     pub tick_size: PriceStep,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OrderedChange {
-    Tail { from: UnixMs },
-    Rebuild,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct KlineInsertReport {
-    pub inserted_timestamps: Vec<UnixMs>,
-    pub ordered_change: OrderedChange,
-}
-
 pub(crate) struct TradeInsertReport {
     pub earliest_updated: UnixMs,
     pub previous_poc_prices: BTreeMap<UnixMs, Option<Price>>,

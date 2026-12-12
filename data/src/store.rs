@@ -1,7 +1,7 @@
 use crate::chart::kline::OpenInterestSeries;
 use exchange::{
-    Kline, TickerInfo, Timeframe, Trade, UnixMs, Volume, depth::Depth, unit::price::Price,
-    unit::qty::Qty,
+    Kline, PushFrequency, TickerInfo, Timeframe, Trade, UnixMs, Volume, adapter::StreamKind,
+    adapter::StreamTicksize, depth::Depth,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -9,28 +9,48 @@ use std::sync::Arc;
 
 const MAX_STORE_BYTES: usize = 256 << 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DomainMask(u8);
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CandleSource {
+    RestClosed,
+    LiveOrResampled,
+}
 
-impl DomainMask {
-    pub const KLINES: Self = Self(1 << 0);
-    pub const OPEN_INTEREST: Self = Self(1 << 1);
-    pub const TRADES: Self = Self(1 << 2);
-    pub const DEPTH: Self = Self(1 << 3);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DepthSubscription {
+    pub ticker_info: TickerInfo,
+    pub depth_aggr: StreamTicksize,
+    pub push_freq: PushFrequency,
+}
 
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+impl DepthSubscription {
+    pub fn from_stream(stream: &StreamKind) -> Option<Self> {
+        stream
+            .as_depth_stream()
+            .map(|(ticker_info, depth_aggr, push_freq)| Self {
+                ticker_info,
+                depth_aggr,
+                push_freq,
+            })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StoreChange {
-    pub ticker: TickerInfo,
-    pub domains: DomainMask,
+#[derive(Debug, Clone)]
+struct StoredDepth {
+    depth: Arc<Depth>,
+    seq: u64,
+    time: UnixMs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoredKline {
+    pub kline: Kline,
+    pub source: CandleSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CandleChange {
+    pub kline: Kline,
+    pub previous: Option<Kline>,
 }
 
 #[derive(Debug)]
@@ -44,24 +64,9 @@ pub enum KlineLookup {
 }
 
 #[derive(Debug)]
-pub enum OiLookup {
-    Hit(OpenInterestSeries),
-    Partial {
-        cached: OpenInterestSeries,
-        missing: Vec<(UnixMs, UnixMs)>,
-    },
-    Miss(UnixMs, UnixMs),
-}
-
-#[derive(Debug)]
-pub struct DirectPlan {
+pub struct KlineFetchPlan {
     pub lookup: KlineLookup,
     pub missing_live_1m: Vec<(UnixMs, UnixMs)>,
-}
-
-#[derive(Debug)]
-pub enum KlineFetchPlan {
-    Direct(DirectPlan),
 }
 
 /// Identity of the retained rows for one ticker.
@@ -180,19 +185,6 @@ fn trade_group_bytes(trades: &Vec<Trade>) -> usize {
     64 + trades.capacity() * std::mem::size_of::<Trade>()
 }
 
-#[derive(Debug, Clone)]
-pub struct DepthSnapshot {
-    pub depth: Arc<Depth>,
-    pub updated_at: UnixMs,
-    pub seq: u64,
-}
-
-impl DepthSnapshot {
-    fn approx_bytes(&self) -> usize {
-        (self.depth.bids.len() + self.depth.asks.len())
-            * (std::mem::size_of::<Price>() + std::mem::size_of::<Qty>())
-    }
-}
 
 pub struct KlineResampler {
     timeframe: Timeframe,
@@ -257,6 +249,31 @@ impl KlineResampler {
     }
 }
 
+fn missing_bucket_ranges(
+    times: impl Iterator<Item = UnixMs>,
+    timeframe: Timeframe,
+    from: UnixMs,
+    to: UnixMs,
+) -> Vec<(UnixMs, UnixMs)> {
+    if from >= to {
+        return Vec::new();
+    }
+
+    let mut missing = Vec::new();
+    let mut cursor = from;
+    for time in times {
+        let bucket = time.floor_to(timeframe);
+        if bucket > cursor {
+            missing.push((cursor, bucket));
+        }
+        cursor = cursor.max(bucket.offset_by_timeframe(timeframe, 1).min(to));
+    }
+    if cursor < to {
+        missing.push((cursor, to));
+    }
+    missing
+}
+
 fn add_volume(a: Volume, b: Volume) -> Volume {
     match (a, b) {
         (Volume::BuySell(b1, s1), Volume::BuySell(b2, s2)) => Volume::BuySell(b1 + b2, s1 + s2),
@@ -270,13 +287,26 @@ pub struct TickerStore {
     entries: FxHashMap<TickerInfo, TickerEntry>,
     pinned: FxHashSet<TickerInfo>,
     access_seq: u64,
+    oi_seq: u64,
+    depth_seq: u64,
     trades: StoredTrades,
+    next_series_generation: u64,
 }
 
 impl TickerStore {
     fn next_access(&mut self) -> u64 {
         self.access_seq = self.access_seq.wrapping_add(1);
         self.access_seq
+    }
+
+    fn next_depth_seq(&mut self) -> u64 {
+        self.depth_seq = self.depth_seq.wrapping_add(1);
+        self.depth_seq
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.next_series_generation = self.next_series_generation.wrapping_add(1);
+        self.next_series_generation
     }
 
     pub fn set_pinned(&mut self, tickers: impl IntoIterator<Item = TickerInfo>) {
@@ -293,19 +323,38 @@ impl TickerStore {
         &self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
-    ) -> Option<&BTreeMap<UnixMs, Kline>> {
-        let entry = self.entries.get(&ticker_info)?;
-        match &entry.klines {
-            TickerKlines::Direct(by_tf) => by_tf.get(&timeframe).map(|s| &s.bars),
-        }
+    ) -> Option<&BTreeMap<UnixMs, StoredKline>> {
+        self.entries
+            .get(&ticker_info)?
+            .klines
+            .get(&timeframe)
+            .map(|s| &s.bars)
+    }
+
+    pub fn kline_time_index(&self, ticker_info: TickerInfo, timeframe: Timeframe) -> &[UnixMs] {
+        self.entries
+            .get(&ticker_info)
+            .and_then(|entry| entry.klines.get(&timeframe))
+            .map_or(&[], |s| s.time_index.as_slice())
+    }
+
+    pub(crate) fn kline_index_snapshot(
+        &self,
+        ticker_info: TickerInfo,
+        timeframe: Timeframe,
+    ) -> Option<KlineIndexSnapshot> {
+        let series = self.entries.get(&ticker_info)?.klines.get(&timeframe)?;
+        Some(KlineIndexSnapshot {
+            generation: series.generation,
+            revision: series.rev,
+            times: Arc::clone(&series.time_index),
+        })
     }
 
     pub fn kline_rev(&self, ticker_info: TickerInfo, timeframe: Timeframe) -> u64 {
         self.entries
             .get(&ticker_info)
-            .and_then(|entry| match &entry.klines {
-                TickerKlines::Direct(by_tf) => by_tf.get(&timeframe).map(|s| s.rev),
-            })
+            .and_then(|entry| entry.klines.get(&timeframe).map(|s| s.rev))
             .unwrap_or(0)
     }
 
@@ -342,19 +391,6 @@ impl TickerStore {
             .map(|(_, &value)| value)
     }
 
-    pub fn depth_seq(&self, ticker_info: TickerInfo) -> u64 {
-        self.entries
-            .get(&ticker_info)
-            .and_then(|entry| entry.depth.as_ref().map(|d| d.seq))
-            .unwrap_or(0)
-    }
-
-    pub fn depth(&self, ticker_info: TickerInfo) -> Option<&DepthSnapshot> {
-        self.entries
-            .get(&ticker_info)
-            .and_then(|entry| entry.depth.as_ref())
-    }
-
     pub fn lookup_klines(
         &self,
         ticker_info: TickerInfo,
@@ -362,42 +398,74 @@ impl TickerStore {
         from: UnixMs,
         to: UnixMs,
     ) -> KlineLookup {
-        if from >= to {
+        let start = from.floor_to(timeframe);
+        let end = to.floor_to(timeframe);
+        if start >= end {
             return KlineLookup::Hit(Vec::new());
         }
 
         let Some(entry) = self.entries.get(&ticker_info) else {
-            return KlineLookup::Miss(from, to);
+            return KlineLookup::Miss(start, end);
         };
 
-        match &entry.klines {
-            TickerKlines::Direct(by_timeframe) => by_timeframe
-                .get(&timeframe)
-                .map_or(KlineLookup::Miss(from, to), |series| {
-                    series.lookup(from, to)
-                }),
-        }
+        entry
+            .klines
+            .get(&timeframe)
+            .map_or(KlineLookup::Miss(start, end), |series| {
+                series.lookup(timeframe, start, end)
+            })
     }
 
-    pub fn lookup_oi(
+    pub fn missing_kline_ranges(
         &self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
         from: UnixMs,
         to: UnixMs,
-    ) -> OiLookup {
-        if from >= to {
-            return OiLookup::Hit(OpenInterestSeries::default());
+    ) -> Vec<(UnixMs, UnixMs)> {
+        let start = from.floor_to(timeframe);
+        let end = to.floor_to(timeframe);
+        if start >= end {
+            return Vec::new();
         }
 
         let Some(entry) = self.entries.get(&ticker_info) else {
-            return OiLookup::Miss(from, to);
+            return vec![(start, end)];
         };
 
-        entry
-            .oi
-            .get(&timeframe)
-            .map_or(OiLookup::Miss(from, to), |series| series.lookup(from, to))
+        entry.klines.get(&timeframe).map_or_else(
+            || vec![(start, end)],
+            |series| series.missing_ranges(timeframe, start, end),
+        )
+    }
+
+    pub fn missing_oi_ranges(
+        &self,
+        ticker_info: TickerInfo,
+        timeframe: Timeframe,
+        from: UnixMs,
+        to: UnixMs,
+    ) -> Vec<(UnixMs, UnixMs)> {
+        if from >= to {
+            return Vec::new();
+        }
+
+        let Some(series) = self
+            .entries
+            .get(&ticker_info)
+            .and_then(|entry| entry.oi.get(&timeframe))
+        else {
+            return vec![(from, to)];
+        };
+        missing_bucket_ranges(
+            series
+                .values
+                .range(from.floor_to(timeframe)..to)
+                .map(|(time, _)| *time),
+            timeframe,
+            from,
+            to,
+        )
     }
 
     fn missing_live_1m_tail(
@@ -416,11 +484,26 @@ impl TickerStore {
             return Vec::new();
         }
 
-        match self.lookup_klines(ticker_info, Timeframe::M1, bucket_start, now_1m) {
-            KlineLookup::Hit(_) => Vec::new(),
-            KlineLookup::Partial { missing, .. } => missing,
-            KlineLookup::Miss(f, t) => vec![(f, t)],
+        self.missing_kline_ranges(ticker_info, Timeframe::M1, bucket_start, now_1m)
+    }
+
+    pub fn incomplete_closed_kline_range(
+        &self,
+        ticker_info: TickerInfo,
+        timeframe: Timeframe,
+        now: UnixMs,
+    ) -> Option<(UnixMs, UnixMs)> {
+        let current_bucket = now.floor_to(timeframe);
+        let bars = self.kline_bars(ticker_info, timeframe)?;
+        let (&start, bar) = bars.range(..current_bucket).next_back()?;
+        if bar.source == CandleSource::RestClosed {
+            return None;
         }
+        let end = start.offset_by_timeframe(timeframe, 1);
+        (!self
+            .missing_kline_ranges(ticker_info, Timeframe::M1, start, end)
+            .is_empty())
+        .then_some((start, end))
     }
 
     pub fn plan_kline_fetch(
@@ -432,16 +515,16 @@ impl TickerStore {
         now_1m: UnixMs,
     ) -> KlineFetchPlan {
         if from >= to {
-            return KlineFetchPlan::Direct(DirectPlan {
+            return KlineFetchPlan {
                 lookup: KlineLookup::Hit(Vec::new()),
                 missing_live_1m: Vec::new(),
-            });
+            };
         }
 
-        KlineFetchPlan::Direct(DirectPlan {
+        KlineFetchPlan {
             lookup: self.lookup_klines(ticker_info, timeframe, from, to),
             missing_live_1m: self.missing_live_1m_tail(ticker_info, timeframe, to, now_1m),
-        })
+        }
     }
 
     pub fn insert_kline_batch(
@@ -455,17 +538,15 @@ impl TickerStore {
         }
 
         let seq = self.next_access();
+        let next_gen = self.next_generation();
         let entry = self.entries.entry(ticker_info).or_default();
         entry.last_accessed = seq;
 
-        match &mut entry.klines {
-            TickerKlines::Direct(by_timeframe) => {
-                by_timeframe
-                    .entry(timeframe)
-                    .or_default()
-                    .insert_batch(timeframe, klines);
-            }
-        }
+        entry
+            .klines
+            .entry(timeframe)
+            .or_insert_with(|| DirectKlineSeries::new(next_gen))
+            .insert_batch(klines, CandleSource::RestClosed);
 
         self.evict_lru(Some(ticker_info));
     }
@@ -484,11 +565,11 @@ impl TickerStore {
         let entry = self.entries.entry(ticker_info).or_default();
         entry.last_accessed = seq;
 
-        entry
-            .oi
-            .entry(timeframe)
-            .or_default()
-            .insert_batch(timeframe, series);
+        let oi = entry.oi.entry(timeframe).or_default();
+        if oi.insert_batch(series) {
+            self.oi_seq = self.oi_seq.wrapping_add(1).max(1);
+            oi.rev = self.oi_seq;
+        }
 
         self.evict_lru(Some(ticker_info));
     }
@@ -578,32 +659,82 @@ impl TickerStore {
         self.evict_lru(Some(ticker));
     }
 
-    pub fn set_depth(
+    pub fn insert_depth(
+        &mut self,
+        subscription: DepthSubscription,
+        depth: Arc<Depth>,
+        update_t: UnixMs,
+    ) -> Option<u64> {
+        let seq = self.next_access();
+        let depth_seq = self.next_depth_seq();
+        let entry = self.entries.entry(subscription.ticker_info).or_default();
+        entry.last_accessed = seq;
+        let key = (subscription.depth_aggr, subscription.push_freq);
+        if let Some(existing) = entry.depths.get(&key)
+            && update_t < existing.time
+        {
+            return None;
+        }
+        // The store-wide depth sequence is the cursor: recreating an evicted
+        // entry can never reuse a sequence a retained pane already applied.
+        entry.depths.insert(
+            key,
+            StoredDepth {
+                depth,
+                seq: depth_seq,
+                time: update_t,
+            },
+        );
+        self.evict_lru(Some(subscription.ticker_info));
+        Some(depth_seq)
+    }
+
+    pub fn depth(&self, subscription: DepthSubscription) -> Option<(Arc<Depth>, u64, UnixMs)> {
+        let stored = self
+            .entries
+            .get(&subscription.ticker_info)?
+            .depths
+            .get(&(subscription.depth_aggr, subscription.push_freq))?;
+        Some((Arc::clone(&stored.depth), stored.seq, stored.time))
+    }
+
+    pub fn insert_1m_backfill(
         &mut self,
         ticker_info: TickerInfo,
-        updated_at: UnixMs,
-        depth: Arc<Depth>,
-    ) -> u64 {
+        bars: &[Kline],
+        active_higher_tfs: &FxHashSet<Timeframe>,
+        now: UnixMs,
+    ) -> FxHashMap<Timeframe, Vec<CandleChange>> {
+        let mut changes: FxHashMap<Timeframe, Vec<CandleChange>> = FxHashMap::default();
+        if bars.is_empty() {
+            return changes;
+        }
+
         let seq = self.next_access();
+        let next_gen = self.next_generation();
         let entry = self.entries.entry(ticker_info).or_default();
         entry.last_accessed = seq;
 
-        let next_seq = entry.depth.as_ref().map_or(1, |d| d.seq.wrapping_add(1));
-        entry.depth = Some(DepthSnapshot {
-            depth,
-            updated_at,
-            seq: next_seq,
-        });
+        let accepted_m1 = entry
+            .klines
+            .entry(Timeframe::M1)
+            .or_insert_with(|| DirectKlineSeries::new(next_gen))
+            .insert_batch(bars, CandleSource::RestClosed);
+
+        if !accepted_m1.is_empty() {
+            let accepted_times: Vec<UnixMs> = accepted_m1.iter().map(|c| c.kline.time).collect();
+            changes.insert(Timeframe::M1, accepted_m1);
+            self.sync_higher_timeframes_from_1m(
+                ticker_info,
+                &accepted_times,
+                active_higher_tfs,
+                now,
+                &mut changes,
+            );
+        }
 
         self.evict_lru(Some(ticker_info));
-        next_seq
-    }
-
-    pub fn insert_tail_1m(&mut self, ticker_info: TickerInfo, bars: &[Kline]) {
-        self.insert_kline_batch(ticker_info, Timeframe::M1, bars);
-        if let Some(&last) = bars.last() {
-            self.sync_higher_timeframes_from_1m(ticker_info, last.time);
-        }
+        changes
     }
 
     pub fn upsert_live_kline(
@@ -611,45 +742,94 @@ impl TickerStore {
         ticker_info: TickerInfo,
         timeframe: Timeframe,
         kline: Kline,
-    ) {
+        active_higher_tfs: &FxHashSet<Timeframe>,
+        now: UnixMs,
+    ) -> FxHashMap<Timeframe, Vec<CandleChange>> {
+        let mut changes: FxHashMap<Timeframe, Vec<CandleChange>> = FxHashMap::default();
         let seq = self.next_access();
+        let next_gen = self.next_generation();
         let entry = self.entries.entry(ticker_info).or_default();
         entry.last_accessed = seq;
 
-        match &mut entry.klines {
-            TickerKlines::Direct(by_timeframe) => {
-                by_timeframe
-                    .entry(timeframe)
-                    .or_default()
-                    .upsert_live(timeframe, kline);
+        let change = entry
+            .klines
+            .entry(timeframe)
+            .or_insert_with(|| DirectKlineSeries::new(next_gen))
+            .write_kline(kline, CandleSource::LiveOrResampled);
+
+        if let Some(change) = change {
+            changes.entry(timeframe).or_default().push(change);
+            if timeframe == Timeframe::M1 {
+                self.sync_higher_timeframes_from_1m(
+                    ticker_info,
+                    &[kline.time],
+                    active_higher_tfs,
+                    now,
+                    &mut changes,
+                );
             }
         }
 
-        if timeframe == Timeframe::M1 {
-            self.sync_higher_timeframes_from_1m(ticker_info, kline.time);
-        }
+        self.evict_lru(Some(ticker_info));
+        changes
     }
 
-    fn sync_higher_timeframes_from_1m(&mut self, ticker_info: TickerInfo, live_time: UnixMs) {
-        let higher_tfs: Vec<Timeframe> = match self.entries.get(&ticker_info) {
-            Some(entry) => match &entry.klines {
-                TickerKlines::Direct(by_tf) => by_tf
-                    .keys()
-                    .copied()
-                    .filter(|&tf| tf != Timeframe::M1)
-                    .collect(),
-            },
-            None => return,
-        };
+    fn sync_higher_timeframes_from_1m(
+        &mut self,
+        ticker_info: TickerInfo,
+        accepted_1m_times: &[UnixMs],
+        active_higher_tfs: &FxHashSet<Timeframe>,
+        now: UnixMs,
+        changes: &mut FxHashMap<Timeframe, Vec<CandleChange>>,
+    ) {
+        let mut higher_tfs: FxHashSet<Timeframe> = active_higher_tfs
+            .iter()
+            .copied()
+            .filter(|&tf| tf != Timeframe::M1)
+            .collect();
+
+        if let Some(entry) = self.entries.get(&ticker_info) {
+            for &tf in entry.klines.keys() {
+                if tf != Timeframe::M1 {
+                    higher_tfs.insert(tf);
+                }
+            }
+        }
 
         for tf in higher_tfs {
-            if let Some(resampled) = self.resampled_live_kline(ticker_info, tf, live_time)
-                && let Some(entry) = self.entries.get_mut(&ticker_info)
-            {
-                match &mut entry.klines {
-                    TickerKlines::Direct(by_tf) => {
-                        if let Some(series) = by_tf.get_mut(&tf) {
-                            series.upsert_live(tf, resampled);
+            let current_bucket = now.floor_to(tf);
+            let buckets: std::collections::BTreeSet<UnixMs> =
+                accepted_1m_times.iter().map(|t| t.floor_to(tf)).collect();
+
+            for bucket in buckets {
+                let existing_source = self.entries.get(&ticker_info).and_then(|entry| {
+                    entry
+                        .klines
+                        .get(&tf)
+                        .and_then(|s| s.bars.get(&bucket))
+                        .map(|s| s.source)
+                });
+
+                let should_resample = match existing_source {
+                    Some(CandleSource::RestClosed) => false,
+                    Some(CandleSource::LiveOrResampled) => true,
+                    None => active_higher_tfs.contains(&tf) && bucket == current_bucket,
+                };
+
+                if !should_resample {
+                    continue;
+                }
+
+                if let Some(resampled) = self.resampled_live_kline(ticker_info, tf, bucket) {
+                    let next_gen = self.next_generation();
+                    if let Some(entry) = self.entries.get_mut(&ticker_info) {
+                        let change = entry
+                            .klines
+                            .entry(tf)
+                            .or_insert_with(|| DirectKlineSeries::new(next_gen))
+                            .write_kline(resampled, CandleSource::LiveOrResampled);
+                        if let Some(change) = change {
+                            changes.entry(tf).or_default().push(change);
                         }
                     }
                 }
@@ -657,23 +837,20 @@ impl TickerStore {
         }
     }
 
-    pub fn resampled_live_kline(
+    fn resampled_live_kline(
         &self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
-        live_time: UnixMs,
+        bucket: UnixMs,
     ) -> Option<Kline> {
         let entry = self.entries.get(&ticker_info)?;
-        let series_1m = match &entry.klines {
-            TickerKlines::Direct(by_timeframe) => by_timeframe.get(&Timeframe::M1)?,
-        };
+        let series_1m = entry.klines.get(&Timeframe::M1)?;
 
-        let bucket = live_time.floor_to(timeframe);
         let bucket_end = bucket.offset_by_timeframe(timeframe, 1);
 
         let mut resampler = KlineResampler::new(timeframe, bucket, bucket);
-        for (_, &bar) in series_1m.bars.range(bucket..bucket_end) {
-            resampler.push(bar);
+        for (_, stored) in series_1m.bars.range(bucket..bucket_end) {
+            resampler.push(stored.kline);
         }
 
         resampler.finish().into_iter().next()
@@ -704,39 +881,34 @@ impl TickerStore {
 
 #[derive(Debug, Default)]
 struct TickerEntry {
-    klines: TickerKlines,
+    klines: FxHashMap<Timeframe, DirectKlineSeries>,
     oi: FxHashMap<Timeframe, DirectOiSeries>,
-    depth: Option<DepthSnapshot>,
+    depths: FxHashMap<(StreamTicksize, PushFrequency), StoredDepth>,
     last_accessed: u64,
 }
 
 impl TickerEntry {
     fn approx_bytes(&self) -> usize {
-        let kline_bytes = match &self.klines {
-            TickerKlines::Direct(by_timeframe) => by_timeframe
-                .values()
-                .map(|s| s.bars.len() * std::mem::size_of::<Kline>())
-                .sum::<usize>(),
-        };
+        let kline_bytes: usize = self
+            .klines
+            .values()
+            .map(|s| s.bars.len() * std::mem::size_of::<StoredKline>())
+            .sum();
         let oi_bytes: usize = self
             .oi
             .values()
             .map(|s| s.values.len() * (std::mem::size_of::<UnixMs>() + std::mem::size_of::<f64>()))
             .sum();
-        let depth_bytes = self.depth.as_ref().map_or(0, DepthSnapshot::approx_bytes);
+        let depth_bytes: usize = self
+            .depths
+            .values()
+            .map(|stored| {
+                (stored.depth.bids.len() + stored.depth.asks.len())
+                    * std::mem::size_of::<(exchange::unit::Price, exchange::unit::qty::Qty)>()
+            })
+            .sum();
 
         kline_bytes + oi_bytes + depth_bytes
-    }
-}
-
-#[derive(Debug)]
-enum TickerKlines {
-    Direct(FxHashMap<Timeframe, DirectKlineSeries>),
-}
-
-impl Default for TickerKlines {
-    fn default() -> Self {
-        Self::Direct(FxHashMap::default())
     }
 }
 
@@ -746,10 +918,6 @@ struct CoveredRanges {
 }
 
 impl CoveredRanges {
-    fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
-    }
-
     fn add(&mut self, start: UnixMs, end: UnixMs, timeframe: Timeframe) {
         self.ranges.push((start, end));
         self.ranges.sort_by_key(|&(s, _)| s);
@@ -795,113 +963,204 @@ impl CoveredRanges {
     }
 }
 
-#[derive(Debug, Default)]
+pub(crate) struct KlineIndexSnapshot {
+    pub generation: u64,
+    pub revision: u64,
+    pub times: Arc<Vec<UnixMs>>,
+}
+
+#[derive(Debug)]
 struct DirectKlineSeries {
-    bars: BTreeMap<UnixMs, Kline>,
-    covered: CoveredRanges,
+    bars: BTreeMap<UnixMs, StoredKline>,
+    time_index: Arc<Vec<UnixMs>>,
+    generation: u64,
     rev: u64,
 }
 
 impl DirectKlineSeries {
-    fn lookup(&self, from: UnixMs, to: UnixMs) -> KlineLookup {
-        if from >= to {
+    fn new(generation: u64) -> Self {
+        Self {
+            bars: BTreeMap::new(),
+            time_index: Arc::new(Vec::new()),
+            generation,
+            rev: 0,
+        }
+    }
+
+    fn insert_time_index_key(&mut self, time: UnixMs) {
+        if self.time_index.last().is_none_or(|&last| time > last) {
+            Arc::make_mut(&mut self.time_index).push(time);
+            return;
+        }
+        if let Err(pos) = self.time_index.binary_search(&time) {
+            Arc::make_mut(&mut self.time_index).insert(pos, time);
+        }
+    }
+
+    fn insert_time_index_keys(&mut self, mut new_times: Vec<UnixMs>) {
+        if new_times.is_empty() {
+            return;
+        }
+        new_times.sort_unstable();
+        new_times.dedup();
+
+        if self
+            .time_index
+            .last()
+            .is_none_or(|&last| new_times[0] > last)
+        {
+            Arc::make_mut(&mut self.time_index).extend(new_times);
+            return;
+        }
+
+        let existing = &self.time_index;
+        let mut merged = Vec::with_capacity(existing.len().saturating_add(new_times.len()));
+        let (mut i, mut j) = (0, 0);
+        while i < existing.len() && j < new_times.len() {
+            match existing[i].cmp(&new_times[j]) {
+                std::cmp::Ordering::Less => {
+                    merged.push(existing[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push(new_times[j]);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(existing[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        merged.extend_from_slice(&existing[i..]);
+        merged.extend_from_slice(&new_times[j..]);
+        self.time_index = Arc::new(merged);
+    }
+    fn missing_ranges(
+        &self,
+        timeframe: Timeframe,
+        start: UnixMs,
+        end: UnixMs,
+    ) -> Vec<(UnixMs, UnixMs)> {
+        if start >= end {
+            return Vec::new();
+        }
+
+        let mut missing = Vec::new();
+        let mut cursor = start;
+        for (&time, _) in self.bars.range(start..end) {
+            let aligned = time.floor_to(timeframe);
+            if aligned > cursor {
+                missing.push((cursor, aligned));
+            }
+            let next = aligned.offset_by_timeframe(timeframe, 1).min(end);
+            if next > cursor {
+                cursor = next;
+            }
+        }
+        if cursor < end {
+            missing.push((cursor, end));
+        }
+        missing
+    }
+
+    fn lookup(&self, timeframe: Timeframe, start: UnixMs, end: UnixMs) -> KlineLookup {
+        if start >= end {
             return KlineLookup::Hit(Vec::new());
         }
 
-        if self.covered.is_empty() {
-            return KlineLookup::Miss(from, to);
-        }
-
-        let missing = self.covered.missing(from, to);
+        let missing = self.missing_ranges(timeframe, start, end);
         let cached: Vec<Kline> = self
             .bars
-            .range(from..=to)
-            .map(|(_, kline)| *kline)
+            .range(start..end)
+            .map(|(_, stored)| stored.kline)
             .collect();
 
         match (cached.is_empty(), missing.is_empty()) {
             (_, true) => KlineLookup::Hit(cached),
-            (true, false) => KlineLookup::Miss(from, to),
+            (true, false) => KlineLookup::Miss(start, end),
             (false, false) => KlineLookup::Partial { cached, missing },
         }
     }
 
-    fn insert_batch(&mut self, timeframe: Timeframe, klines: &[Kline]) {
-        let mut min_time: Option<UnixMs> = None;
-        let mut max_time: Option<UnixMs> = None;
-
-        for &kline in klines {
-            min_time = Some(min_time.map_or(kline.time, |m| m.min(kline.time)));
-            max_time = Some(max_time.map_or(kline.time, |m| m.max(kline.time)));
-
-            match self.bars.entry(kline.time) {
-                Entry::Vacant(entry) => {
-                    entry.insert(kline);
-                }
-                Entry::Occupied(mut entry) => {
-                    if kline.volume.total() > entry.get().volume.total() {
-                        *entry.get_mut() = kline;
-                    }
-                }
+    fn should_replace_kline(incoming: Kline, source: CandleSource, existing: StoredKline) -> bool {
+        match (source, existing.source) {
+            (CandleSource::RestClosed, CandleSource::LiveOrResampled) => true,
+            (CandleSource::LiveOrResampled, CandleSource::RestClosed) => false,
+            (CandleSource::RestClosed, CandleSource::RestClosed) => {
+                incoming.volume.total() > existing.kline.volume.total()
             }
-        }
-
-        if let (Some(start), Some(end)) = (min_time, max_time) {
-            self.covered.add(start, end, timeframe);
-            self.rev = self.rev.wrapping_add(1);
+            (CandleSource::LiveOrResampled, CandleSource::LiveOrResampled) => {
+                incoming != existing.kline
+            }
         }
     }
 
-    fn upsert_live(&mut self, timeframe: Timeframe, kline: Kline) {
-        self.bars.insert(kline.time, kline);
-        self.covered.add(kline.time, kline.time, timeframe);
+    fn merge_kline(&mut self, kline: Kline, source: CandleSource) -> Option<CandleChange> {
+        let incoming = StoredKline { kline, source };
+        let previous = match self.bars.entry(kline.time) {
+            Entry::Vacant(entry) => {
+                entry.insert(incoming);
+                None
+            }
+            Entry::Occupied(mut entry) => {
+                let existing = *entry.get();
+                if !Self::should_replace_kline(kline, source, existing) {
+                    return None;
+                }
+
+                entry.insert(incoming);
+                Some(existing.kline)
+            }
+        };
+
+        if previous == Some(kline) {
+            return None;
+        }
         self.rev = self.rev.wrapping_add(1);
+        Some(CandleChange { kline, previous })
+    }
+
+    fn write_kline(&mut self, kline: Kline, source: CandleSource) -> Option<CandleChange> {
+        let change = self.merge_kline(kline, source)?;
+        if change.previous.is_none() {
+            self.insert_time_index_key(kline.time);
+        }
+        Some(change)
+    }
+
+    fn insert_batch(&mut self, klines: &[Kline], source: CandleSource) -> Vec<CandleChange> {
+        let mut changes = Vec::new();
+        let mut new_times = Vec::new();
+        for &kline in klines {
+            if let Some(change) = self.merge_kline(kline, source) {
+                if change.previous.is_none() {
+                    new_times.push(kline.time);
+                }
+                changes.push(change);
+            }
+        }
+        self.insert_time_index_keys(new_times);
+        changes
     }
 }
 
 #[derive(Debug, Default)]
 struct DirectOiSeries {
     values: BTreeMap<UnixMs, f64>,
-    covered: CoveredRanges,
     rev: u64,
 }
 
 impl DirectOiSeries {
-    fn lookup(&self, from: UnixMs, to: UnixMs) -> OiLookup {
-        if from >= to {
-            return OiLookup::Hit(OpenInterestSeries::default());
-        }
-
-        if self.covered.is_empty() {
-            return OiLookup::Miss(from, to);
-        }
-
-        let missing = self.covered.missing(from, to);
-        let cached =
-            OpenInterestSeries::from_points(self.values.range(from..=to).map(|(&t, &v)| (t, v)));
-
-        match (cached.is_empty(), missing.is_empty()) {
-            (_, true) => OiLookup::Hit(cached),
-            (true, false) => OiLookup::Miss(from, to),
-            (false, false) => OiLookup::Partial { cached, missing },
-        }
-    }
-
-    fn insert_batch(&mut self, timeframe: Timeframe, series: &OpenInterestSeries) {
-        let mut min_time: Option<UnixMs> = None;
-        let mut max_time: Option<UnixMs> = None;
-
+    fn insert_batch(&mut self, series: &OpenInterestSeries) -> bool {
+        let mut changed = false;
         for (&time, &value) in &series.values {
-            if value.is_finite() {
-                min_time = Some(min_time.map_or(time, |m| m.min(time)));
-                max_time = Some(max_time.map_or(time, |m| m.max(time)));
-                self.values.insert(time, value);
+            if value.is_finite() && self.values.insert(time, value) != Some(value) {
+                changed = true;
             }
         }
 
-        if let (Some(start), Some(end)) = (min_time, max_time) {
-            self.covered.add(start, end, timeframe);
-            self.rev = self.rev.wrapping_add(1);
-        }
+        changed
     }
 }

@@ -1,4 +1,3 @@
-use super::fetch::FetchCoordinator;
 use super::profile::{ProfilePlan, ProfileState, ProfileTradeUpdate, TpoEditCommand};
 use super::updates::{DataUpdate, DataUpdateEffect};
 use crate::widget::chart::kline::studies::{
@@ -65,6 +64,20 @@ impl Default for StudyState {
 }
 
 impl StudyState {
+    pub(super) fn sync_kline_profiles(
+        &mut self,
+        basis: Basis,
+        data: &KlineData,
+        timeframe: Timeframe,
+        ticker_store: &data::TickerStore,
+    ) -> bool {
+        let plan = self.profile_plan(basis, data);
+        plan.kline_source_timeframe == Some(timeframe)
+            && self
+                .profiles
+                .sync_kline_profiles(&plan, basis, data, timeframe, ticker_store)
+    }
+
     fn active_big_trades_threshold(&self) -> Option<u64> {
         self.active()
             .filter(|study| study.visible())
@@ -72,16 +85,22 @@ impl StudyState {
             .map(|config| config.threshold)
     }
 
+    pub(super) fn profile_kline_timeframe(
+        &self,
+        basis: Basis,
+        data: &KlineData,
+    ) -> Option<Timeframe> {
+        self.profile_plan(basis, data).kline_source_timeframe
+    }
+
     pub(super) fn configure_caches(
         &mut self,
         basis: Basis,
         data: &mut KlineData,
-        fetch: &mut FetchCoordinator,
         ticker_store: &data::TickerStore,
     ) {
         let plan = self.profile_plan(basis, data);
         if plan.kline_source_timeframe.is_none() {
-            fetch.clear_pending_profile_requests();
             self.profiles.clear_kline_source();
         }
         self.profiles
@@ -159,7 +178,6 @@ impl StudyState {
         data: &KlineData,
         window: Option<(UnixMs, UnixMs)>,
         now: UnixMs,
-        fetch: &mut FetchCoordinator,
         batches: &mut Vec<FetchBatch>,
         ticker_store: &data::TickerStore,
     ) -> Vec<(FetchRange, Vec<TickerInfo>)> {
@@ -176,7 +194,7 @@ impl StudyState {
                 .filter(|span| *span > 0)
                 .unwrap_or(Timeframe::D1.to_milliseconds());
 
-            let source_changed = self.profiles.configure_source_retention(
+            let _source_changed = self.profiles.configure_source_retention(
                 &windows,
                 visible_span,
                 now,
@@ -188,10 +206,6 @@ impl StudyState {
                     .filter(|_| basis == Basis::Time(source_timeframe)),
                 ticker_store,
             );
-
-            if source_changed {
-                fetch.clear_pending_profile_requests();
-            }
 
             if matches!(basis, Basis::Time(timeframe) if timeframe == source_timeframe) {
                 if let Some((retained_start, retained_end)) =
@@ -206,13 +220,15 @@ impl StudyState {
                             .floor_to(source_timeframe)
                             .min(latest);
                         if start < end {
-                            let missing = data.base_series().map_or_else(
-                                || vec![(start, end)],
-                                |series| series.missing_kline_ranges(start, end),
+                            let missing = ticker_store.missing_kline_ranges(
+                                base_ticker,
+                                source_timeframe,
+                                start,
+                                end,
                             );
                             for (from, to) in missing {
                                 batches.push(FetchBatch {
-                                    range: FetchRange::Kline(from, to.saturating_sub(1)),
+                                    range: FetchRange::Kline(from, to),
                                     tickers: vec![base_ticker],
                                 });
                             }
@@ -244,32 +260,14 @@ impl StudyState {
         &mut self,
         basis: Basis,
         data: &KlineData,
-        fetch: &mut FetchCoordinator,
-        req_id: Option<uuid::Uuid>,
         timeframe: Timeframe,
         ticker_info: TickerInfo,
         klines: &[exchange::Kline],
-        is_batches_done: bool,
-        has_data: bool,
     ) -> bool {
-        if !self.accepts_kline_source(basis, data, timeframe, ticker_info)
-            || req_id.is_some_and(|req_id| !fetch.accepts_data(req_id))
-        {
+        if !self.accepts_kline_source(basis, data, timeframe, ticker_info) {
             return false;
         }
         self.profiles.insert_profile_kline_bars(timeframe, klines);
-        if is_batches_done
-            && let Some(req_id) = req_id
-            && let Some(FetchRange::ProfileKline {
-                timeframe,
-                from,
-                to,
-            }) = fetch.mark_profile_completed(ticker_info, req_id)
-            && !has_data
-        {
-            self.profiles
-                .insert_profile_empty_range(timeframe, from, to);
-        }
         true
     }
 
@@ -397,10 +395,10 @@ impl StudyState {
             DataUpdate::LiveKline {
                 timeframe,
                 ticker_info,
-                kline,
+                change,
             } if **ticker_info == base_ticker => {
                 self.profiles
-                    .apply_chart_kline_bars(*timeframe, std::slice::from_ref(*kline));
+                    .apply_chart_kline_bars(*timeframe, std::slice::from_ref(&change.kline));
             }
             DataUpdate::LiveTrades {
                 ticker_info,

@@ -522,6 +522,7 @@ impl MarkRenderer<'_> {
             series: self.indicators.series,
             windows: &scene.bar_units,
             axis: scene.x.axis,
+            ticker_store: self.ticker_store,
         }
         .unit_at_index(series_index, point_index)
     }
@@ -920,7 +921,7 @@ impl MarkRenderer<'_> {
             return;
         };
 
-        let point_count = series.point_count();
+        let point_count = series.point_count(self.ticker_store);
         let visible_range = units.index_range(scene.x.min_unit, scene.x.max_unit);
         let (visible_start, visible_end) = (visible_range.start, visible_range.end);
         let visible_start = units
@@ -1112,13 +1113,13 @@ impl MarkRenderer<'_> {
             return;
         };
         let start = series
-            .bar_index_at_or_before_unit(scene.x.axis, scene.x.min_unit)
+            .bar_index_at_or_before_unit(scene.x.axis, scene.x.min_unit, self.ticker_store)
             .unwrap_or(0);
         let end = series
-            .bar_index_at_or_before_unit(scene.x.axis, scene.x.max_unit)
+            .bar_index_at_or_before_unit(scene.x.axis, scene.x.max_unit, self.ticker_store)
             .map_or(0, |index| index.saturating_add(1))
             .saturating_add(1)
-            .min(series.point_count());
+            .min(series.point_count(self.ticker_store));
         let source_index_to_unit =
             |source_index: usize| self.bar_unit_at_series_index(0, source_index);
         for segment in self
@@ -1239,7 +1240,7 @@ impl MarkRenderer<'_> {
         let mut points = BTreeMap::<i64, (Option<f64>, Option<f64>, Option<bool>)>::new();
         let style_channel = fill.style_by.as_deref();
         let end = series
-            .point_count()
+            .point_count(self.ticker_store)
             .saturating_sub(units.start_index())
             .min(units.values().len());
         for (source_index, &unit) in units.values().iter().enumerate().take(end) {

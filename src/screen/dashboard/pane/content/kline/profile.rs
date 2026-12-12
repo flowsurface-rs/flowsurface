@@ -163,6 +163,32 @@ struct RecurringProfileSource {
 }
 
 impl ProfileState {
+    pub(super) fn sync_kline_profiles(
+        &mut self,
+        plan: &ProfilePlan,
+        basis: Basis,
+        data: &KlineData,
+        timeframe: Timeframe,
+        ticker_store: &data::TickerStore,
+    ) -> bool {
+        if plan.uses_external_kline_source(basis)
+            && !self
+                .source
+                .sync_bars(ticker_store, data.base_ticker(), timeframe)
+        {
+            return false;
+        }
+        self.clear_recurring_profiles();
+        self.configure_recurring_profiles(plan, basis, data, ticker_store);
+        if plan
+            .tpo_study
+            .is_some_and(|study| study.source() == StudyDataSource::Kline)
+        {
+            self.tpo.invalidate();
+        }
+        true
+    }
+
     pub(super) fn configure_recurring_profiles(
         &mut self,
         plan: &ProfilePlan,
@@ -271,15 +297,6 @@ impl ProfileState {
             }
         }
         self.tpo.mark_kline_bars_dirty(timeframe, &changed);
-    }
-
-    pub(super) fn insert_profile_empty_range(
-        &mut self,
-        timeframe: Timeframe,
-        from: UnixMs,
-        to: UnixMs,
-    ) -> bool {
-        self.source.insert_empty_range(timeframe, from, to)
     }
 
     pub(super) fn apply_chart_kline_bars(&mut self, timeframe: Timeframe, bars: &[Kline]) {

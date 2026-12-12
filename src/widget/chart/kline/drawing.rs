@@ -105,7 +105,12 @@ impl DrawingView<'_> {
                 scene.x_unit_for_time(time).map(|unit| unit as f64)
             }
             (data::chart::Basis::Tick(interval), DrawingX::Tick(_)) => {
-                let count = self.context.coordinates.series.first()?.point_count();
+                let count = self
+                    .context
+                    .coordinates
+                    .series
+                    .first()?
+                    .point_count(self.context.coordinates.ticker_store);
                 let super::scene::XAxis::Tick { anchor } = scene.x.axis else {
                     return None;
                 };
@@ -126,7 +131,12 @@ impl DrawingView<'_> {
         match self.context.coordinates.basis {
             data::chart::Basis::Time(_) => scene.time_for_x_unit(x_unit).map(DrawingX::Time),
             data::chart::Basis::Tick(interval) => {
-                let count = self.context.coordinates.series.first()?.point_count();
+                let count = self
+                    .context
+                    .coordinates
+                    .series
+                    .first()?
+                    .point_count(self.context.coordinates.ticker_store);
                 let super::scene::XAxis::Tick { anchor } = scene.x.axis else {
                     return None;
                 };
@@ -146,7 +156,9 @@ impl DrawingView<'_> {
             (data::chart::Basis::Tick(interval), DrawingX::Tick(_)) => {
                 let index = x.tick_bar_position(interval.0 as u64)?;
                 let series = self.context.coordinates.series.first()?;
-                if index < 0.0 || index >= series.point_count() as f64 {
+                if index < 0.0
+                    || index >= series.point_count(self.context.coordinates.ticker_store) as f64
+                {
                     return None;
                 }
                 series

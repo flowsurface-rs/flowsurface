@@ -8,7 +8,7 @@ use super::{
     state::{Event, Message},
 };
 use crate::{
-    connector::fetcher::FetchSpec,
+    connector::fetcher::{FetchCoordinator, FetchDemand, FetchKey},
     screen::dashboard::pane::settings::{
         self, heatmap_shader_cfg_view, ladder_cfg_view, timesales_cfg_view,
     },
@@ -17,19 +17,18 @@ use crate::{
 use data::chart::kline::indicators::manifest;
 use data::{
     PaneSettingsSnapshot, PaneSettingsTransfer,
-    chart::{Basis, kline::OpenInterestSeries},
+    chart::Basis,
     layout::pane::{ContentKind, Settings, VisualConfig},
 };
 use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs, adapter::StreamKind, depth::Depth};
 use iced::{
     Alignment, Element,
-    task::Handle,
     widget::{button, pane_grid, row, space},
 };
 use std::time::Instant;
 
 use heatmap::HeatmapContent;
-use kline::{ChartCommand, DataUpdate, FetchUpdate, KlineChart};
+use kline::{ChartCommand, DataUpdate, KlineChart};
 use ladder::Ladder;
 use timesales::TimeAndSales;
 
@@ -60,6 +59,7 @@ impl Content {
         current_content: &Content,
         tickers: &[TickerInfo],
         settings: &Settings,
+        ticker_store: &data::TickerStore,
     ) -> Self {
         let Some(_base_ticker) = tickers.first().copied() else {
             return Content::Kline {
@@ -81,13 +81,12 @@ impl Content {
         };
 
         let mut chart = saved_layout.as_ref().map_or_else(
-            || KlineChart::new(basis, tickers),
-            |layout| KlineChart::new_with_config(basis, tickers, layout),
+            || KlineChart::new(basis, tickers, ticker_store),
+            |layout| KlineChart::new_with_config(basis, tickers, layout, ticker_store),
         );
         if let Some(multiplier) = settings.tick_multiply {
-            let empty_store = data::TickerStore::default();
             let _ =
-                chart.apply_command(ChartCommand::SetTickMultiplier { multiplier }, &empty_store);
+                chart.apply_command(ChartCommand::SetTickMultiplier { multiplier }, ticker_store);
         }
         if let Content::Kline {
             chart: Some(previous),
@@ -167,7 +166,7 @@ impl Content {
         &mut self,
         snapshot: &PaneSettingsSnapshot,
         ticker_store: &data::TickerStore,
-    ) -> Option<Vec<FetchSpec>> {
+    ) -> Option<Vec<FetchDemand>> {
         match (self, snapshot) {
             (Content::ShaderHeatmap(heatmap), PaneSettingsSnapshot::Heatmap(snapshot)) => {
                 heatmap.set_indicator_config(snapshot.indicators.clone());
@@ -206,12 +205,13 @@ impl Content {
         &mut self,
         now: Instant,
         ticker_store: &data::TickerStore,
+        fetch_coordinator: Option<&FetchCoordinator>,
     ) -> Option<ChartAction> {
         match self {
             Content::Starter => None,
             Content::Kline { chart, .. } => chart
                 .as_mut()
-                .and_then(|chart| chart.invalidate(Some(now), ticker_store)),
+                .and_then(|chart| chart.invalidate(Some(now), ticker_store, fetch_coordinator)),
             Content::TimeAndSales(panel) => {
                 if let Some(panel) = panel {
                     panel.invalidate(Some(now));
@@ -237,11 +237,12 @@ impl Content {
         &mut self,
         now: Instant,
         ticker_store: &data::TickerStore,
+        fetch_coordinator: &FetchCoordinator,
     ) -> Option<ChartAction> {
         let invalidate_interval = self.update_interval();
         let last_tick = self.last_tick();
 
-        self.redraw_data_if_due(now);
+        self.redraw_data_if_due(now, ticker_store);
 
         match (invalidate_interval, last_tick) {
             (Some(interval_ms), Some(previous_tick_time))
@@ -249,12 +250,12 @@ impl Content {
                     && now.duration_since(previous_tick_time)
                         >= std::time::Duration::from_millis(interval_ms) =>
             {
-                return self.invalidate(now, ticker_store);
+                return self.invalidate(now, ticker_store, Some(fetch_coordinator));
             }
             (Some(interval_ms), None) if interval_ms > 0 => {
-                return self.invalidate(now, ticker_store);
+                return self.invalidate(now, ticker_store, Some(fetch_coordinator));
             }
-            (None, _) => return self.invalidate(now, ticker_store),
+            (None, _) => return self.invalidate(now, ticker_store, Some(fetch_coordinator)),
             _ => {}
         }
 
@@ -264,12 +265,13 @@ impl Content {
     pub(super) fn background_task(
         &mut self,
         ticker_store: &data::TickerStore,
+        fetch_coordinator: &FetchCoordinator,
     ) -> Option<iced::Task<Event>> {
         match self {
             Content::Kline {
                 chart: Some(chart), ..
             } => chart
-                .rebuild_indicators(ticker_store)
+                .rebuild_indicators(ticker_store, fetch_coordinator)
                 .map(|task| task.map(Event::KlineInteraction)),
             Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart
                 .rebuild_indicators()
@@ -284,19 +286,32 @@ impl Content {
         }
     }
 
-    pub(super) fn redraw_data_if_due(&mut self, now: Instant) {
+    pub fn sync_from_store(&mut self, ticker_store: &data::TickerStore) {
+        match self {
+            Content::Kline {
+                chart: Some(chart), ..
+            } => chart.activate_from_store(ticker_store),
+            Content::Ladder(Some(panel)) => panel.sync_from_store(ticker_store),
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                chart.sync_from_store(ticker_store);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn redraw_data_if_due(&mut self, now: Instant, ticker_store: &data::TickerStore) {
         if let Content::Kline {
             chart: Some(chart), ..
         } = self
         {
-            chart.redraw_data_if_due(now);
+            chart.redraw_data_if_due(now, ticker_store);
         }
     }
 
     pub fn ingest_live_kline(
         &mut self,
         stream: &StreamKind,
-        kline: &Kline,
+        change: data::store::CandleChange,
         ticker_store: &data::TickerStore,
     ) {
         if let Self::Kline {
@@ -311,7 +326,7 @@ impl Content {
                 DataUpdate::LiveKline {
                     timeframe: *timeframe,
                     ticker_info,
-                    kline,
+                    change,
                 },
                 ticker_store,
             );
@@ -377,40 +392,41 @@ impl Content {
         }
     }
 
+    pub fn collect_active_fetch_keys(&self, keys: &mut rustc_hash::FxHashSet<FetchKey>) {
+        if let Self::Kline {
+            chart: Some(chart), ..
+        } = self
+        {
+            chart.collect_active_fetch_keys(keys);
+        }
+    }
+
     pub fn insert_historical_trades(
         &mut self,
         ticker_info: TickerInfo,
         trades: &[Trade],
         is_batches_done: bool,
-        req_id: Option<uuid::Uuid>,
         ticker_store: &data::TickerStore,
     ) -> Result<(), &'static str> {
-        match self {
-            Self::Kline {
-                chart: Some(chart), ..
-            } => {
-                chart.apply_data(
-                    DataUpdate::HistoricalTrades {
-                        ticker_info,
-                        trades,
-                        is_batches_done,
-                        req_id,
-                    },
-                    ticker_store,
-                );
-                Ok(())
-            }
-            Self::Kline { chart: None, .. } if req_id.is_some() => Ok(()),
-            Self::Kline { chart: None, .. } => Err("fetched trades but no chart found"),
-            _ if req_id.is_some() => Ok(()),
-            _ => Err("No matching chart found for fetched trades"),
+        if let Self::Kline {
+            chart: Some(chart), ..
+        } = self
+        {
+            chart.apply_data(
+                DataUpdate::HistoricalTrades {
+                    ticker_info,
+                    trades,
+                    is_batches_done,
+                },
+                ticker_store,
+            );
         }
+        Ok(())
     }
 
     pub(super) fn insert_historical_klines(
         &mut self,
-        tickers: impl IntoIterator<Item = TickerInfo>,
-        req_id: Option<uuid::Uuid>,
+        _tickers: impl IntoIterator<Item = TickerInfo>,
         timeframe: Timeframe,
         ticker_info: TickerInfo,
         klines: &[Kline],
@@ -418,38 +434,12 @@ impl Content {
         has_data: bool,
         ticker_store: &data::TickerStore,
     ) {
-        let Self::Kline { chart, .. } = self else {
-            if req_id.is_none() {
-                log::error!("pane content not candlestick");
-            }
-            return;
-        };
-
-        if chart.is_none() {
-            if req_id.is_some() {
-                return;
-            }
-
-            let mut initial_tickers = Vec::new();
-            for ticker in tickers {
-                if !initial_tickers.contains(&ticker) {
-                    initial_tickers.push(ticker);
-                }
-            }
-            if initial_tickers.is_empty() {
-                initial_tickers.push(ticker_info);
-            }
-
-            *chart = Some(Box::new(KlineChart::new(
-                Basis::Time(timeframe),
-                &initial_tickers,
-            )));
-        }
-
-        if let Some(chart) = chart.as_mut() {
+        if let Self::Kline {
+            chart: Some(chart), ..
+        } = self
+        {
             chart.apply_data(
                 DataUpdate::HistoricalKlines {
-                    req_id,
                     timeframe,
                     ticker_info,
                     klines,
@@ -458,72 +448,6 @@ impl Content {
                 },
                 ticker_store,
             );
-        }
-    }
-
-    pub(super) fn insert_historical_open_interest(
-        &mut self,
-        req_id: Option<uuid::Uuid>,
-        ticker_info: TickerInfo,
-        series: &OpenInterestSeries,
-        ticker_store: &data::TickerStore,
-    ) {
-        let Self::Kline { chart, .. } = self else {
-            if req_id.is_none() {
-                log::error!("pane content not candlestick");
-            }
-            return;
-        };
-
-        if let Some(chart) = chart.as_mut() {
-            chart.apply_data(
-                DataUpdate::HistoricalOpenInterest {
-                    req_id,
-                    ticker_info,
-                    series,
-                },
-                ticker_store,
-            );
-        }
-    }
-
-    pub fn apply_fetch_failure(&mut self, req_id: uuid::Uuid) -> bool {
-        if let Self::Kline {
-            chart: Some(chart), ..
-        } = self
-        {
-            chart.apply_fetch_update(FetchUpdate::Failed(req_id))
-        } else {
-            false
-        }
-    }
-
-    pub fn apply_trade_fetch_no_data(
-        &mut self,
-        ticker_info: TickerInfo,
-        req_id: uuid::Uuid,
-    ) -> bool {
-        if let Self::Kline {
-            chart: Some(chart), ..
-        } = self
-        {
-            chart.apply_fetch_update(FetchUpdate::TradeFetchNoData {
-                ticker_info,
-                req_id,
-            })
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn apply_fetch_handle(&mut self, req_id: uuid::Uuid, handle: Handle) -> bool {
-        if let Self::Kline {
-            chart: Some(chart), ..
-        } = self
-        {
-            chart.apply_fetch_update(FetchUpdate::FetchHandle { req_id, handle })
-        } else {
-            false
         }
     }
 

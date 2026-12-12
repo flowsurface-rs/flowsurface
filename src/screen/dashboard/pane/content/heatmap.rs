@@ -88,7 +88,8 @@ pub struct HeatmapShader {
     step: PriceStep,
     pub basis: Basis,
     pub ticker_info: TickerInfo,
-    last_depth_seq: u64,
+    depth_subscription: Option<data::store::DepthSubscription>,
+    depth_cursor: u64,
     pub config: data::chart::heatmap::Config,
     trades: TimeSeries<HeatmapDataPoint>,
     depth_history: HistoricalDepth,
@@ -145,7 +146,8 @@ impl HeatmapShader {
             step,
             basis,
             ticker_info,
-            last_depth_seq: 0,
+            depth_subscription: None,
+            depth_cursor: 0,
             trades,
             base_price: None,
             clock: view::ExchangeClock::Uninit,
@@ -458,12 +460,24 @@ impl HeatmapShader {
         None
     }
 
+    pub fn depth_subscription(&self) -> Option<data::store::DepthSubscription> {
+        self.depth_subscription
+    }
+
+    pub fn set_depth_subscription(&mut self, subscription: Option<data::store::DepthSubscription>) {
+        if self.depth_subscription != subscription {
+            self.depth_subscription = subscription;
+            self.depth_cursor = 0;
+        }
+    }
+
     pub fn sync_from_store(&mut self, ticker_store: &data::TickerStore) {
-        if let Some(snap) = ticker_store.depth(self.ticker_info)
-            && snap.seq != self.last_depth_seq
+        if let Some(subscription) = self.depth_subscription
+            && let Some((depth, seq, update_t)) = ticker_store.depth(subscription)
+            && seq != self.depth_cursor
         {
-            self.last_depth_seq = snap.seq;
-            self.insert_depth(&snap.depth, snap.updated_at);
+            self.depth_cursor = seq;
+            self.insert_depth(&depth, update_t);
         }
 
     }

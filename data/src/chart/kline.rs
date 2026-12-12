@@ -17,7 +17,7 @@ use crate::config::theme::ThemeColor;
 use crate::config::theme::ThemeColorRole;
 use crate::config::theme::ThemeColorShade;
 
-pub use chart_data::{HistoricalInputUpdate, KlineData, LiveIndicatorUpdate};
+pub use chart_data::{KlineData, LiveIndicatorUpdate};
 use composition::{
     LayerSource as DomainLayerSource, LayerSpec, PanelSpec,
     PanelValuePrecision as DomainPanelValuePrecision,

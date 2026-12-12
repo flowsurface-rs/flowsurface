@@ -1,7 +1,7 @@
-use super::fetch::FetchCoordinator;
 use super::presentation::{IndicatorPresentationCache, IndicatorPresentationResolver};
 use super::rebuild::{RebuildCoordinator, RebuildSnapshot};
 use super::{DataRequirements, UpdatePolicy};
+use crate::connector::fetcher::{FetchCoordinator, FetchKey};
 use crate::widget::chart::kline::IndicatorPresentationContext;
 use data::chart::Basis;
 use data::chart::kline::composition::{ChartComposition, MarkKind};
@@ -206,8 +206,15 @@ impl IndicatorState {
         data: &KlineData,
         basis: Basis,
         trade_data_enabled: bool,
+        ticker_store: &data::TickerStore,
     ) {
-        let resolver = IndicatorPresentationResolver::new(self, data, basis, trade_data_enabled);
+        let resolver = IndicatorPresentationResolver::new(
+            self,
+            data,
+            basis,
+            trade_data_enabled,
+            Some(ticker_store),
+        );
         if let Some(presentation) = self.presentation.refreshed(resolver) {
             self.presentation = presentation;
         }
@@ -917,7 +924,7 @@ impl IndicatorState {
             }
         }
         if self.pending_rebuild_job().is_none() {
-            let plan = self.full_rebuild_plan(data, fetch)?;
+            let plan = self.full_rebuild_plan(data, fetch, basis, ticker_store)?;
             self.rebuild.prepare(RebuildSnapshot {
                 plan,
                 active_ids,
@@ -980,6 +987,8 @@ impl IndicatorState {
         &self,
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
+        ticker_store: &data::TickerStore,
     ) -> Vec<IndicatorRebuildGroup> {
         let active = self.selected_indicators();
         let dirty = self
@@ -997,7 +1006,7 @@ impl IndicatorState {
                         .is_some_and(|reason| !reason.allows_partial_recalculation())
                 });
                 if waits_for_complete_inputs
-                    && self.has_pending_inputs(&calculation_ids, data, fetch)
+                    && self.has_pending_inputs(&calculation_ids, data, fetch, basis)
                 {
                     return None;
                 }
@@ -1011,7 +1020,7 @@ impl IndicatorState {
                 } else {
                     IndicatorUpdateScope::Full
                 };
-                let scope = if data.can_recalculate_incrementally(&group, scope) {
+                let scope = if data.can_recalculate_incrementally(&group, scope, ticker_store) {
                     scope
                 } else {
                     IndicatorUpdateScope::Full
@@ -1029,11 +1038,13 @@ impl IndicatorState {
         &self,
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
+        ticker_store: &data::TickerStore,
     ) -> Option<IndicatorRebuildPlan> {
         let mut dirty_ids = Vec::new();
         let mut replay_ids = Vec::new();
         for group in self
-            .ready_rebuild_groups(data, fetch)
+            .ready_rebuild_groups(data, fetch, basis, ticker_store)
             .into_iter()
             .filter(|group| group.scope.is_full())
         {
@@ -1103,7 +1114,10 @@ impl IndicatorState {
         let mut incremental_frames = Vec::new();
         let mut changed = false;
 
-        for group in self.ready_rebuild_groups(data, fetch).into_iter() {
+        for group in self
+            .ready_rebuild_groups(data, fetch, basis, ticker_store)
+            .into_iter()
+        {
             let IndicatorUpdateScope::From(start) = group.scope else {
                 continue;
             };
@@ -1173,19 +1187,21 @@ impl IndicatorState {
         ids: &[IndicatorInstanceId],
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
     ) -> bool {
         ids.iter()
-            .any(|id| self.has_pending_input(*id, data, fetch))
+            .any(|id| self.has_pending_input(*id, data, fetch, basis))
     }
 
     pub(super) fn pending_input_ids(
         &self,
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
     ) -> Vec<IndicatorInstanceId> {
         self.selected_indicators()
             .into_iter()
-            .filter(|id| self.has_pending_input(*id, data, fetch))
+            .filter(|id| self.has_pending_input(*id, data, fetch, basis))
             .collect()
     }
 
@@ -1194,31 +1210,41 @@ impl IndicatorState {
         id: IndicatorInstanceId,
         data: &KlineData,
         fetch: &FetchCoordinator,
-    ) -> bool {
-        fetch
-            .pending_requests()
-            .any(|(ticker, range)| self.request_blocks(id, ticker, range, data))
-    }
-
-    fn request_blocks(
-        &self,
-        id: IndicatorInstanceId,
-        ticker: TickerInfo,
-        range: data::chart::kline::FetchRange,
-        data: &KlineData,
+        basis: data::chart::Basis,
     ) -> bool {
         let Some(instance) = self.indicator(id) else {
             return false;
         };
-        match range {
-            data::chart::kline::FetchRange::Kline(..) => ticker == data.base_ticker(),
-            data::chart::kline::FetchRange::ProfileKline { .. } => false,
-            data::chart::kline::FetchRange::OpenInterest { .. } => instance
+        let base_ticker = data.base_ticker();
+
+        if let data::chart::Basis::Time(timeframe) = basis {
+            if fetch.is_pending(FetchKey::Kline {
+                ticker: base_ticker,
+                timeframe,
+            }) {
+                return true;
+            }
+            if instance
                 .kind
                 .definition()
-                .uses(IndicatorInputSource::OpenInterest),
-            data::chart::kline::FetchRange::Trades(..) => self.trade_request_affects(id),
+                .uses(IndicatorInputSource::OpenInterest)
+                && data.series().iter().any(|s| {
+                    fetch.is_pending(FetchKey::OpenInterest {
+                        ticker: s.ticker_info,
+                        timeframe,
+                    })
+                })
+            {
+                return true;
+            }
         }
+
+        self.trade_request_affects(id)
+            && data.series().iter().any(|s| {
+                fetch.is_pending(FetchKey::Trades {
+                    ticker: s.ticker_info,
+                })
+            })
     }
 
     fn trade_request_affects(&self, id: IndicatorInstanceId) -> bool {

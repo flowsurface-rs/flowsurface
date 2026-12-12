@@ -449,6 +449,7 @@ impl<'a> KlineWidget<'a> {
     fn indicators(&self) -> presentation::IndicatorView<'_> {
         presentation::IndicatorView {
             series: self.series,
+            ticker_store: self.ticker_store,
             composition: self.composition,
             host: self.indicator_host,
             instances: self.indicator_instances,
@@ -1099,7 +1100,7 @@ impl<'a> KlineWidget<'a> {
     fn build_bar_units(&self, axis: XAxis, min: i64, max: i64) -> Vec<BarUnitWindow> {
         self.series
             .iter()
-            .map(|series| series.bar_unit_window(axis, min, max))
+            .map(|series| series.bar_unit_window(axis, min, max, self.ticker_store))
             .collect()
     }
 
@@ -1401,8 +1402,8 @@ impl<'a> KlineWidget<'a> {
         let horizontal_world = self.horizontal_world;
         let autoscale_plot_width = (x_axis_plot_width + self.autoscale_plot_width_offset).max(1.0);
 
-        let x_axis = XAxis::for_series(self.basis, self.series)?;
-        let data_bounds = x_axis.data_bounds(self.series)?;
+        let x_axis = XAxis::for_series(self.basis, self.series, self.ticker_store)?;
+        let data_bounds = x_axis.data_bounds(self.series, self.ticker_store)?;
         let data_max_x = data_bounds.1;
         let output_offset = self.indicator_instances.max_positive_output_offset();
         let (min_x_unit, max_x_unit, right_x_unit) = x_axis.visible_window(
@@ -1429,6 +1430,7 @@ impl<'a> KlineWidget<'a> {
                 series: self.series,
                 windows: bar_units.as_ref(),
                 axis: x_axis,
+                ticker_store: self.ticker_store,
             },
             ticker_store: self.ticker_store,
             indicators: self.indicators(),
@@ -1509,6 +1511,7 @@ impl<'a> KlineWidget<'a> {
                     series: self.series,
                     windows: &fallback_bar_units,
                     axis: x_axis,
+                    ticker_store: self.ticker_store,
                 },
                 min_x_unit: fallback_min,
                 max_x_unit: data_max_x,

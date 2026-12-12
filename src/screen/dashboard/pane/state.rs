@@ -12,8 +12,7 @@ use super::content::{
 
 use crate::{
     connector::{
-        client::DataSources,
-        fetcher::{self, FetchSpec},
+        fetcher::{self, FetchDemand, FetchKey},
         stream::ResolvedStream,
     },
     modal::{
@@ -39,10 +38,7 @@ use crate::{
 };
 use data::{
     PaneSettingsSnapshot, PaneSettingsTransfer, UserTimezone,
-    chart::{
-        Basis,
-        kline::{ChartSettings, OpenInterestSeries},
-    },
+    chart::{Basis, kline::ChartSettings},
     layout::pane::{ContentKind, LinkGroup, PaneSetup, Settings, VisualConfig},
     stream::PersistStreamKind,
 };
@@ -63,7 +59,7 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub enum Effect {
     RefreshStreams,
-    RequestFetch(Vec<FetchSpec>),
+    RequestFetch(Vec<FetchDemand>),
     SwitchTickersInGroup(TickerInfo),
     FocusWidget(iced::widget::Id),
     OpenUrl(String),
@@ -195,6 +191,7 @@ impl State {
         &mut self,
         tickers: Vec<TickerInfo>,
         kind: ContentKind,
+        ticker_store: &data::TickerStore,
     ) -> Vec<StreamKind> {
         if self.content.kind() != kind {
             self.close_inspector();
@@ -234,7 +231,8 @@ impl State {
                         tickers.to_vec()
                     };
 
-                    let content = Content::new_kline(&self.content, &tickers, &self.settings);
+                    let content =
+                        Content::new_kline(&self.content, &tickers, &self.settings, ticker_store);
                     let streams = match &content {
                         Content::Kline {
                             chart: Some(chart), ..
@@ -268,13 +266,16 @@ impl State {
                         .visual_config
                         .clone()
                         .and_then(|cfg| cfg.ladder());
-                    let content = Content::Ladder(Some(Box::new(Ladder::new(
-                        config,
-                        derived_plan.ticker_info,
-                        derived_plan.price_step,
-                    ))));
+                    let mut panel =
+                        Ladder::new(config, derived_plan.ticker_info, derived_plan.price_step);
+                    let depth = depth_stream(&derived_plan);
+                    panel.set_depth_subscription(data::store::DepthSubscription::from_stream(
+                        &depth,
+                    ));
+                    panel.sync_from_store(ticker_store);
+                    let content = Content::Ladder(Some(Box::new(panel)));
 
-                    let streams = vec![depth_stream(&derived_plan), trades_stream(&derived_plan)];
+                    let streams = vec![depth, trades_stream(&derived_plan)];
 
                     (content, streams)
                 }
@@ -294,17 +295,21 @@ impl State {
                         .heatmap_indicator_config()
                         .cloned()
                         .unwrap_or_default();
-                    let content = Content::ShaderHeatmap(HeatmapContent::Active(Box::new(
-                        HeatmapShader::new(
-                            basis,
-                            derived_plan.price_step,
-                            base_ticker,
-                            config,
-                            indicators,
-                        ),
-                    )));
+                    let mut chart = HeatmapShader::new(
+                        basis,
+                        derived_plan.price_step,
+                        base_ticker,
+                        config,
+                        indicators,
+                    );
+                    let depth = depth_stream(&derived_plan);
+                    chart.set_depth_subscription(data::store::DepthSubscription::from_stream(
+                        &depth,
+                    ));
+                    chart.sync_from_store(ticker_store);
+                    let content = Content::ShaderHeatmap(HeatmapContent::Active(Box::new(chart)));
 
-                    let streams = vec![depth_stream(&derived_plan), trades_stream(&derived_plan)];
+                    let streams = vec![depth, trades_stream(&derived_plan)];
 
                     (content, streams)
                 }
@@ -319,20 +324,28 @@ impl State {
         streams
     }
 
-    pub fn insert_hist_open_interest(
-        &mut self,
-        req_id: Option<uuid::Uuid>,
-        ticker_info: TickerInfo,
-        series: &OpenInterestSeries,
-        ticker_store: &data::TickerStore,
-    ) {
-        self.content
-            .insert_historical_open_interest(req_id, ticker_info, series, ticker_store);
+    fn depth_subscription(&self) -> Option<data::store::DepthSubscription> {
+        self.streams
+            .ready_iter()
+            .into_iter()
+            .flatten()
+            .find_map(data::store::DepthSubscription::from_stream)
+    }
+
+    pub fn has_ticker(&self, ticker: TickerInfo) -> bool {
+        self.streams
+            .ready_iter()
+            .into_iter()
+            .flatten()
+            .any(|stream| stream.ticker_info() == ticker)
+    }
+
+    pub fn collect_active_fetch_keys(&self, keys: &mut rustc_hash::FxHashSet<FetchKey>) {
+        self.content.collect_active_fetch_keys(keys);
     }
 
     pub fn insert_hist_klines(
         &mut self,
-        req_id: Option<uuid::Uuid>,
         timeframe: Timeframe,
         ticker_info: TickerInfo,
         klines: &[Kline],
@@ -346,7 +359,6 @@ impl State {
                 .into_iter()
                 .flatten()
                 .map(|stream| stream.ticker_info()),
-            req_id,
             timeframe,
             ticker_info,
             klines,
@@ -378,6 +390,7 @@ impl State {
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
         ticker_store: &'a data::TickerStore,
+        fetch_coordinator: &'a fetcher::FetchCoordinator,
     ) -> pane_grid::Content<'a, Message, Theme, Renderer> {
         let mut top_left_buttons = if Content::Starter == self.content {
             row![]
@@ -617,6 +630,7 @@ impl State {
                             theme,
                             self.inspector.is_some(),
                             ticker_store,
+                            fetch_coordinator,
                         )
                         .map(move |message| {
                             Message::PaneEvent(id, Event::KlineInteraction(message))
@@ -832,6 +846,7 @@ impl State {
                                         }
                                         Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
                                             let saved_config = c.config;
+                                            let saved_subscription = c.depth_subscription();
                                             **c = HeatmapShader::new(
                                                 c.basis,
                                                 tm.multiply_with_min_tick_step(ticker),
@@ -839,6 +854,8 @@ impl State {
                                                 Some(saved_config),
                                                 c.indicator_config().clone(),
                                             );
+                                            c.set_depth_subscription(saved_subscription);
+                                            c.sync_from_store(ticker_store);
                                         }
                                         Content::Kline { chart: Some(c), .. } => {
                                             let _ = c.apply_command(
@@ -866,6 +883,18 @@ impl State {
                                         }
                                     }
                                 }
+                                let subscription = self.depth_subscription();
+                                match &mut self.content {
+                                    Content::Ladder(Some(panel)) => {
+                                        panel.set_depth_subscription(subscription);
+                                        panel.sync_from_store(ticker_store);
+                                    }
+                                    Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                                        chart.set_depth_subscription(subscription);
+                                        chart.sync_from_store(ticker_store);
+                                    }
+                                    _ => {}
+                                }
                                 if !is_client {
                                     effect = Some(Effect::RefreshStreams);
                                 }
@@ -877,6 +906,7 @@ impl State {
                                 match &mut self.content {
                                     Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
                                         let saved_config = c.config;
+                                        let saved_subscription = c.depth_subscription();
                                         **c = HeatmapShader::new(
                                             new_basis,
                                             c.tick_size(),
@@ -884,6 +914,7 @@ impl State {
                                             Some(saved_config),
                                             c.indicator_config().clone(),
                                         );
+                                        c.set_depth_subscription(saved_subscription);
 
                                         if let Some(stream_type) =
                                             self.streams.ready_iter_mut().and_then(|mut it| {
@@ -906,6 +937,16 @@ impl State {
                                                 }
                                             }
                                         }
+                                        let subscription = self
+                                            .streams
+                                            .ready_iter()
+                                            .into_iter()
+                                            .flatten()
+                                            .find_map(|stream| {
+                                                data::store::DepthSubscription::from_stream(stream)
+                                            });
+                                        c.set_depth_subscription(subscription);
+                                        c.sync_from_store(ticker_store);
 
                                         effect = Some(Effect::RefreshStreams);
                                     }
@@ -1558,7 +1599,7 @@ impl State {
 
     pub fn invalidate(&mut self, now: Instant, ticker_store: &data::TickerStore) -> Option<Action> {
         self.content
-            .invalidate(now, ticker_store)
+            .invalidate(now, ticker_store, None)
             .map(Action::Chart)
     }
 
@@ -1571,17 +1612,23 @@ impl State {
         now: Instant,
         pane: pane_grid::Pane,
         ticker_store: &data::TickerStore,
+        fetch_coordinator: &fetcher::FetchCoordinator,
     ) -> (Option<Action>, iced::Task<Message>) {
-        let action = self.tick_action(now, ticker_store);
+        let action = self.tick_action(now, ticker_store, fetch_coordinator);
         let task = self
             .content
-            .background_task(ticker_store)
+            .background_task(ticker_store, fetch_coordinator)
             .map(|task| task.map(move |event| Message::PaneEvent(pane, event)))
             .unwrap_or_else(iced::Task::none);
         (action, task)
     }
 
-    fn tick_action(&mut self, now: Instant, ticker_store: &data::TickerStore) -> Option<Action> {
+    fn tick_action(
+        &mut self,
+        now: Instant,
+        ticker_store: &data::TickerStore,
+        fetch_coordinator: &fetcher::FetchCoordinator,
+    ) -> Option<Action> {
         if let Some(streams) = self.streams.due_streams_to_resolve(now) {
             return Some(Action::ResolveStreams(streams));
         }
@@ -1590,38 +1637,13 @@ impl State {
             return Some(Action::ResolveContent);
         }
 
-        self.content.tick(now, ticker_store).map(Action::Chart)
+        self.content
+            .tick(now, ticker_store, fetch_coordinator)
+            .map(Action::Chart)
     }
 
     pub fn unique_id(&self) -> uuid::Uuid {
         self.id
-    }
-
-    pub fn request_fetch(
-        &mut self,
-        data_sources: &DataSources,
-        ticker_store: &data::TickerStore,
-        requests: Vec<FetchSpec>,
-    ) -> iced::Task<fetcher::FetchUpdate> {
-        let pane_id = self.unique_id();
-        let ready_streams = self
-            .streams
-            .ready_iter()
-            .map(|iter| iter.copied().collect::<Vec<_>>())
-            .unwrap_or_default();
-
-        fetcher::request_fetch_many(
-            data_sources,
-            ticker_store,
-            pane_id,
-            &ready_streams,
-            requests
-                .into_iter()
-                .map(|request| (request.req_id, request.fetch, request.stream)),
-            |req_id, handle| {
-                self.content.apply_fetch_handle(req_id, handle);
-            },
-        )
     }
 
     pub fn settings_snapshot(
@@ -1635,7 +1657,7 @@ impl State {
         &mut self,
         snapshot: &PaneSettingsSnapshot,
         ticker_store: &data::TickerStore,
-    ) -> Option<Vec<FetchSpec>> {
+    ) -> Option<Vec<FetchDemand>> {
         if !self.content.can_apply_settings_snapshot(snapshot) {
             return None;
         }

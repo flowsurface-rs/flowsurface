@@ -1009,7 +1009,7 @@ impl FootprintRenderer<'_> {
                 let (start, end) = (range.start, range.end);
                 let end = end.min(units.values().len()).min(
                     base_series
-                        .point_count()
+                        .point_count(self.ticker_store)
                         .saturating_sub(units.start_index()),
                 );
                 units.global_range(start..end)
@@ -1023,6 +1023,7 @@ impl FootprintRenderer<'_> {
                             point_range,
                             lowest,
                             highest,
+                            self.ticker_store,
                         )
                         .to_f64()
                 })
@@ -1243,7 +1244,7 @@ impl FootprintRenderer<'_> {
         let Some(base_series) = self.series.first() else {
             return;
         };
-        let point_count = base_series.point_count();
+        let point_count = base_series.point_count(self.ticker_store);
         let (earliest, latest) = match scene.x.axis {
             XAxis::Time { .. } => {
                 let (Some(earliest), Some(latest)) = (

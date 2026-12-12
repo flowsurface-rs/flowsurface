@@ -2,7 +2,7 @@ mod content;
 pub mod settings;
 mod state;
 
-use crate::connector::fetcher::FetchSpec;
+use crate::connector::fetcher::FetchDemand;
 use std::ops::ControlFlow;
 use std::sync::{
     Arc,
@@ -21,7 +21,7 @@ pub enum Action {
 }
 
 pub enum ChartAction {
-    RequestFetch(Vec<FetchSpec>),
+    RequestFetch(Vec<FetchDemand>),
     RequestPalette,
 }
 

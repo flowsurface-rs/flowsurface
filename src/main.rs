@@ -94,6 +94,7 @@ struct Flowsurface {
     network_editor: NetworkEditor,
     data_sources: Arc<DataSources>,
     ticker_store: data::TickerStore,
+    fetch_coordinator: connector::fetcher::FetchCoordinator,
     audio_stream: AudioStream,
     settings: modal::settings::Settings,
     theme: ThemeState,
@@ -106,6 +107,7 @@ struct Flowsurface {
 enum Message {
     Sidebar(screen::sidebar::Message),
     MarketWsEvent(exchange::Event),
+    FetchEvent(connector::fetcher::FetchEvent),
     Dashboard {
         /// If `None`, the active layout is used for the event.
         layout_id: Option<uuid::Uuid>,
@@ -172,6 +174,7 @@ impl Flowsurface {
             sidebar,
             data_sources,
             ticker_store: data::TickerStore::default(),
+            fetch_coordinator: connector::fetcher::FetchCoordinator::default(),
             settings,
             theme: ThemeState::new(saved_state.theme),
             notifications: Notifications::new(),
@@ -246,9 +249,12 @@ impl Flowsurface {
                         log::info!("a stream disconnected from WS: {reason:?}");
                     }
                     exchange::Event::DepthReceived(stream, update_t, depth) => {
-                        let ticker = stream.ticker_info();
-                        self.ticker_store
-                            .set_depth(ticker, update_t, Arc::clone(&depth));
+                        if let Some(subscription) =
+                            data::store::DepthSubscription::from_stream(&stream)
+                        {
+                            self.ticker_store
+                                .insert_depth(subscription, Arc::clone(&depth), update_t);
+                        }
                         let task = dashboard.ingest_live_depth(
                             &stream,
                             update_t,
@@ -281,21 +287,126 @@ impl Flowsurface {
                             timeframe,
                         } = stream
                         {
-                            self.ticker_store
-                                .upsert_live_kline(ticker_info, timeframe, kline);
-
-                            let task = dashboard.ingest_live_kline_1m(
+                            let active_higher = dashboard
+                                .active_higher_kline_timeframes(ticker_info, main_window_id);
+                            let now = exchange::UnixMs::now();
+                            let starts_new_minute = timeframe == exchange::Timeframe::M1
+                                && self
+                                    .ticker_store
+                                    .kline_time_index(ticker_info, timeframe)
+                                    .last()
+                                    .is_none_or(|&last| kline.time > last);
+                            let changes = self.ticker_store.upsert_live_kline(
                                 ticker_info,
-                                &kline,
-                                &mut self.ticker_store,
-                                main_window_id,
+                                timeframe,
+                                kline,
+                                &active_higher,
+                                now,
                             );
-                            return self.map_dashboard_task(task, None);
+
+                            let task = dashboard.ingest_live_kline_changes(
+                                ticker_info,
+                                &changes,
+                                &self.ticker_store,
+                                main_window_id,
+                                true,
+                            );
+                            let routed = self.map_dashboard_task(task, None);
+                            if starts_new_minute {
+                                let repairs = self
+                                    .fetch_coordinator
+                                    .repair_live_klines(
+                                        &self.data_sources,
+                                        &self.ticker_store,
+                                        ticker_info,
+                                        &active_higher,
+                                        now,
+                                    )
+                                    .map(Message::FetchEvent);
+                                return Task::batch([routed, repairs]);
+                            }
+                            return routed;
                         }
 
                         return Task::none();
                     }
                 }
+            }
+            Message::FetchEvent(event) => {
+                if !self.fetch_coordinator.on_event(&event) {
+                    return Task::none();
+                }
+                let event = match event {
+                    connector::fetcher::FetchEvent::OpenInterest {
+                        ticker,
+                        timeframe,
+                        series,
+                        ..
+                    } => {
+                        self.ticker_store
+                            .insert_oi_batch(ticker, timeframe, &series);
+                        return Task::none();
+                    }
+                    event => event,
+                };
+
+                let main_window_id = self.main_window.id;
+                let mut resampled_1m_changes = None;
+
+                match &event {
+                    connector::fetcher::FetchEvent::KlineBatch {
+                        id: Some(_),
+                        ticker,
+                        timeframe,
+                        bars,
+                        ..
+                    } if !bars.is_empty() => {
+                        if *timeframe == exchange::Timeframe::M1 {
+                            let active_higher = self
+                                .layout_manager
+                                .active_dashboard_mut()
+                                .map(|dashboard| {
+                                    dashboard
+                                        .active_higher_kline_timeframes(*ticker, main_window_id)
+                                })
+                                .unwrap_or_default();
+                            let mut changes = self.ticker_store.insert_1m_backfill(
+                                *ticker,
+                                bars,
+                                &active_higher,
+                                exchange::UnixMs::now(),
+                            );
+                            changes.remove(&exchange::Timeframe::M1);
+                            if !changes.is_empty() {
+                                resampled_1m_changes = Some((*ticker, changes));
+                            }
+                        } else {
+                            self.ticker_store
+                                .insert_kline_batch(*ticker, *timeframe, bars);
+                        }
+                    }
+                    connector::fetcher::FetchEvent::Failed { error, .. } => {
+                        self.notifications.push(Toast::error(error.clone()));
+                    }
+                    _ => {}
+                }
+
+                if let Some(dashboard) = self.layout_manager.active_dashboard_mut() {
+                    let mut tasks =
+                        vec![dashboard.on_fetch_event(&event, &self.ticker_store, main_window_id)];
+                    if let Some((ticker, changes)) = resampled_1m_changes {
+                        tasks.push(dashboard.ingest_live_kline_changes(
+                            ticker,
+                            &changes,
+                            &self.ticker_store,
+                            main_window_id,
+                            false,
+                        ));
+                    }
+                    return self.map_dashboard_task(Task::batch(tasks), None);
+                }
+
+                return Task::none();
             }
             Message::Tick(now) => {
                 let main_window_id = self.main_window.id;
@@ -303,8 +414,13 @@ impl Flowsurface {
                     return Task::none();
                 };
 
-                let task =
-                    dashboard.tick(now, &self.data_sources, &self.ticker_store, main_window_id);
+                let task = dashboard.tick(
+                    now,
+                    &self.data_sources,
+                    &self.ticker_store,
+                    &self.fetch_coordinator,
+                    main_window_id,
+                );
                 return self.map_dashboard_task(task, None);
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
@@ -349,55 +465,11 @@ impl Flowsurface {
                 let active_layout_id = active_layout.unique;
                 let layout_id = id.unwrap_or(active_layout_id);
 
-                if let dashboard::Message::StoreUpdate(connector::fetcher::StoreUpdate::Tail1m {
-                    ticker_info,
-                    bars,
-                }) = msg
-                {
-                    self.ticker_store.insert_tail_1m(ticker_info, &bars);
-                    if let Some(&last) = bars.last()
-                        && let Some(dashboard) = self.layout_manager.active_dashboard_mut()
-                    {
-                        let task = dashboard.ingest_live_kline_1m(
-                            ticker_info,
-                            &last,
-                            &mut self.ticker_store,
-                            main_window.id,
-                        );
-                        return self.map_dashboard_task(task, None);
-                    }
-                    return Task::none();
-                }
-
-                if let dashboard::Message::DistributeFetchedData {
-                    stream:
-                        exchange::adapter::StreamKind::Kline {
-                            ticker_info,
-                            timeframe,
-                        },
-                    data,
-                    ..
-                } = &msg
-                {
-                    match data {
-                        connector::fetcher::FetchedData::Klines {
-                            data,
-                            source: connector::fetcher::FetchSource::Network,
-                            ..
-                        } => {
-                            self.ticker_store
-                                .insert_kline_batch(*ticker_info, *timeframe, data);
-                        }
-                        connector::fetcher::FetchedData::OpenInterest {
-                            series,
-                            source: connector::fetcher::FetchSource::Network,
-                            ..
-                        } => {
-                            self.ticker_store
-                                .insert_oi_batch(*ticker_info, *timeframe, series);
-                        }
-                        _ => {}
-                    }
+                if let dashboard::Message::DispatchFetches(demands) = msg {
+                    return self
+                        .fetch_coordinator
+                        .dispatch(&self.data_sources, &self.ticker_store, demands)
+                        .map(Message::FetchEvent);
                 }
 
                 let Some((main_task, event)) = self.layout_manager.update_dashboard(
@@ -413,6 +485,8 @@ impl Flowsurface {
                 if let Some(dashboard) = self.layout_manager.active_dashboard_mut() {
                     self.ticker_store
                         .set_pinned(dashboard.active_tickers(main_window.id));
+                    self.fetch_coordinator
+                        .reconcile(&dashboard.active_fetch_keys(main_window.id));
                 }
 
                 let additional_task = match event {
@@ -785,6 +859,7 @@ impl Flowsurface {
                     &self.theme,
                     self.layout_manager.chart_resources(),
                     &self.ticker_store,
+                    &self.fetch_coordinator,
                 )
                 .map(move |msg| Message::Dashboard {
                     layout_id: None,
@@ -837,6 +912,7 @@ impl Flowsurface {
                         &self.theme,
                         self.layout_manager.chart_resources(),
                         &self.ticker_store,
+                        &self.fetch_coordinator,
                     )
                     .map(move |msg| Message::Dashboard {
                         layout_id: None,
@@ -1016,10 +1092,11 @@ impl Flowsurface {
         self.layout_manager
             .park_inactive_layouts(layout_uid, main_window);
 
+        let ticker_store = &self.ticker_store;
         let task = self
             .layout_manager
             .get_mut(layout_uid)
-            .map(|layout| layout.dashboard.load_layout(main_window));
+            .map(|layout| layout.dashboard.load_layout(main_window, ticker_store));
 
         task.map(|task| self.map_dashboard_task(task, Some(layout_uid)))
             .unwrap_or_else(|| {
