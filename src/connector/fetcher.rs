@@ -1,8 +1,7 @@
 use data::TickerStore;
 use data::chart::kline::OpenInterestSeries;
 use data::chart::kline::fetch_plan::supports_open_interest;
-use data::store::KlineLookup;
-use exchange::adapter::{AdapterError, AdapterHandles, Exchange, KlinePage};
+use exchange::adapter::{AdapterError, AdapterHandles, Exchange, KlinePage, TradePage};
 use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs};
 use iced::{
     Task,
@@ -20,7 +19,6 @@ pub use data::chart::kline::FetchRange;
 
 static TRADE_FETCH_MODE: RwLock<TradeFetchMode> = RwLock::new(TradeFetchMode::Off);
 
-/// Maximum trades to request per Arrow IPC call to server.
 const ARROW_LIMIT: usize = 400_000;
 
 /// Override the global trade-fetch mode at runtime.
@@ -81,12 +79,11 @@ pub struct FetchDemand {
 #[derive(Debug, Clone)]
 pub enum FetchEvent {
     KlineBatch {
-        id: Option<Uuid>,
+        id: Uuid,
         ticker: TickerInfo,
         timeframe: Timeframe,
         bars: Vec<Kline>,
         is_done: bool,
-        has_data: bool,
     },
     KlineRangeFinished {
         id: Uuid,
@@ -100,15 +97,25 @@ pub enum FetchEvent {
         id: Uuid,
         ticker: TickerInfo,
         timeframe: Timeframe,
+        from: UnixMs,
+        to: UnixMs,
         series: OpenInterestSeries,
+    },
+    OpenInterestFinished {
+        id: Uuid,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
     },
     TradeBatch {
         id: Uuid,
         ticker: TickerInfo,
         batch: Vec<Trade>,
-        until_time: UnixMs,
-        is_done: bool,
-        has_data: bool,
+        from: UnixMs,
+        to: UnixMs,
+    },
+    TradesFinished {
+        id: Uuid,
+        ticker: TickerInfo,
     },
     Failed {
         id: Option<Uuid>,
@@ -120,10 +127,13 @@ pub enum FetchEvent {
 impl FetchEvent {
     pub fn id(&self) -> Option<Uuid> {
         match self {
-            Self::KlineBatch { id, .. } | Self::Failed { id, .. } => *id,
-            Self::KlineRangeFinished { id, .. }
+            Self::Failed { id, .. } => *id,
+            Self::KlineBatch { id, .. }
+            | Self::KlineRangeFinished { id, .. }
             | Self::OpenInterest { id, .. }
-            | Self::TradeBatch { id, .. } => Some(*id),
+            | Self::OpenInterestFinished { id, .. }
+            | Self::TradeBatch { id, .. }
+            | Self::TradesFinished { id, .. } => Some(*id),
         }
     }
 
@@ -140,11 +150,16 @@ impl FetchEvent {
             },
             Self::OpenInterest {
                 ticker, timeframe, ..
+            }
+            | Self::OpenInterestFinished {
+                ticker, timeframe, ..
             } => FetchKey::OpenInterest {
                 ticker: *ticker,
                 timeframe: *timeframe,
             },
-            Self::TradeBatch { ticker, .. } => FetchKey::Trades { ticker: *ticker },
+            Self::TradeBatch { ticker, .. } | Self::TradesFinished { ticker, .. } => {
+                FetchKey::Trades { ticker: *ticker }
+            }
             Self::Failed { key, .. } => *key,
         }
     }
@@ -208,12 +223,42 @@ impl FetchCoordinator {
                     );
                 }
                 FetchKey::Trades { ticker } => {
-                    self.dispatch_trades(sources, ticker, demand.from, demand.to, now, &mut tasks);
+                    self.dispatch_trades(
+                        sources,
+                        store,
+                        ticker,
+                        demand.from,
+                        demand.to,
+                        now,
+                        &mut tasks,
+                    );
                 }
             }
         }
 
         Task::batch(tasks)
+    }
+
+    pub fn dispatch_trade_interests(
+        &mut self,
+        sources: &DataSources,
+        store: &TickerStore,
+        gaps: impl IntoIterator<Item = FetchDemand>,
+    ) -> Task<FetchEvent> {
+        let interests = store.trade_interests();
+        for (key, states) in &mut self.entries {
+            if let FetchKey::Trades { ticker } = key {
+                states.retain(|state| match state {
+                    RangeState::Pending { ranges, .. } => interests.iter().any(|interest| {
+                        ranges
+                            .iter()
+                            .any(|&(from, to)| interest.overlaps(*ticker, from, to))
+                    }),
+                    _ => true,
+                });
+            }
+        }
+        self.dispatch(sources, store, gaps)
     }
 
     pub fn on_event(&mut self, event: &FetchEvent) -> bool {
@@ -250,48 +295,29 @@ impl FetchCoordinator {
             FetchEvent::KlineBatch { is_done: true, .. } => {
                 states.remove(pos);
             }
-            FetchEvent::OpenInterest { series, .. } => {
-                let removed = states.remove(pos);
-                if series.is_empty()
-                    && let RangeState::Pending { ranges, .. } = removed
-                {
-                    for (from, to) in ranges {
-                        states.push(RangeState::Failed {
-                            from,
-                            to,
-                            failed_at: UnixMs::now(),
-                        });
-                    }
+            FetchEvent::OpenInterest { from, to, .. } => {
+                if let RangeState::Pending { ranges, .. } = &mut states[pos] {
+                    ranges.retain(|&range| range != (*from, *to));
                 }
             }
-            FetchEvent::TradeBatch {
-                batch,
-                is_done: false,
-                ..
-            } => {
+            FetchEvent::OpenInterestFinished { .. } => {
+                states.remove(pos);
+            }
+            FetchEvent::TradeBatch { batch, to, .. } => {
                 if let RangeState::Pending {
-                    received_trades, ..
+                    ranges,
+                    received_trades,
+                    ..
                 } = &mut states[pos]
                 {
                     *received_trades = received_trades.saturating_add(batch.len());
-                }
-            }
-            FetchEvent::TradeBatch {
-                is_done: true,
-                has_data,
-                ..
-            } => {
-                let removed = states.remove(pos);
-                if !has_data && let RangeState::Pending { ranges, .. } = removed {
-                    let failed_at = UnixMs::now();
-                    for (from, to) in ranges {
-                        states.push(RangeState::Failed {
-                            from,
-                            to,
-                            failed_at,
-                        });
+                    for (start, _) in ranges {
+                        *start = *to;
                     }
                 }
+            }
+            FetchEvent::TradesFinished { .. } => {
+                states.remove(pos);
             }
             FetchEvent::Failed { .. } => {
                 let removed = states.remove(pos);
@@ -386,6 +412,20 @@ impl FetchCoordinator {
             .copied()
     }
 
+    pub fn defer_ranges(&mut self, key: FetchKey, ranges: Vec<(UnixMs, UnixMs)>) {
+        if !ranges.is_empty() {
+            let failed_at = UnixMs::now();
+            self.entries
+                .entry(key)
+                .or_default()
+                .extend(ranges.into_iter().map(|(from, to)| RangeState::Failed {
+                    from,
+                    to,
+                    failed_at,
+                }));
+        }
+    }
+
     fn prune_expired_failed(&mut self, key: FetchKey, now: UnixMs) {
         if let Some(states) = self.entries.get_mut(&key) {
             states.retain(|s| match s {
@@ -459,24 +499,8 @@ impl FetchCoordinator {
         let now_1m = now.floor_to(Timeframe::M1);
         let plan = store.plan_kline_fetch(ticker, timeframe, from, to, now_1m);
 
-        let (cached, missing) = match plan.lookup {
-            KlineLookup::Hit(cached) => (cached, Vec::new()),
-            KlineLookup::Partial { cached, missing } => (cached, missing),
-            KlineLookup::Miss(f, t) => (Vec::new(), vec![(f, t)]),
-        };
-
         let key = FetchKey::Kline { ticker, timeframe };
-        let to_fetch = self.subtract_tracked(key, missing, now);
-        if !cached.is_empty() {
-            tasks.push(Task::done(FetchEvent::KlineBatch {
-                id: None,
-                ticker,
-                timeframe,
-                bars: cached,
-                is_done: to_fetch.is_empty(),
-                has_data: true,
-            }));
-        }
+        let to_fetch = self.subtract_tracked(key, plan.missing, now);
         if !to_fetch.is_empty() {
             self.spawn_kline_ranges(sources.exchange.clone(), ticker, timeframe, to_fetch, tasks);
         }
@@ -519,12 +543,11 @@ impl FetchCoordinator {
             fetch_klines_ranges(handles, ticker, timeframe, ranges),
             move |progress| match progress {
                 KlineRangeProgress::Page(bars) => FetchEvent::KlineBatch {
-                    id: Some(id),
+                    id,
                     ticker,
                     timeframe,
                     bars,
                     is_done: false,
-                    has_data: true,
                 },
                 KlineRangeProgress::RangeFinished { from, to, has_data } => {
                     FetchEvent::KlineRangeFinished {
@@ -538,13 +561,12 @@ impl FetchCoordinator {
                 }
             },
             move |result| match result {
-                Ok(has_data) => FetchEvent::KlineBatch {
-                    id: Some(id),
+                Ok(_) => FetchEvent::KlineBatch {
+                    id,
                     ticker,
                     timeframe,
                     bars: Vec::new(),
                     is_done: true,
-                    has_data,
                 },
                 Err(err) => {
                     log::error!("Kline fetch failed: {err}");
@@ -598,34 +620,45 @@ impl FetchCoordinator {
         let tracked_ranges = to_fetch.clone();
         let handles = sources.exchange.clone();
 
-        let fetch = async move {
-            let mut combined = OpenInterestSeries::default();
-            for (f, t) in to_fetch {
-                let data = handles
-                    .fetch_open_interest(ticker, timeframe, Some((f, t)))
-                    .await?;
-                combined.extend(data.into_iter().map(|point| (point.time, point.value)));
-            }
-            Ok::<OpenInterestSeries, AdapterError>(combined)
-        };
-
-        let (task, handle) = Task::perform(
-            iced::futures::TryFutureExt::map_err(fetch, move |err| {
-                log::error!("Open Interest fetch failed: {err}");
-                err.ui_message()
+        let (task, handle) = Task::sip(
+            sipper(async move |mut progress| {
+                for (from, to) in to_fetch {
+                    let data = handles
+                        .fetch_open_interest(ticker, timeframe, Some((from, to)))
+                        .await?;
+                    let series = OpenInterestSeries::from_points(
+                        data.into_iter()
+                            .filter(|point| {
+                                from <= point.time && point.time < to && point.value.is_finite()
+                            })
+                            .map(|point| (point.time, point.value)),
+                    );
+                    progress.send((from, to, series)).await;
+                }
+                Ok::<(), AdapterError>(())
             }),
+            move |(from, to, series)| FetchEvent::OpenInterest {
+                id,
+                ticker,
+                timeframe,
+                from,
+                to,
+                series,
+            },
             move |result| match result {
-                Ok(series) => FetchEvent::OpenInterest {
+                Ok(()) => FetchEvent::OpenInterestFinished {
                     id,
                     ticker,
                     timeframe,
-                    series,
                 },
-                Err(error) => FetchEvent::Failed {
-                    id: Some(id),
-                    key,
-                    error,
-                },
+                Err(error) => {
+                    log::error!("Open Interest fetch failed: {error}");
+                    FetchEvent::Failed {
+                        id: Some(id),
+                        key,
+                        error: error.ui_message(),
+                    }
+                }
             },
         )
         .abortable();
@@ -645,23 +678,28 @@ impl FetchCoordinator {
     fn dispatch_trades(
         &mut self,
         sources: &DataSources,
+        store: &TickerStore,
         ticker: TickerInfo,
         from: UnixMs,
         to: UnixMs,
         now: UnixMs,
         tasks: &mut Vec<Task<FetchEvent>>,
     ) {
+        let to = to.saturating_add(1).min(now);
         if from >= to {
             return;
         }
-
         let key = FetchKey::Trades { ticker };
         if self.is_pending(key) {
             return;
         }
-
-        let to_fetch = self.subtract_tracked(key, vec![(from, to)], now);
-        let Some(&(span_from, span_to)) = to_fetch.first() else {
+        let Some((span_from, span_to)) = self
+            .subtract_tracked(key, vec![(from, to)], now)
+            .into_iter()
+            .rev()
+            .filter_map(|(from, to)| store.first_fetchable_trade_gap(ticker, from, to))
+            .find(|&(from, to)| from < to)
+        else {
             return;
         };
 
@@ -720,23 +758,15 @@ impl FetchCoordinator {
                 span_to,
                 data_path,
             ),
-            move |batch| FetchEvent::TradeBatch {
+            move |(from, page)| FetchEvent::TradeBatch {
                 id,
                 ticker,
-                batch,
-                until_time: span_to,
-                is_done: false,
-                has_data: true,
+                batch: page.trades,
+                from,
+                to: page.next_from,
             },
             move |result| match result {
-                Ok(has_data) => FetchEvent::TradeBatch {
-                    id,
-                    ticker,
-                    batch: Vec::new(),
-                    until_time: span_to,
-                    is_done: true,
-                    has_data,
-                },
+                Ok(()) => FetchEvent::TradesFinished { id, ticker },
                 Err(err) => {
                     log::error!("Trade fetch failed: {err}");
                     FetchEvent::Failed {
@@ -828,67 +858,37 @@ fn advance_kline_page(
     Ok(page.next_from)
 }
 
-/// Fetch trades from the configured source using a single forward-paging
-/// loop (oldest → newest).
-///
-/// Returns `Ok(true)` when at least one trade was received, `Ok(false)`
-/// when the source confirmed the range has no data.
-pub fn fetch_trades_paged(
+/// Stream each confirmed half-open interval before requesting the next page.
+fn fetch_trades_paged(
     server: Option<ServerClient>,
     handles: AdapterHandles,
     ticker_info: TickerInfo,
-    from_time: UnixMs,
-    to_time: UnixMs,
+    from: UnixMs,
+    to: UnixMs,
     data_path: PathBuf,
-) -> impl Straw<bool, Vec<Trade>, AdapterError> {
+) -> impl Straw<(), (UnixMs, TradePage), AdapterError> {
     sipper(async move |mut progress| {
-        let mut cursor = from_time;
-        let mut had_data = false;
-
-        while cursor < to_time {
-            let prev_cursor = cursor;
-
-            if let Some(ref client) = server {
-                let parsed = client
-                    .fetch_trades_arrow(ticker_info, cursor, to_time, ARROW_LIMIT)
-                    .await?;
-
-                let is_empty = parsed.raw_row_count == 0;
-                if !is_empty {
-                    had_data = had_data || !parsed.trades.is_empty();
-                    cursor = parsed.last_ts.map_or(cursor, |t| t.saturating_add(1));
-                }
-                if !parsed.trades.is_empty() {
-                    progress.send(parsed.trades).await;
-                }
-                if is_empty {
-                    break;
-                }
+        let mut cursor = from;
+        while cursor < to {
+            let page = if let Some(client) = &server {
+                client
+                    .fetch_trades_arrow(ticker_info, cursor, to, ARROW_LIMIT)
+                    .await?
             } else {
-                let batch = handles
-                    .fetch_trades(ticker_info, cursor, Some(data_path.clone()))
-                    .await?;
+                handles
+                    .fetch_trades(ticker_info, cursor, to, Some(data_path.clone()))
+                    .await?
+            };
 
-                if batch.is_empty() {
-                    break;
-                }
-
-                had_data = true;
-                cursor = batch.last().map_or(cursor, |t| t.time.saturating_add(1));
-                progress.send(batch).await;
-            }
-
-            if cursor <= prev_cursor {
-                log::error!(
-                    "paging cursor did not advance past {prev_cursor:?} despite a non-empty response; \
-             aborting to avoid an infinite loop (source may be malformed)"
-                );
+            let next_from = page.next_from;
+            if next_from <= cursor || next_from > to {
                 return Err(AdapterError::ParseError(
-                    "Source may be malformed. Check logs for details.".to_string(),
+                    "Trade page could not confirm coverage past its starting timestamp".into(),
                 ));
             }
+            progress.send((cursor, page)).await;
+            cursor = next_from;
         }
-
-        Ok(had_data)
+        Ok(())
     })
 }

@@ -382,11 +382,12 @@ pub(super) struct IndicatorView<'a> {
     pub(super) host: &'a data::chart::kline::IndicatorHost,
     pub(super) instances: &'a data::chart::kline::IndicatorInstanceStore,
     pub(super) presentation: &'a IndicatorPresentationContext,
+    pub(super) force_unavailable: bool,
 }
 
 impl<'a> IndicatorView<'a> {
     pub(super) fn indicator_is_unavailable(&self, value_id: Option<PanelValueId>) -> bool {
-        value_id.is_some_and(|id| self.presentation.is_unavailable(id))
+        self.force_unavailable || value_id.is_some_and(|id| self.presentation.is_unavailable(id))
     }
 
     pub(super) fn panel_output_layers(&self, panel_index: usize) -> Vec<ResolvedIndicatorLayer> {

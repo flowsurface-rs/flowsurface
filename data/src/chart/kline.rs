@@ -37,7 +37,10 @@ pub use indicators::{
     declared_input_requirements, indicator_definition, table_columns, unsupported_reason,
 };
 pub use indicators::{IndicatorConfig, IndicatorId};
-pub use series::{KlineIndexChange, KlineSeriesPoint, KlineSeriesPoints, KlineUpdate, SeriesColor};
+pub use series::{
+    ChartRenderInput, InputCoherence, KlineIndexChange, KlineSeriesPoint, KlineSeriesPoints,
+    KlineUpdate, SeriesColor, SeriesInputIdentity,
+};
 pub use studies::tpo::{
     TPO_TRADE_COVERAGE_TIMEFRAME, TpoAnchor, TpoBoundaryEdits, TpoCalculationError, TpoProfile,
     TpoProfileSettings, TpoProfileStatus, TpoRow, TradeTpoCache,

@@ -46,7 +46,6 @@ pub struct FetchPlanInput<'a> {
     pub series: &'a [KlineSeries],
     pub ticker_store: &'a TickerStore,
     pub open_interest_required: bool,
-    pub oi_covered_range: Option<(UnixMs, UnixMs)>,
     pub trade_data_required: bool,
     pub trade_fetch_enabled: bool,
     pub visible_points: u64,
@@ -197,33 +196,16 @@ impl FetchPlanInput<'_> {
                     .unwrap_or(base_span);
                 let prefetch_earliest = visible_earliest.saturating_sub(visible_span);
 
-                match self.oi_covered_range {
-                    Some((oi_earliest, oi_latest)) => {
-                        if visible_earliest < oi_earliest {
-                            batches.push(FetchBatch {
-                                range: FetchRange::open_interest(prefetch_earliest, oi_earliest),
-                                tickers: vec![self.base_ticker],
-                            });
-                        }
-
-                        if oi_latest < kline_latest {
-                            let start = oi_latest.max(prefetch_earliest);
-                            if start < kline_latest {
-                                batches.push(FetchBatch {
-                                    range: FetchRange::open_interest(start, kline_latest),
-                                    tickers: vec![self.base_ticker],
-                                });
-                            }
-                        }
-                    }
-                    None => {
-                        if prefetch_earliest < kline_latest {
-                            batches.push(FetchBatch {
-                                range: FetchRange::open_interest(prefetch_earliest, kline_latest),
-                                tickers: vec![self.base_ticker],
-                            });
-                        }
-                    }
+                let from = prefetch_earliest.floor_to(timeframe);
+                let to = kline_latest
+                    .floor_to(timeframe)
+                    .offset_by_timeframe(timeframe, 1)
+                    .min(self.now.floor_to(timeframe));
+                if from < to {
+                    batches.push(FetchBatch {
+                        range: FetchRange::open_interest(from, to),
+                        tickers: vec![self.base_ticker],
+                    });
                 }
             }
         }
@@ -231,7 +213,7 @@ impl FetchPlanInput<'_> {
         batches
     }
 
-    pub fn desired_trade_fetch_range(self, target_ticker: TickerInfo) -> Option<FetchRange> {
+    pub fn trade_demand(self, target_ticker: TickerInfo) -> Option<(UnixMs, UnixMs)> {
         if target_ticker != self.base_ticker {
             return None;
         }
@@ -269,19 +251,22 @@ impl FetchPlanInput<'_> {
             )
         })?;
 
-        if visible_earliest >= visible_latest {
-            return None;
-        }
+        (visible_earliest < visible_latest).then_some((visible_earliest, visible_latest))
+    }
 
-        if let Some((earliest, latest)) = target_series.suggest_trade_fetch_range(
-            visible_earliest,
-            visible_latest,
-            self.ticker_store,
-        ) {
-            return Some(FetchRange::Trades(earliest, latest));
-        }
-
-        None
+    pub fn desired_trade_fetch_range(
+        self,
+        target_ticker: TickerInfo,
+        (from, to): (UnixMs, UnixMs),
+    ) -> Option<FetchRange> {
+        let series = self
+            .series
+            .iter()
+            .find(|series| series.ticker_info == target_ticker)?;
+        let (gap_start, gap_end) = series.suggest_trade_fetch_range(from, to, self.ticker_store)?;
+        let start = from.max(gap_start);
+        let end = to.min(gap_end);
+        (start < end).then_some(FetchRange::Trades(start, end))
     }
 }
 

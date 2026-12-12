@@ -1,51 +1,23 @@
 use super::layout::{IndicatorRebuildReason, IndicatorState};
 use data::chart::Basis;
-use data::chart::kline::{IndicatorUpdateScope, KlineData, KlineIndexChange};
-use data::store::CandleChange;
-use exchange::{Kline, TickerInfo, Timeframe, Trade};
+use data::chart::kline::{KlineData, KlineIndexChange};
+use exchange::{TickerInfo, Trade};
 
 pub enum DataUpdate<'a> {
-    HistoricalKlines {
-        timeframe: Timeframe,
-        ticker_info: TickerInfo,
-        klines: &'a [Kline],
-        is_batches_done: bool,
-        has_data: bool,
-    },
-    /// Refreshes only the chart's visual tail. The indicator engine consumes
-    /// committed historical snapshots, not this provisional websocket value.
-    LiveKline {
-        timeframe: Timeframe,
-        ticker_info: &'a TickerInfo,
-        change: CandleChange,
-    },
-    /// Updates a selected series' live trades and invalidates the open preview.
-    LiveTrades {
+    /// Tick-only: appends the original live batch to matching tick charts.
+    /// Time charts reconcile from the store instead of receiving payloads.
+    TickTrades {
         ticker_info: &'a TickerInfo,
         trades: &'a [Trade],
-    },
-    HistoricalTrades {
-        ticker_info: TickerInfo,
-        trades: &'a [Trade],
-        is_batches_done: bool,
     },
 }
 
 pub(super) enum DataUpdateEffect {
     Unchanged,
-    HistoricalChanged,
     LiveChanged,
 }
 
 impl DataUpdate<'_> {
-    pub(super) fn kline_timeframe(&self) -> Option<Timeframe> {
-        match self {
-            DataUpdate::HistoricalKlines { timeframe, .. }
-            | DataUpdate::LiveKline { timeframe, .. } => Some(*timeframe),
-            _ => None,
-        }
-    }
-
     pub(super) fn apply(
         &self,
         basis: Basis,
@@ -56,46 +28,13 @@ impl DataUpdate<'_> {
     ) -> DataUpdateEffect {
         let indicator_ids = indicators.incremental_ids();
         match self {
-            DataUpdate::HistoricalKlines {
+            DataUpdate::TickTrades {
                 ticker_info,
-                klines,
-                ..
+                trades,
             } => {
-                if !data
-                    .series()
-                    .iter()
-                    .any(|series| series.ticker_info == *ticker_info)
-                {
-                    return DataUpdateEffect::Unchanged;
-                }
-
-                let change =
-                    data.insert_historical_klines(*ticker_info, klines, basis, ticker_store);
-                let Some(update) = change else {
-                    return DataUpdateEffect::Unchanged;
-                };
-                if *ticker_info == data.base_ticker() {
-                    remap_indicator_outputs(data, indicators, update.index_change);
-                }
-                indicators.mark_for_candle_ticker(
-                    data,
-                    *ticker_info,
-                    if basis.is_time() {
-                        IndicatorRebuildReason::HistoricalDataChanged(update.scope)
-                    } else {
-                        IndicatorRebuildReason::BasisChanged
-                    },
-                );
-                DataUpdateEffect::HistoricalChanged
-            }
-            DataUpdate::LiveKline {
-                ticker_info,
-                change,
-                ..
-            } => {
-                let Some(update) = data.update_live_kline(
+                let Some(update) = data.ingest_tick_trades(
                     ticker_info,
-                    *change,
+                    trades,
                     basis,
                     &indicator_ids,
                     trade_data_enabled,
@@ -103,73 +42,13 @@ impl DataUpdate<'_> {
                 ) else {
                     return DataUpdateEffect::Unchanged;
                 };
-                if **ticker_info == data.base_ticker() {
-                    remap_indicator_outputs(data, indicators, update.index_change);
-                }
                 if let Some(scope) = update.rebuild_scope {
-                    indicators.mark_for_candle_ticker(
-                        data,
-                        **ticker_info,
-                        if !basis.is_time() && scope.is_full() {
-                            IndicatorRebuildReason::BasisChanged
-                        } else {
-                            IndicatorRebuildReason::HistoricalDataChanged(scope)
-                        },
-                    );
-                }
-                apply_live_state(
-                    data,
-                    indicators,
-                    update.coverage_frames,
-                    update.committed_bar,
-                    basis,
-                    trade_data_enabled,
-                    ticker_store,
-                );
-                DataUpdateEffect::LiveChanged
-            }
-            DataUpdate::LiveTrades {
-                ticker_info,
-                trades,
-            } => {
-                let update_indicator_ids =
-                    if data.has_closed_trade_correction(trades, basis, ticker_store) {
-                        indicator_ids
-                            .iter()
-                            .copied()
-                            .filter(|id| {
-                                !indicators.trade_request_affects_indicator(
-                                    *id,
-                                    data,
-                                    **ticker_info,
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        indicator_ids
-                    };
-                let Some(update) = data.insert_live_trades(
-                    ticker_info,
-                    trades,
-                    basis,
-                    &update_indicator_ids,
-                    trade_data_enabled,
-                    ticker_store,
-                ) else {
-                    return DataUpdateEffect::Unchanged;
-                };
-                if update.rebuild_scope.is_some() || update.closed_trade_correction {
-                    let scope = update.rebuild_scope.unwrap_or(IndicatorUpdateScope::Full);
-                    let reason = if !basis.is_time() && scope.is_full() {
+                    let reason = if scope.is_full() {
                         IndicatorRebuildReason::BasisChanged
                     } else {
                         IndicatorRebuildReason::HistoricalDataChanged(scope)
                     };
-                    if basis.is_time() {
-                        indicators.mark_for_trade_ticker(data, **ticker_info, reason);
-                    } else {
-                        indicators.mark_for_candle_ticker(data, **ticker_info, reason);
-                    }
+                    indicators.mark_for_candle_ticker(data, **ticker_info, reason);
                 }
                 apply_live_state(
                     data,
@@ -181,36 +60,6 @@ impl DataUpdate<'_> {
                     ticker_store,
                 );
                 DataUpdateEffect::LiveChanged
-            }
-            DataUpdate::HistoricalTrades {
-                ticker_info,
-                trades,
-                is_batches_done,
-            } => {
-                let change = data.insert_historical_trades(
-                    *ticker_info,
-                    trades,
-                    *is_batches_done,
-                    basis,
-                    ticker_store,
-                );
-                if !change {
-                    return DataUpdateEffect::Unchanged;
-                }
-                if basis.is_time() {
-                    indicators.mark_for_trade_ticker(
-                        data,
-                        *ticker_info,
-                        IndicatorRebuildReason::InputFetch,
-                    );
-                } else {
-                    indicators.mark_for_candle_ticker(
-                        data,
-                        *ticker_info,
-                        IndicatorRebuildReason::BasisChanged,
-                    );
-                }
-                DataUpdateEffect::HistoricalChanged
             }
         }
     }

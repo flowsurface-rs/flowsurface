@@ -562,16 +562,13 @@ impl HeatmapShader {
         }
     }
 
-    pub fn insert_trades(&mut self, buffer: &[Trade], update_t: UnixMs) {
-        if buffer.is_empty() {
+    fn insert_trades<'a>(&mut self, trades: impl Iterator<Item = &'a Trade>) {
+        let mut trades = trades.peekable();
+        if trades.peek().is_none() {
             return;
         }
 
-        let aggr_interval = self.depth_history.aggr_time;
-        let rounded_t = update_t.floor_to(aggr_interval);
-
-        self.trades
-            .ingest_trades_bucket(rounded_t, buffer, self.step);
+        self.trades.ingest_trades(trades);
 
         self.canvas_invalidation.mark_overlay_tooltip();
         self.canvas_invalidation.mark_overlay_scale_labels();

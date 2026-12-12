@@ -20,7 +20,7 @@ use data::{
     chart::Basis,
     layout::pane::{ContentKind, Settings, VisualConfig},
 };
-use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs, adapter::StreamKind, depth::Depth};
+use exchange::{TickerInfo, Timeframe, Trade, UnixMs, adapter::StreamKind};
 use iced::{
     Alignment, Element,
     widget::{button, pane_grid, row, space},
@@ -308,28 +308,24 @@ impl Content {
         }
     }
 
-    pub fn ingest_live_kline(
-        &mut self,
-        stream: &StreamKind,
-        change: data::store::CandleChange,
-        ticker_store: &data::TickerStore,
-    ) {
+    pub fn wants_candle_wakeup(
+        &self,
+        wakeups: &rustc_hash::FxHashSet<(TickerInfo, Timeframe)>,
+    ) -> bool {
+        match self {
+            Self::Kline {
+                chart: Some(chart), ..
+            } => chart.wants_candle_wakeup(wakeups),
+            _ => false,
+        }
+    }
+
+    pub fn reconcile_candle_wakeup(&mut self, ticker_store: &data::TickerStore) {
         if let Self::Kline {
             chart: Some(chart), ..
         } = self
-            && let StreamKind::Kline {
-                timeframe,
-                ticker_info,
-            } = stream
         {
-            chart.apply_data(
-                DataUpdate::LiveKline {
-                    timeframe: *timeframe,
-                    ticker_info,
-                    change,
-                },
-                ticker_store,
-            );
+            chart.reconcile_candle_wakeup(ticker_store);
         }
     }
 
@@ -348,9 +344,12 @@ impl Content {
             Self::Kline {
                 chart: Some(chart), ..
             } => {
+                if chart.basis().is_time() {
+                    return;
+                }
                 let ticker_info = stream.ticker_info();
                 chart.apply_data(
-                    DataUpdate::LiveTrades {
+                    DataUpdate::TickTrades {
                         ticker_info: &ticker_info,
                         trades,
                     },
@@ -371,13 +370,7 @@ impl Content {
         }
     }
 
-    pub fn ingest_live_depth(
-        &mut self,
-        stream: &StreamKind,
-        _depth: &Depth,
-        _update_t: UnixMs,
-        ticker_store: &data::TickerStore,
-    ) {
+    pub fn ingest_live_depth(&mut self, ticker_store: &data::TickerStore) {
         match self {
             Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
                 chart.sync_from_store(ticker_store);
@@ -388,7 +381,7 @@ impl Content {
                     panel.sync_from_store(ticker_store);
                 }
             }
-            _ => log::error!("No chart found for the stream: {stream:?}"),
+            _ => log::error!("No chart found for depth update"),
         }
     }
 
@@ -398,56 +391,6 @@ impl Content {
         } = self
         {
             chart.collect_active_fetch_keys(keys);
-        }
-    }
-
-    pub fn insert_historical_trades(
-        &mut self,
-        ticker_info: TickerInfo,
-        trades: &[Trade],
-        is_batches_done: bool,
-        ticker_store: &data::TickerStore,
-    ) -> Result<(), &'static str> {
-        if let Self::Kline {
-            chart: Some(chart), ..
-        } = self
-        {
-            chart.apply_data(
-                DataUpdate::HistoricalTrades {
-                    ticker_info,
-                    trades,
-                    is_batches_done,
-                },
-                ticker_store,
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) fn insert_historical_klines(
-        &mut self,
-        _tickers: impl IntoIterator<Item = TickerInfo>,
-        timeframe: Timeframe,
-        ticker_info: TickerInfo,
-        klines: &[Kline],
-        is_batches_done: bool,
-        has_data: bool,
-        ticker_store: &data::TickerStore,
-    ) {
-        if let Self::Kline {
-            chart: Some(chart), ..
-        } = self
-        {
-            chart.apply_data(
-                DataUpdate::HistoricalKlines {
-                    timeframe,
-                    ticker_info,
-                    klines,
-                    is_batches_done,
-                    has_data,
-                },
-                ticker_store,
-            );
         }
     }
 

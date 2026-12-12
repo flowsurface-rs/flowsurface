@@ -573,6 +573,13 @@ impl<I> StreamConfig<I> {
     }
 }
 
+#[derive(Debug)]
+pub struct TradePage {
+    pub trades: Vec<Trade>,
+    /// Exclusive end of the interval confirmed by this page.
+    pub next_from: UnixMs,
+}
+
 #[derive(Debug, Clone)]
 pub struct KlinePage {
     pub data: Vec<Kline>,

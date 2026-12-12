@@ -2,16 +2,13 @@ mod source;
 mod tpo;
 
 use data::chart::Basis;
-use data::chart::kline::series::KlineSeries;
-use data::chart::kline::{
-    FetchRange, KlineStudy, TpoAnchor, TpoBoundaryEdits, TpoProfile, TpoProfileStatus,
-};
 use data::chart::kline::{
     KlineData, RecurringKlineProfileIndex, StudyDataSource, VolumeProfileSchedule,
 };
+use data::chart::kline::{KlineStudy, TpoAnchor, TpoBoundaryEdits, TpoProfile, TpoProfileStatus};
 use exchange::adapter::Exchange;
 use exchange::unit::price::PriceStep;
-use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs};
+use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::source::ProfileKlineSource;
@@ -130,14 +127,6 @@ impl ProfilePlan {
     }
 }
 
-pub(super) enum ProfileTradeUpdate<'a> {
-    Live(&'a [Trade]),
-    Historical {
-        trades: &'a [Trade],
-        batches_done: bool,
-    },
-}
-
 #[derive(Debug, Clone, Copy)]
 pub enum TpoEditCommand {
     SplitAt(UnixMs),
@@ -171,10 +160,9 @@ impl ProfileState {
         timeframe: Timeframe,
         ticker_store: &data::TickerStore,
     ) -> bool {
-        if plan.uses_external_kline_source(basis)
-            && !self
-                .source
-                .sync_bars(ticker_store, data.base_ticker(), timeframe)
+        if !self
+            .source
+            .sync_version(ticker_store, data.base_ticker(), timeframe)
         {
             return false;
         }
@@ -228,20 +216,14 @@ impl ProfileState {
         if missing.is_empty() {
             return;
         }
-        let bars = if let Some((start, end)) = self.source.retained(source.timeframe) {
-            if basis == Basis::Time(source.timeframe) {
-                data.base_series()
-                    .map(|series| series.klines_in_range(start, end, ticker_store))
-                    .unwrap_or_default()
-            } else {
-                self.source
-                    .bars_ref(source.timeframe)
-                    .map(|bars| bars.values().copied().collect())
-                    .unwrap_or_default()
-            }
-        } else {
-            Vec::new()
-        };
+        let bars: Vec<_> = self
+            .source
+            .retained(source.timeframe)
+            .into_iter()
+            .flat_map(|(start, end)| {
+                ticker_store.klines_in_range(source.ticker, source.timeframe, start, end)
+            })
+            .collect();
         for interval in missing {
             let mut index = RecurringKlineProfileIndex::new(interval, source.price_step);
             index.upsert_bars(&bars);
@@ -283,50 +265,37 @@ impl ProfileState {
         plan.fetch_windows(visible_window, &tpo_ranges)
     }
 
-    pub(super) fn insert_profile_kline_bars(&mut self, timeframe: Timeframe, bars: &[Kline]) {
-        let changed = self.source.insert_bars(timeframe, bars);
-        if !self.recurring.is_empty()
-            && let Some(source) = self.source.bars_ref(timeframe)
-        {
-            let bars = changed
-                .iter()
-                .filter_map(|time| source.get(time).copied())
-                .collect::<Vec<_>>();
-            for index in self.recurring.values_mut() {
-                index.upsert_bars(&bars);
-            }
+    pub(super) fn sync_live_kline(
+        &mut self,
+        plan: &ProfilePlan,
+        basis: Basis,
+        data: &KlineData,
+        timeframe: Timeframe,
+        time: UnixMs,
+        store: &data::TickerStore,
+    ) -> bool {
+        let ticker = data.base_ticker();
+        if !self.source.apply_next_version(store, ticker, timeframe) {
+            return self.sync_kline_profiles(plan, basis, data, timeframe, store);
         }
-        self.tpo.mark_kline_bars_dirty(timeframe, &changed);
-    }
-
-    pub(super) fn apply_chart_kline_bars(&mut self, timeframe: Timeframe, bars: &[Kline]) {
-        let changed = bars
-            .iter()
-            .map(|bar| bar.time)
-            .filter(|time| self.source.is_active(timeframe, *time))
-            .collect::<Vec<_>>();
-        if !self.recurring.is_empty() {
-            let bars = bars
-                .iter()
-                .filter(|bar| self.source.is_active(timeframe, bar.time))
-                .copied()
-                .collect::<Vec<_>>();
-            for index in self.recurring.values_mut() {
-                index.upsert_bars(&bars);
-            }
+        if !self.source.is_active(timeframe, time) {
+            return false;
         }
-        self.tpo.mark_kline_bars_dirty(timeframe, &changed);
+        let Some(bar) = store
+            .kline_bars(ticker, timeframe)
+            .and_then(|bars| bars.get(&time))
+        else {
+            return false;
+        };
+        for index in self.recurring.values_mut() {
+            index.upsert_bars(std::slice::from_ref(&bar.kline));
+        }
+        self.tpo.mark_kline_bars_dirty(timeframe, &[time]);
+        true
     }
 
     pub(super) fn apply_edit(&mut self, edit: TpoEditCommand, anchor: TpoAnchor) {
         self.tpo.apply_edit(edit, anchor);
-    }
-
-    pub(super) fn profile_source_map(
-        &self,
-        timeframe: Timeframe,
-    ) -> Option<&BTreeMap<UnixMs, Kline>> {
-        self.source.bars_ref(timeframe)
     }
 
     pub(super) fn profile_source_range(&self, timeframe: Timeframe) -> Option<(UnixMs, UnixMs)> {
@@ -343,63 +312,16 @@ impl ProfileState {
         visible_span: u64,
         now: UnixMs,
         timeframe: Timeframe,
-        invalidate_tpo: bool,
-        chart_source: Option<&KlineSeries>,
-        ticker_store: &data::TickerStore,
-    ) -> bool {
-        let fallback_start = now.floor_to(Timeframe::D1);
+    ) {
+        let start = now.floor_to(Timeframe::D1);
+        let fallback = (start, start.offset_by_timeframe(Timeframe::D1, 1));
         let windows = if windows.is_empty() {
-            vec![(
-                fallback_start,
-                fallback_start.offset_by_timeframe(Timeframe::D1, 1),
-            )]
+            std::slice::from_ref(&fallback)
         } else {
-            windows.to_vec()
+            windows
         };
-        let previous = self.source.retained(timeframe);
-        let changed = self
-            .source
-            .configure_retention(&windows, visible_span, timeframe);
-        if changed && let Some((start, end)) = self.source.retained(timeframe) {
-            for index in self.recurring.values_mut() {
-                index.retain_range(start, end);
-            }
-            if !self.recurring.is_empty()
-                && let Some(series) = chart_source
-            {
-                let bars = match previous {
-                    Some((previous_start, previous_end)) => {
-                        let mut bars =
-                            series.klines_in_range(start, end.min(previous_start), ticker_store);
-                        bars.extend(series.klines_in_range(
-                            start.max(previous_end),
-                            end,
-                            ticker_store,
-                        ));
-                        bars
-                    }
-                    None => series.klines_in_range(start, end, ticker_store),
-                };
-                for index in self.recurring.values_mut() {
-                    index.upsert_bars(&bars);
-                }
-            }
-        }
-        if changed && invalidate_tpo {
-            self.tpo.invalidate();
-        }
-        changed
-    }
-
-    pub(super) fn profile_fetch_ranges(
-        &mut self,
-        windows: &[(UnixMs, UnixMs)],
-        now: UnixMs,
-        ticker_info: TickerInfo,
-        timeframe: Timeframe,
-    ) -> Vec<(FetchRange, Vec<TickerInfo>)> {
         self.source
-            .fetch_ranges(windows, now, ticker_info, timeframe)
+            .configure_retention(windows, visible_span, timeframe);
     }
 
     pub(super) fn clear_kline_source(&mut self) {
@@ -410,7 +332,7 @@ impl ProfileState {
     pub(super) fn rebuild_tpo_from_klines(
         &mut self,
         study: Option<KlineStudy>,
-        chart_source: Option<&data::chart::kline::series::KlineSeries>,
+        ticker: TickerInfo,
         price_step: PriceStep,
         source_timeframe: Timeframe,
         now: UnixMs,
@@ -432,14 +354,9 @@ impl ProfileState {
                 if start >= end {
                     return Vec::new();
                 }
-                if let Some(series) = chart_source {
-                    series.klines_in_range(start, end, ticker_store)
-                } else {
-                    source
-                        .bars_ref(source_timeframe)
-                        .map(|bars| bars.range(start..end).map(|(_, bar)| *bar).collect())
-                        .unwrap_or_default()
-                }
+                ticker_store
+                    .klines_in_range(ticker, source_timeframe, start, end)
+                    .collect()
             },
             price_step,
             source_timeframe,
@@ -464,8 +381,8 @@ impl ProfileState {
         self.tpo.clear_source()
     }
 
-    pub(super) fn apply_trade_update(&mut self, update: ProfileTradeUpdate<'_>) {
-        self.tpo.apply_trade_update(update);
+    pub(super) fn apply_trade_update(&mut self, trades: &[Trade]) {
+        self.tpo.mark_live_trades_dirty(trades);
     }
 
     pub(super) fn invalidate_tpo(&mut self) {

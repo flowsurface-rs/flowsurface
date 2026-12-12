@@ -253,12 +253,10 @@ impl Flowsurface {
                             data::store::DepthSubscription::from_stream(&stream)
                         {
                             self.ticker_store
-                                .insert_depth(subscription, Arc::clone(&depth), update_t);
+                                .insert_depth(subscription, depth, update_t);
                         }
                         let task = dashboard.ingest_live_depth(
                             &stream,
-                            update_t,
-                            depth,
                             &self.ticker_store,
                             main_window_id,
                         );
@@ -267,6 +265,7 @@ impl Flowsurface {
                     exchange::Event::TradesReceived(stream, update_t, buffer) => {
                         let ticker = stream.ticker_info();
                         self.ticker_store.push_trades(ticker, &buffer);
+                        self.ticker_store.enforce_budget(Some(ticker));
                         let task = dashboard.ingest_live_trades(
                             &stream,
                             &buffer,
@@ -296,7 +295,7 @@ impl Flowsurface {
                                     .kline_time_index(ticker_info, timeframe)
                                     .last()
                                     .is_none_or(|&last| kline.time > last);
-                            let changes = self.ticker_store.upsert_live_kline(
+                            let wakeups = self.ticker_store.upsert_live_kline(
                                 ticker_info,
                                 timeframe,
                                 kline,
@@ -304,9 +303,8 @@ impl Flowsurface {
                                 now,
                             );
 
-                            let task = dashboard.ingest_live_kline_changes(
-                                ticker_info,
-                                &changes,
+                            let task = dashboard.ingest_candle_wakeups(
+                                &wakeups,
                                 &self.ticker_store,
                                 main_window_id,
                                 true,
@@ -336,84 +334,128 @@ impl Flowsurface {
                 if !self.fetch_coordinator.on_event(&event) {
                     return Task::none();
                 }
-                let event = match event {
+
+                let mut candle_wakeups: rustc_hash::FxHashSet<(
+                    exchange::TickerInfo,
+                    exchange::Timeframe,
+                )> = rustc_hash::FxHashSet::default();
+                let mut wake_all_panes = false;
+                match event {
+                    connector::fetcher::FetchEvent::TradeBatch {
+                        ticker,
+                        batch,
+                        from,
+                        to,
+                        ..
+                    } => {
+                        self.ticker_store
+                            .insert_trade_history(ticker, from, to, batch);
+                        wake_all_panes = true;
+                    }
                     connector::fetcher::FetchEvent::OpenInterest {
                         ticker,
                         timeframe,
+                        from,
+                        to,
                         series,
                         ..
                     } => {
                         self.ticker_store
                             .insert_oi_batch(ticker, timeframe, &series);
-                        return Task::none();
+                        self.fetch_coordinator.defer_ranges(
+                            connector::fetcher::FetchKey::OpenInterest { ticker, timeframe },
+                            self.ticker_store
+                                .missing_oi_ranges(ticker, timeframe, from, to),
+                        );
+                        wake_all_panes = true;
                     }
-                    event => event,
-                };
-
-                let main_window_id = self.main_window.id;
-                let mut resampled_1m_changes = None;
-
-                match &event {
                     connector::fetcher::FetchEvent::KlineBatch {
-                        id: Some(_),
                         ticker,
                         timeframe,
                         bars,
                         ..
                     } if !bars.is_empty() => {
-                        if *timeframe == exchange::Timeframe::M1 {
+                        if timeframe == exchange::Timeframe::M1 {
                             let active_higher = self
                                 .layout_manager
                                 .active_dashboard_mut()
                                 .map(|dashboard| {
                                     dashboard
-                                        .active_higher_kline_timeframes(*ticker, main_window_id)
+                                        .active_higher_kline_timeframes(ticker, self.main_window.id)
                                 })
                                 .unwrap_or_default();
-                            let mut changes = self.ticker_store.insert_1m_backfill(
-                                *ticker,
-                                bars,
+                            candle_wakeups.extend(self.ticker_store.insert_1m_backfill(
+                                ticker,
+                                &bars,
                                 &active_higher,
                                 exchange::UnixMs::now(),
-                            );
-                            changes.remove(&exchange::Timeframe::M1);
-                            if !changes.is_empty() {
-                                resampled_1m_changes = Some((*ticker, changes));
-                            }
+                            ));
                         } else {
                             self.ticker_store
-                                .insert_kline_batch(*ticker, *timeframe, bars);
+                                .insert_kline_batch(ticker, timeframe, &bars);
+                            candle_wakeups.insert((ticker, timeframe));
                         }
                     }
                     connector::fetcher::FetchEvent::Failed { error, .. } => {
-                        self.notifications.push(Toast::error(error.clone()));
+                        self.notifications.push(Toast::error(error));
                     }
                     _ => {}
                 }
-
-                if let Some(dashboard) = self.layout_manager.active_dashboard_mut() {
-                    let mut tasks =
-                        vec![dashboard.on_fetch_event(&event, &self.ticker_store, main_window_id)];
-                    if let Some((ticker, changes)) = resampled_1m_changes {
-                        tasks.push(dashboard.ingest_live_kline_changes(
-                            ticker,
-                            &changes,
-                            &self.ticker_store,
-                            main_window_id,
-                            false,
-                        ));
+                if wake_all_panes || !candle_wakeups.is_empty() {
+                    let main_window_id = self.main_window.id;
+                    if let Some(dashboard) = self.layout_manager.active_dashboard_mut() {
+                        if wake_all_panes {
+                            dashboard.sync_all_panes(&self.ticker_store, main_window_id);
+                        }
+                        if !candle_wakeups.is_empty() {
+                            let _ = dashboard.ingest_candle_wakeups(
+                                &candle_wakeups,
+                                &self.ticker_store,
+                                main_window_id,
+                                false,
+                            );
+                        }
                     }
-                    return self.map_dashboard_task(Task::batch(tasks), None);
                 }
-
                 return Task::none();
             }
             Message::Tick(now) => {
                 let main_window_id = self.main_window.id;
-                let Some(dashboard) = self.layout_manager.active_dashboard_mut() else {
-                    return Task::none();
-                };
+                let dashboard = self.layout_manager.active_dashboard_mut();
 
+                let interests = if connector::fetcher::is_trade_fetch_enabled() {
+                    dashboard.as_ref().map_or_else(Vec::new, |dashboard| {
+                        dashboard.trade_interests(&self.ticker_store, main_window_id)
+                    })
+                } else {
+                    Vec::new()
+                };
+                let (windows, gaps): (Vec<_>, Vec<_>) = interests.into_iter().unzip();
+                self.ticker_store.set_trade_interests(windows);
+                self.ticker_store.enforce_budget(None);
+                let recovery_demands = if connector::fetcher::is_trade_fetch_enabled() {
+                    match &dashboard {
+                        Some(dashboard) => dashboard.trade_recovery_demands(
+                            &self.ticker_store,
+                            main_window_id,
+                        ),
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let trades = self
+                    .fetch_coordinator
+                    .dispatch_trade_interests(
+                        &self.data_sources,
+                        &self.ticker_store,
+                        gaps.into_iter().flatten().chain(recovery_demands),
+                    )
+                    .map(Message::FetchEvent);
+
+                let Some(dashboard) = dashboard else {
+                    return trades;
+                };
                 let task = dashboard.tick(
                     now,
                     &self.data_sources,
@@ -421,7 +463,7 @@ impl Flowsurface {
                     &self.fetch_coordinator,
                     main_window_id,
                 );
-                return self.map_dashboard_task(task, None);
+                return Task::batch([trades, self.map_dashboard_task(task, None)]);
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
             Message::WindowScaleFactorUpdated {

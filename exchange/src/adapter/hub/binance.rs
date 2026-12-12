@@ -1,6 +1,9 @@
 use crate::{
-    Event, OpenInterest, PushFrequency, Ticker, TickerInfo, Timeframe, Trade, UnixMs,
-    adapter::{Exchange, KlinePage, MarketKind, StreamTicksize, limiter::DynamicRateLimiterConfig},
+    Event, OpenInterest, PushFrequency, Ticker, TickerInfo, Timeframe, UnixMs,
+    adapter::{
+        Exchange, KlinePage, MarketKind, StreamTicksize, TradePage,
+        limiter::DynamicRateLimiterConfig,
+    },
     depth::DepthPayload,
     unit::{ContractSize, qty::RawQtyUnit},
 };
@@ -185,12 +188,14 @@ impl BinanceHandle {
         &self,
         ticker: TickerInfo,
         from_time: UnixMs,
+        to: UnixMs,
         data_path: Option<PathBuf>,
-    ) -> Result<Vec<Trade>, AdapterError> {
+    ) -> Result<TradePage, AdapterError> {
         self.request_port
             .request(move |reply| BinanceCommand::Trades {
                 ticker,
                 from_time,
+                to,
                 data_path,
                 reply,
             })
@@ -346,14 +351,16 @@ impl super::FetchCommandHandler<BinanceMarketScope> for Worker {
         &mut self,
         ticker_info: TickerInfo,
         from_time: UnixMs,
+        to: UnixMs,
         data_path: Option<PathBuf>,
-    ) -> futures::future::BoxFuture<'_, Result<Vec<Trade>, AdapterError>> {
+    ) -> futures::future::BoxFuture<'_, Result<TradePage, AdapterError>> {
         let market = ticker_info.market_type();
         Box::pin(async move {
             fetch::fetch_trades(
                 self.hub_for_market(market),
                 ticker_info,
                 from_time,
+                to,
                 data_path,
             )
             .await

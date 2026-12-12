@@ -1,4 +1,4 @@
-use super::profile::{ProfilePlan, ProfileState, ProfileTradeUpdate, TpoEditCommand};
+use super::profile::{ProfilePlan, ProfileState, TpoEditCommand};
 use super::updates::{DataUpdate, DataUpdateEffect};
 use crate::widget::chart::kline::studies::{
     BigTradesObject, ProfileBarSource, StudyObject, StudyObjectEvent, TpoInteraction, TpoObject,
@@ -7,7 +7,7 @@ use crate::widget::chart::kline::studies::{
 use crate::widget::chart::kline::{KlineWidget, StudiesLegend, StudyLegendRow};
 use data::chart::Basis;
 use data::chart::kline::{
-    FetchBatch, FetchRange, KlineData, SettingsSnapshot, TpoBoundaryEdits, TpoProfileStatus,
+    FetchRange, KlineData, SettingsSnapshot, TpoBoundaryEdits, TpoProfileStatus,
 };
 use data::chart::kline::{KlineStudy, KlineStudyId, SourceConstraint, StudyDataSource};
 use exchange::adapter::StreamKind;
@@ -68,14 +68,13 @@ impl StudyState {
         &mut self,
         basis: Basis,
         data: &KlineData,
-        timeframe: Timeframe,
-        ticker_store: &data::TickerStore,
+        store: &data::TickerStore,
     ) -> bool {
         let plan = self.profile_plan(basis, data);
-        plan.kline_source_timeframe == Some(timeframe)
-            && self
-                .profiles
-                .sync_kline_profiles(&plan, basis, data, timeframe, ticker_store)
+        plan.kline_source_timeframe.is_some_and(|timeframe| {
+            self.profiles
+                .sync_kline_profiles(&plan, basis, data, timeframe, store)
+        })
     }
 
     fn active_big_trades_threshold(&self) -> Option<u64> {
@@ -105,9 +104,9 @@ impl StudyState {
         }
         self.profiles
             .configure_recurring_profiles(&plan, basis, data, ticker_store);
-        data.configure_recurring_profile_intervals(&plan.recurring_trade_profiles);
+        data.configure_recurring_profile_intervals(&plan.recurring_trade_profiles, ticker_store);
         let big_trades_threshold = self.active_big_trades_threshold();
-        data.configure_big_trades_threshold(big_trades_threshold);
+        data.configure_big_trades_threshold(big_trades_threshold, ticker_store);
         if plan.tpo_study.is_none() {
             self.profiles.clear_tpo_source();
         }
@@ -134,13 +133,9 @@ impl StudyState {
                 let source_timeframe = plan
                     .kline_source_timeframe
                     .expect("Kline TPO requires a Kline source timeframe");
-                let chart_source = match basis {
-                    Basis::Time(timeframe) if timeframe == source_timeframe => data.base_series(),
-                    _ => None,
-                };
                 self.profiles.rebuild_tpo_from_klines(
                     Some(study),
-                    chart_source,
+                    data.base_ticker(),
                     price_step,
                     source_timeframe,
                     now,
@@ -149,7 +144,18 @@ impl StudyState {
             }
             StudyDataSource::Trades => {
                 let series = data.base_series();
-                let trades = series.map(|series| series.raw_trades()).unwrap_or_default();
+                let shared;
+                let trades = if basis.is_time() {
+                    if series.is_none_or(|series| !series.time_trades_are_current(ticker_store)) {
+                        return false;
+                    }
+                    shared = ticker_store.time_chart_trades(data.base_ticker());
+                    &shared
+                } else {
+                    series
+                        .map(|series| series.tick_trade_log())
+                        .unwrap_or_default()
+                };
                 let trade_sequence_id = series.map(|series| series.trade_sequence_id());
 
                 let profile_status = move |_: UnixMs, end: UnixMs| {
@@ -178,97 +184,57 @@ impl StudyState {
         data: &KlineData,
         window: Option<(UnixMs, UnixMs)>,
         now: UnixMs,
-        batches: &mut Vec<FetchBatch>,
-        ticker_store: &data::TickerStore,
+        store: &data::TickerStore,
     ) -> Vec<(FetchRange, Vec<TickerInfo>)> {
-        let profile_plan = self.profile_plan(basis, data);
-        let base_ticker = data.base_ticker();
+        let plan = self.profile_plan(basis, data);
+        let Some(timeframe) = plan.kline_source_timeframe else {
+            return Vec::new();
+        };
+        let ticker = data.base_ticker();
+        let windows = self.profiles.kline_fetch_windows(&plan, window, now);
+        let visible_span = window
+            .map(|(start, end)| end.saturating_diff(start))
+            .filter(|span| *span > 0)
+            .unwrap_or(Timeframe::D1.to_milliseconds());
         self.profiles
-            .configure_recurring_profiles(&profile_plan, basis, data, ticker_store);
-        if let Some(source_timeframe) = profile_plan.kline_source_timeframe {
-            let windows = self
-                .profiles
-                .kline_fetch_windows(&profile_plan, window, now);
-            let visible_span = window
-                .map(|(start, end)| end.saturating_diff(start))
-                .filter(|span| *span > 0)
-                .unwrap_or(Timeframe::D1.to_milliseconds());
-
-            let _source_changed = self.profiles.configure_source_retention(
-                &windows,
-                visible_span,
-                now,
-                source_timeframe,
-                profile_plan
-                    .tpo_study
-                    .is_some_and(|study| study.source() == StudyDataSource::Kline),
-                data.base_series()
-                    .filter(|_| basis == Basis::Time(source_timeframe)),
-                ticker_store,
-            );
-
-            if matches!(basis, Basis::Time(timeframe) if timeframe == source_timeframe) {
-                if let Some((retained_start, retained_end)) =
-                    self.profiles.profile_source_range(source_timeframe)
-                {
-                    let latest = now.floor_to(source_timeframe);
-                    for (start, end) in windows {
-                        let start = start.max(retained_start).floor_to(source_timeframe);
-                        let end = end
-                            .min(retained_end)
-                            .saturating_add(source_timeframe.to_milliseconds() - 1)
-                            .floor_to(source_timeframe)
-                            .min(latest);
-                        if start < end {
-                            let missing = ticker_store.missing_kline_ranges(
-                                base_ticker,
-                                source_timeframe,
-                                start,
-                                end,
-                            );
-                            for (from, to) in missing {
-                                batches.push(FetchBatch {
-                                    range: FetchRange::Kline(from, to),
-                                    tickers: vec![base_ticker],
-                                });
-                            }
-                        }
-                    }
-                }
-                Vec::new()
-            } else {
-                self.profiles
-                    .profile_fetch_ranges(&windows, now, base_ticker, source_timeframe)
-            }
-        } else {
-            Vec::new()
+            .configure_source_retention(&windows, visible_span, now, timeframe);
+        if !self
+            .profiles
+            .sync_kline_profiles(&plan, basis, data, timeframe, store)
+        {
+            self.profiles
+                .configure_recurring_profiles(&plan, basis, data, store);
         }
-    }
 
-    fn accepts_kline_source(
-        &self,
-        basis: Basis,
-        data: &KlineData,
-        timeframe: Timeframe,
-        ticker_info: TickerInfo,
-    ) -> bool {
-        self.profile_plan(basis, data).kline_source_timeframe == Some(timeframe)
-            && ticker_info == data.base_ticker()
-    }
-
-    pub(super) fn insert_historical_klines(
-        &mut self,
-        basis: Basis,
-        data: &KlineData,
-        timeframe: Timeframe,
-        ticker_info: TickerInfo,
-        klines: &[exchange::Kline],
-    ) -> bool {
-        if !self.accepts_kline_source(basis, data, timeframe, ticker_info) {
-            return false;
-        }
-        self.profiles.insert_profile_kline_bars(timeframe, klines);
-        true
+        let Some((retained_start, retained_end)) = self.profiles.profile_source_range(timeframe)
+        else {
+            return Vec::new();
+        };
+        let cutoff = now.floor_to(timeframe);
+        windows
+            .into_iter()
+            .flat_map(|(start, end)| {
+                let start = start.max(retained_start).floor_to(timeframe);
+                let end = end
+                    .min(retained_end)
+                    .saturating_add(timeframe.to_milliseconds() - 1)
+                    .floor_to(timeframe)
+                    .min(cutoff);
+                store
+                    .missing_kline_ranges(ticker, timeframe, start, end)
+                    .into_iter()
+                    .map(move |(from, to)| {
+                        (
+                            FetchRange::ProfileKline {
+                                timeframe,
+                                from,
+                                to,
+                            },
+                            vec![ticker],
+                        )
+                    })
+            })
+            .collect()
     }
 
     pub(super) fn apply_live_kline(
@@ -276,18 +242,16 @@ impl StudyState {
         basis: Basis,
         data: &KlineData,
         timeframe: Timeframe,
-        ticker_info: TickerInfo,
-        kline: &exchange::Kline,
+        ticker: TickerInfo,
+        time: UnixMs,
+        store: &data::TickerStore,
     ) -> bool {
         let plan = self.profile_plan(basis, data);
-        if !plan.uses_external_kline_source(basis)
-            || !self.accepts_kline_source(basis, data, timeframe, ticker_info)
-        {
-            return false;
-        }
-        self.profiles
-            .insert_profile_kline_bars(timeframe, std::slice::from_ref(kline));
-        true
+        ticker == data.base_ticker()
+            && plan.kline_source_timeframe == Some(timeframe)
+            && self
+                .profiles
+                .sync_live_kline(&plan, basis, data, timeframe, time, store)
     }
 
     pub(super) fn configure_widget<'a>(
@@ -296,7 +260,7 @@ impl StudyState {
         basis: Basis,
         data: &KlineData,
         trade_data_enabled: bool,
-        chart_revision: u64,
+        store: &data::TickerStore,
     ) -> KlineWidget<'a> {
         let plan = self.profile_plan(basis, data);
         let active_studies = self.active();
@@ -304,25 +268,17 @@ impl StudyState {
         let tpo_colors = tpo_study
             .filter(|study| study.visible())
             .and_then(|study| study.tpo_colors());
-        let profile_bars = match plan.kline_source_timeframe {
-            Some(timeframe) if matches!(basis, Basis::Time(chart) if chart == timeframe) => {
-                self.profiles.profile_source_range(timeframe).map_or(
-                    ProfileBarSource::Empty,
-                    |retained| ProfileBarSource::Chart {
-                        retained,
-                        revision: chart_revision,
-                    },
-                )
-            }
-            Some(timeframe) => self.profiles.profile_source_map(timeframe).map_or(
-                ProfileBarSource::Empty,
-                |bars| ProfileBarSource::External {
-                    bars,
-                    revision: self.profiles.source_revision(),
-                },
-            ),
-            None => ProfileBarSource::Empty,
-        };
+        let profile_bars = plan
+            .kline_source_timeframe
+            .and_then(|timeframe| {
+                let retained = self.profiles.profile_source_range(timeframe)?;
+                Some(ProfileBarSource::Store {
+                    timeframe,
+                    retained,
+                    version: store.kline_version(data.base_ticker(), timeframe),
+                })
+            })
+            .unwrap_or(ProfileBarSource::Empty);
         let chart = if let Some(study) = tpo_study {
             chart.with_study_object(StudyObject::Tpo(TpoObject::new(
                 study.id(),
@@ -382,42 +338,11 @@ impl StudyState {
             return;
         }
         match update {
-            DataUpdate::HistoricalKlines {
-                timeframe,
-                ticker_info,
-                klines,
-                ..
-            } if *ticker_info == base_ticker
-                && matches!(effect, DataUpdateEffect::HistoricalChanged) =>
-            {
-                self.profiles.apply_chart_kline_bars(*timeframe, klines);
-            }
-            DataUpdate::LiveKline {
-                timeframe,
-                ticker_info,
-                change,
-            } if **ticker_info == base_ticker => {
-                self.profiles
-                    .apply_chart_kline_bars(*timeframe, std::slice::from_ref(&change.kline));
-            }
-            DataUpdate::LiveTrades {
+            DataUpdate::TickTrades {
                 ticker_info,
                 trades,
             } if **ticker_info == base_ticker => {
-                self.profiles
-                    .apply_trade_update(ProfileTradeUpdate::Live(trades));
-            }
-            DataUpdate::HistoricalTrades {
-                ticker_info,
-                trades,
-                is_batches_done,
-                ..
-            } if *ticker_info == base_ticker => {
-                self.profiles
-                    .apply_trade_update(ProfileTradeUpdate::Historical {
-                        trades,
-                        batches_done: *is_batches_done,
-                    });
+                self.profiles.apply_trade_update(trades);
             }
             _ => {}
         }

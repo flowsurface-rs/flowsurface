@@ -43,7 +43,7 @@ use data::{
     stream::PersistStreamKind,
 };
 use exchange::{
-    Kline, StreamPairKind, TickMultiplier, TickerInfo, Timeframe,
+    StreamPairKind, TickMultiplier, TickerInfo,
     adapter::{StreamKind, StreamTicksize},
     unit::PriceStep,
 };
@@ -342,30 +342,6 @@ impl State {
 
     pub fn collect_active_fetch_keys(&self, keys: &mut rustc_hash::FxHashSet<FetchKey>) {
         self.content.collect_active_fetch_keys(keys);
-    }
-
-    pub fn insert_hist_klines(
-        &mut self,
-        timeframe: Timeframe,
-        ticker_info: TickerInfo,
-        klines: &[Kline],
-        is_batches_done: bool,
-        has_data: bool,
-        ticker_store: &data::TickerStore,
-    ) {
-        self.content.insert_historical_klines(
-            self.streams
-                .ready_iter()
-                .into_iter()
-                .flatten()
-                .map(|stream| stream.ticker_info()),
-            timeframe,
-            ticker_info,
-            klines,
-            is_batches_done,
-            has_data,
-            ticker_store,
-        );
     }
 
     fn has_stream(&self) -> bool {

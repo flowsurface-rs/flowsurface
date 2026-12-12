@@ -262,6 +262,8 @@ pub struct KlineWidget<'a> {
     candlestick: CandlestickConfig,
     footprint: FootprintConfig,
     trade_data_enabled: bool,
+    candle_inputs_current: bool,
+    trade_inputs_current: bool,
     basis: Basis,
     horizontal_world: HorizontalWorld,
     known_plot_width: Option<f32>,
@@ -308,6 +310,8 @@ impl<'a> KlineWidget<'a> {
             candlestick: CandlestickConfig::default(),
             footprint: FootprintConfig::default(),
             trade_data_enabled: false,
+            candle_inputs_current: true,
+            trade_inputs_current: true,
             basis,
             horizontal_world: HorizontalWorld::new(DEFAULT_HORIZONTAL_SPACING_PX, 0.0),
             known_plot_width: None,
@@ -352,6 +356,20 @@ impl<'a> KlineWidget<'a> {
     pub fn with_trade_data_enabled(mut self, enabled: bool) -> Self {
         self.trade_data_enabled = enabled;
         self
+    }
+
+    pub fn with_candle_inputs_current(mut self, current: bool) -> Self {
+        self.candle_inputs_current = current;
+        self
+    }
+
+    pub fn with_trade_inputs_current(mut self, current: bool) -> Self {
+        self.trade_inputs_current = current;
+        self
+    }
+
+    fn effective_trade_data_enabled(&self) -> bool {
+        self.trade_data_enabled && self.trade_inputs_current
     }
 
     pub fn with_coordinate_state(
@@ -423,7 +441,7 @@ impl<'a> KlineWidget<'a> {
                 footprint: &self.footprint,
             },
             study_objects: &self.study_objects,
-            trade_data_enabled: self.trade_data_enabled,
+            trade_data_enabled: self.effective_trade_data_enabled(),
         }
     }
 
@@ -454,6 +472,7 @@ impl<'a> KlineWidget<'a> {
             host: self.indicator_host,
             instances: self.indicator_instances,
             presentation: &self.indicator_presentation,
+            force_unavailable: !self.candle_inputs_current,
         }
     }
 
@@ -1437,7 +1456,7 @@ impl<'a> KlineWidget<'a> {
             coordinates: self.coordinates(),
             min_x_unit: autoscale_min_x_unit,
             max_x_unit: autoscale_max_x_unit,
-            include_footprint_range: self.trade_data_enabled && self.footprint.visible,
+            include_footprint_range: self.effective_trade_data_enabled() && self.footprint.visible,
         };
         let primary_value_precision = self.panel_value_precision(primary_panel);
         let primary_value_scale = self.panel_value_scale(primary_panel);
@@ -1587,7 +1606,7 @@ impl<'a> KlineWidget<'a> {
             None
         };
 
-        if self.trade_data_enabled && show_legends {
+        if self.effective_trade_data_enabled() && show_legends {
             scene.chrome.footprint_legend = chrome::legend::FootprintLegendLayout::new(
                 &base.layout,
                 primary_panel,
@@ -1852,7 +1871,8 @@ where
                             .indicators()
                             .indicator_panel_value_id(panel_index)
                             .is_some_and(|value_id| {
-                                self.indicator_presentation.is_loading(value_id)
+                                !self.candle_inputs_current
+                                    || self.indicator_presentation.is_loading(value_id)
                             })
                 });
 

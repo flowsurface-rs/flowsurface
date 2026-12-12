@@ -5,7 +5,7 @@ use crate::layout::{ChartResourcesMessage, SharedChartResources};
 use crate::{
     connector::{
         client::DataSources,
-        fetcher::{self, FetchDemand, FetchEvent, FetchKey},
+        fetcher::{self, FetchDemand, FetchKey},
         stream::ResolvedStream,
     },
     screen::tickers_table::TickersTable,
@@ -21,7 +21,7 @@ use data::{
     stream::PersistStreamKind,
 };
 use exchange::{
-    PushFrequency, StreamPairKind, TickerInfo, Timeframe, Trade, UnixMs, depth::Depth,
+    PushFrequency, StreamPairKind, TickerInfo, Timeframe, Trade, UnixMs,
     adapter::{
         AdapterHandles, MAX_KLINE_STREAMS_PER_STREAM, MAX_TRADE_TICKERS_PER_STREAM, StreamConfig,
         StreamKind, StreamTicksize, UniqueStreams,
@@ -854,69 +854,28 @@ impl Dashboard {
         }
     }
 
-    pub fn on_fetch_event(
-        &mut self,
-        event: &FetchEvent,
-        ticker_store: &data::TickerStore,
+    pub fn trade_recovery_demands(
+        &self,
+        store: &data::TickerStore,
         main_window: window::Id,
-    ) -> Task<Message> {
-        match event {
-            FetchEvent::KlineBatch {
-                ticker,
-                timeframe,
-                bars,
-                is_done,
-                has_data,
-                ..
-            } => {
-                let stored = ticker_store.kline_bars(*ticker, *timeframe);
-                let bars: Vec<_> = bars
-                    .iter()
-                    .filter_map(|bar| stored?.get(&bar.time).map(|stored| stored.kline))
-                    .collect();
-                for (_, _, pane_state) in self.iter_all_panes_mut(main_window) {
-                    if pane_state.has_ticker(*ticker) {
-                        pane_state.insert_hist_klines(
-                            *timeframe,
-                            *ticker,
-                            &bars,
-                            *is_done,
-                            *has_data,
-                            ticker_store,
-                        );
-                    }
+    ) -> Vec<FetchDemand> {
+        let maximized = self.panes.maximized();
+        self.iter_all_panes(main_window)
+            .flat_map(|(window, pane, state)| {
+                let pane::Content::Kline {
+                    chart: Some(chart), ..
+                } = &state.content
+                else {
+                    return Vec::new();
+                };
+                let hidden =
+                    window == main_window && maximized.is_some_and(|visible| pane != visible);
+                if hidden {
+                    return Vec::new();
                 }
-            }
-            FetchEvent::TradeBatch {
-                ticker,
-                batch,
-                until_time,
-                is_done,
-                ..
-            } => {
-                let filtered: Vec<Trade> = batch
-                    .iter()
-                    .copied()
-                    .filter(|trade| trade.time <= *until_time)
-                    .collect();
-
-                for (_, _, pane_state) in self.iter_all_panes_mut(main_window) {
-                    if pane_state.has_ticker(*ticker) {
-                        let _ = pane_state.content.insert_historical_trades(
-                            *ticker,
-                            &filtered,
-                            *is_done,
-                            ticker_store,
-                        );
-                    }
-                }
-            }
-            FetchEvent::OpenInterest { .. }
-            | FetchEvent::KlineRangeFinished { .. }
-            | FetchEvent::Failed { .. } => {}
-        }
-
-        Task::none()
+                chart.trade_recovery_demands(store).collect()
+            })
+            .collect()
     }
 
     pub fn active_tickers(&self, main_window: window::Id) -> Vec<TickerInfo> {
@@ -930,6 +889,28 @@ impl Dashboard {
             }
         }
         tickers
+    }
+
+    pub fn trade_interests(
+        &self,
+        store: &data::TickerStore,
+        main_window: window::Id,
+    ) -> Vec<(data::store::TradeInterest, Option<FetchDemand>)> {
+        let maximized = self.panes.maximized();
+        self.iter_all_panes(main_window)
+            .filter_map(|(window, pane, state)| {
+                let pane::Content::Kline {
+                    chart: Some(chart), ..
+                } = &state.content
+                else {
+                    return None;
+                };
+                let (interest, gap) = chart.trade_interest(store)?;
+                let hidden =
+                    window == main_window && maximized.is_some_and(|visible| pane != visible);
+                Some((interest, if hidden { None } else { gap }))
+            })
+            .collect()
     }
 
     pub fn active_fetch_keys(&self, main_window: window::Id) -> rustc_hash::FxHashSet<FetchKey> {
@@ -962,10 +943,9 @@ impl Dashboard {
         timeframes
     }
 
-    pub fn ingest_live_kline_changes(
+    pub fn ingest_candle_wakeups(
         &mut self,
-        ticker_info: TickerInfo,
-        changes: &rustc_hash::FxHashMap<Timeframe, Vec<data::store::CandleChange>>,
+        wakeups: &rustc_hash::FxHashSet<(TickerInfo, Timeframe)>,
         ticker_store: &data::TickerStore,
         main_window: window::Id,
         refresh_on_unmatched: bool,
@@ -974,51 +954,30 @@ impl Dashboard {
 
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, pane_state)| {
-                let matching_timeframes: Vec<Timeframe> = pane_state
-                    .streams
-                    .ready_iter()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|stream| match *stream {
-                        StreamKind::Kline {
-                            ticker_info: t,
-                            timeframe,
-                        } if t == ticker_info => Some(timeframe),
-                        _ => None,
-                    })
-                    .collect();
-
-                for timeframe in matching_timeframes {
+                if pane_state.content.wants_candle_wakeup(wakeups) {
+                    pane_state.content.reconcile_candle_wakeup(ticker_store);
                     found_match = true;
-                    if let Some(tf_changes) = changes.get(&timeframe) {
-                        let target_stream = StreamKind::Kline {
-                            ticker_info,
-                            timeframe,
-                        };
-                        for &change in tf_changes {
-                            pane_state.content.ingest_live_kline(
-                                &target_stream,
-                                change,
-                                ticker_store,
-                            );
-                        }
-                    }
                 }
             });
 
         if found_match || !refresh_on_unmatched {
             Task::none()
         } else {
-            log::debug!("Live kline stream for {ticker_info:?} had no matching panes - dropping");
+            log::debug!("Live kline wakeup {wakeups:?} had no matching panes - dropping");
             self.refresh_streams(main_window)
         }
+    }
+
+    pub fn sync_all_panes(&mut self, ticker_store: &data::TickerStore, main_window: window::Id) {
+        self.iter_all_panes_mut(main_window)
+            .for_each(|(_, _, pane_state)| {
+                pane_state.content.sync_from_store(ticker_store);
+            });
     }
 
     pub fn ingest_live_depth(
         &mut self,
         stream: &StreamKind,
-        update_t: UnixMs,
-        depth: std::sync::Arc<Depth>,
         ticker_store: &data::TickerStore,
         main_window: window::Id,
     ) -> Task<Message> {
@@ -1027,9 +986,7 @@ impl Dashboard {
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, pane_state)| {
                 if pane_state.matches_stream(stream) {
-                    pane_state
-                        .content
-                        .ingest_live_depth(stream, &depth, update_t, ticker_store);
+                    pane_state.content.ingest_live_depth(ticker_store);
                     found_match = true;
                 }
             });

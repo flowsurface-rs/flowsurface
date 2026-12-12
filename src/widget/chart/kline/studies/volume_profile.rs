@@ -20,19 +20,17 @@ use iced::{Point, Size};
 use std::collections::BTreeMap;
 use std::{cell::RefCell, sync::Arc};
 
-pub enum ProfileBarSource<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProfileBarSource {
     Empty,
-    External {
-        bars: &'a BTreeMap<UnixMs, Kline>,
-        revision: u64,
-    },
-    Chart {
+    Store {
+        timeframe: Timeframe,
         retained: (UnixMs, UnixMs),
-        revision: u64,
+        version: Option<(u64, u64)>,
     },
 }
 
-impl ProfileBarSource<'_> {
+impl ProfileBarSource {
     fn collect_visible(
         &self,
         series: &data::chart::kline::series::KlineSeries,
@@ -40,47 +38,27 @@ impl ProfileBarSource<'_> {
         latest: UnixMs,
         ticker_store: &data::TickerStore,
     ) -> Vec<Kline> {
-        if earliest >= latest {
-            return Vec::new();
-        }
         match self {
             Self::Empty => Vec::new(),
-            Self::External { bars, .. } => {
-                bars.range(earliest..latest).map(|(_, bar)| *bar).collect()
-            }
-            Self::Chart { retained, .. } => {
-                let start = earliest.max(retained.0);
-                let end = latest.min(retained.1);
-                series.klines_in_range(start, end, ticker_store)
-            }
+            Self::Store {
+                timeframe,
+                retained,
+                ..
+            } => ticker_store
+                .klines_in_range(
+                    series.ticker_info,
+                    *timeframe,
+                    earliest.max(retained.0),
+                    latest.min(retained.1),
+                )
+                .collect(),
         }
     }
-
-    fn key(&self) -> ProfileSourceKey {
-        match self {
-            Self::Empty => ProfileSourceKey::Empty,
-            Self::External { revision, .. } => ProfileSourceKey::External(*revision),
-            Self::Chart { retained, revision } => ProfileSourceKey::Chart {
-                retained: *retained,
-                revision: *revision,
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProfileSourceKey {
-    Empty,
-    External(u64),
-    Chart {
-        retained: (UnixMs, UnixMs),
-        revision: u64,
-    },
 }
 
 #[derive(PartialEq)]
 struct VisibleProfileKey {
-    source: ProfileSourceKey,
+    source: ProfileBarSource,
     ticker: TickerInfo,
     basis: Basis,
     earliest: UnixMs,
@@ -117,14 +95,14 @@ impl VolumeProfileState {
 
 pub struct VolumeProfileObject<'a> {
     studies: Vec<KlineStudy>,
-    profile_bars: ProfileBarSource<'a>,
+    profile_bars: ProfileBarSource,
     recurring_profiles: &'a BTreeMap<Timeframe, RecurringKlineProfileIndex>,
 }
 
 impl<'a> VolumeProfileObject<'a> {
     pub fn new(
         studies: Vec<KlineStudy>,
-        profile_bars: ProfileBarSource<'a>,
+        profile_bars: ProfileBarSource,
         recurring_profiles: &'a BTreeMap<Timeframe, RecurringKlineProfileIndex>,
     ) -> Self {
         Self {
@@ -387,7 +365,7 @@ impl<'a> VolumeProfileObject<'a> {
             let profile = match study.source() {
                 StudyDataSource::Kline => state.resolve(
                     VisibleProfileKey {
-                        source: self.profile_bars.key(),
+                        source: self.profile_bars,
                         ticker: base_series.ticker_info,
                         basis: context.coordinates.basis,
                         earliest,

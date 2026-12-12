@@ -14,7 +14,7 @@ use super::{
 use crate::adapter::Venue;
 use crate::adapter::http::gather_items;
 use crate::adapter::hub::AdapterError;
-use crate::adapter::{KlinePage, kline_page_end};
+use crate::adapter::{KlinePage, TradePage, kline_page_end};
 use csv::ReaderBuilder;
 use serde::Deserialize;
 use serde_json::Value;
@@ -522,11 +522,16 @@ pub(super) async fn fetch_historical_oi(
     Ok(open_interest)
 }
 
+const INTRADAY_TRADE_LIMIT: usize = 1_000;
+const HOUR_MS: u64 = 60 * 60 * 1_000;
+const DAY_MS: u64 = 24 * HOUR_MS;
+
 async fn fetch_intraday_trades(
     hub: &mut HttpHub<BinanceLimiter>,
     ticker_info: TickerInfo,
     from: UnixMs,
-) -> Result<Vec<Trade>, AdapterError> {
+    to: UnixMs,
+) -> Result<TradePage, AdapterError> {
     let ticker = ticker_info.ticker;
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
 
@@ -536,10 +541,14 @@ async fn fetch_intraday_trades(
         MarketKind::InversePerps => (format!("{INVERSE_PERP_DOMAIN}/dapi/v1/aggTrades"), 20),
     };
 
-    let mut url = format!("{base_url}?symbol={symbol_str}&limit=1000");
-    url.push_str(&format!("&startTime={}", from.as_u64()));
-
-    let de_trades: Vec<DeTrade> = hub.get_json(&url, weight).await?;
+    let end = to.min(from.saturating_add(HOUR_MS));
+    let url = format!(
+        "{base_url}?symbol={symbol_str}&limit={INTRADAY_TRADE_LIMIT}&startTime={}&endTime={}",
+        from.as_u64(),
+        end.saturating_sub(1).as_u64(),
+    );
+    let mut de_trades: Vec<DeTrade> = hub.get_json(&url, weight).await?;
+    let next_from = confirm_trade_page(&mut de_trades, from, end)?;
 
     let qty_norm = QtyNormalization::with_raw_qty_unit(
         volume_size_unit() == SizeUnit::Quote,
@@ -557,7 +566,38 @@ async fn fetch_intraday_trades(
         })
         .collect();
 
-    Ok(trades)
+    Ok(TradePage { trades, next_from })
+}
+
+fn confirm_trade_page(
+    rows: &mut Vec<DeTrade>,
+    from: UnixMs,
+    end: UnixMs,
+) -> Result<UnixMs, AdapterError> {
+    if !rows.is_sorted_by_key(|row| row.time)
+        || rows
+            .iter()
+            .any(|row| row.time < from.as_u64() || row.time >= end.as_u64())
+    {
+        return Err(AdapterError::ParseError(
+            "Binance trades must be ordered and within the requested interval".into(),
+        ));
+    }
+
+    if rows.len() < INTRADAY_TRADE_LIMIT {
+        return Ok(end);
+    }
+
+    // A capped page can split a millisecond. Fetch that entire group on the next page.
+    let boundary = rows.last().unwrap().time;
+    if boundary == from.as_u64() {
+        return Err(AdapterError::ParseError(
+            "Binance trade limit reached within one millisecond".into(),
+        ));
+    }
+
+    rows.truncate(rows.partition_point(|row| row.time < boundary));
+    Ok(boundary.into())
 }
 
 async fn get_hist_trades_with_client(
@@ -619,6 +659,12 @@ async fn get_hist_trades_with_client(
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| AdapterError::ParseError(format!("Failed to unzip file: {e}")))?;
 
+    if archive.is_empty() {
+        return Err(AdapterError::ParseError(format!(
+            "Empty trade archive {zip_path}"
+        )));
+    }
+
     let qty_norm = QtyNormalization::with_raw_qty_unit(
         volume_size_unit() == SizeUnit::Quote,
         ticker_info,
@@ -635,23 +681,45 @@ async fn get_hist_trades_with_client(
             .has_headers(false)
             .from_reader(BufReader::new(csv_file));
 
-        trades.extend(csv_reader.records().filter_map(|record| {
-            record.ok().and_then(|record| {
-                let time = record.get(5)?.parse::<u64>().ok()?;
-                let is_sell = record.get(6)?.parse::<bool>().ok()?;
-                let price_f64 = record.get(1)?.parse::<f64>().ok()?;
+        let invalid_row = || AdapterError::ParseError(format!("Invalid trade row in {zip_path}"));
+        for (index, record) in csv_reader.records().enumerate() {
+            let record = record.map_err(|_| invalid_row())?;
+            if index == 0 && matches!(record.get(0), Some("agg_trade_id" | "aggTradeId")) {
+                continue;
+            }
 
-                let price = Price::from_f64(price_f64).round_to_min_tick(ticker_info.min_ticksize);
-                let qty = qty_norm.normalize_qty(record.get(2)?.parse::<f64>().ok()?, price_f64);
+            let time: u64 = record
+                .get(5)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(invalid_row)?;
+            let time = if market_type == MarketKind::Spot && time >= 1_000_000_000_000_000 {
+                time / 1_000
+            } else {
+                time
+            };
+            let is_sell = record
+                .get(6)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(invalid_row)?;
+            let price: f64 = record
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(invalid_row)?;
+            let qty: f64 = record
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(invalid_row)?;
+            if !price.is_finite() || !qty.is_finite() {
+                return Err(invalid_row());
+            }
 
-                Some(Trade {
-                    time: time.into(),
-                    is_sell,
-                    price,
-                    qty,
-                })
-            })
-        }));
+            trades.push(Trade {
+                time: time.into(),
+                is_sell,
+                price: Price::from_f64(price).round_to_min_tick(ticker_info.min_ticksize),
+                qty: qty_norm.normalize_qty(qty, price),
+            });
+        }
     }
 
     Ok(trades)
@@ -660,57 +728,40 @@ async fn get_hist_trades_with_client(
 pub(super) async fn fetch_trades(
     hub: &mut HttpHub<BinanceLimiter>,
     ticker_info: TickerInfo,
-    from_time: UnixMs,
+    from: UnixMs,
+    to: UnixMs,
     data_path: Option<PathBuf>,
-) -> Result<Vec<Trade>, AdapterError> {
+) -> Result<TradePage, AdapterError> {
+    let today = UnixMs::now().as_u64() / DAY_MS * DAY_MS;
+    if from.as_u64() >= today {
+        return fetch_intraday_trades(hub, ticker_info, from, to).await;
+    }
+
     let Some(data_path) = data_path else {
         return Err(AdapterError::InvalidRequest(
             "Binance trades fetch requires data_path".to_string(),
         ));
     };
-
-    let today_midnight = chrono::Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .ok_or_else(|| {
-            AdapterError::ParseError("Failed to construct UTC midnight timestamp".to_string())
-        })?
-        .and_utc();
-
-    let from_time_ms = i64::try_from(from_time.as_u64())
-        .map_err(|_| AdapterError::InvalidRequest("Timestamp exceeds i64 range".to_string()))?;
-
-    if from_time_ms >= today_midnight.timestamp_millis() {
-        return fetch_intraday_trades(hub, ticker_info, from_time).await;
-    }
-
-    let from_date = chrono::DateTime::from_timestamp_millis(from_time_ms)
-        .ok_or_else(|| AdapterError::ParseError("Invalid timestamp".into()))?
+    let day_start = from.as_u64() / DAY_MS * DAY_MS;
+    let day_end = UnixMs::new(day_start + DAY_MS);
+    let date = i64::try_from(day_start)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .ok_or_else(|| AdapterError::InvalidRequest("Invalid trade archive date".into()))?
         .date_naive();
 
-    let client = hub.client().clone();
-
-    match get_hist_trades_with_client(&client, ticker_info, from_date, data_path).await {
-        Ok(mut trades) => {
-            if let Some(latest_trade) = trades.last().copied() {
-                match fetch_intraday_trades(hub, ticker_info, latest_trade.time).await {
-                    Ok(intraday_trades) => {
-                        trades.extend(intraday_trades);
-                    }
-                    Err(e) => {
-                        log::error!("Failed to fetch intraday trades: {}", e);
-                    }
-                }
-            }
-
-            Ok(trades)
-        }
-        Err(e) => {
-            log::warn!(
-                "Historical trades fetch failed: {}, falling back to intraday fetch",
-                e
-            );
-            fetch_intraday_trades(hub, ticker_info, from_time).await
-        }
+    let mut trades =
+        get_hist_trades_with_client(hub.client(), ticker_info, date, data_path).await?;
+    if trades
+        .iter()
+        .any(|trade| trade.time.as_u64() < day_start || trade.time >= day_end)
+    {
+        return Err(AdapterError::ParseError(
+            "Binance archive contains trades outside its UTC day".into(),
+        ));
     }
+
+    let next_from = to.min(day_end);
+    trades.retain(|trade| from <= trade.time && trade.time < next_from);
+    Ok(TradePage { trades, next_from })
 }

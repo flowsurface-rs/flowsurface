@@ -7,7 +7,7 @@ use exchange::unit::price::PriceStep;
 use exchange::{Kline, Timeframe, Trade, UnixMs};
 use std::collections::BTreeSet;
 
-use super::{ProfileTradeUpdate, TpoEditCommand};
+use super::TpoEditCommand;
 
 #[derive(Clone, PartialEq, Eq)]
 struct TpoBuildKey {
@@ -355,39 +355,9 @@ impl TpoState {
         }
     }
 
-    pub(super) fn apply_trade_update(&mut self, update: ProfileTradeUpdate<'_>) {
-        match update {
-            ProfileTradeUpdate::Live(trades) => self.mark_live_trades_dirty(trades),
-            ProfileTradeUpdate::Historical {
-                trades,
-                batches_done,
-            } => self.mark_historical_trades_dirty(trades, batches_done),
-        }
-    }
-
-    fn mark_live_trades_dirty(&mut self, trades: &[Trade]) {
+    pub(super) fn mark_live_trades_dirty(&mut self, trades: &[Trade]) {
         if self.uses_source(StudyDataSource::Trades, TPO_TRADE_COVERAGE_TIMEFRAME) {
             self.mark_times_dirty(trades.iter().map(|trade| trade.time));
-        }
-    }
-
-    fn mark_historical_trades_dirty(&mut self, trades: &[Trade], is_batches_done: bool) {
-        if !self.uses_source(StudyDataSource::Trades, TPO_TRADE_COVERAGE_TIMEFRAME) {
-            return;
-        }
-        self.mark_times_dirty(trades.iter().map(|trade| trade.time));
-        if is_batches_done {
-            let incomplete = self
-                .profiles
-                .iter()
-                .filter(|profile| {
-                    profile.status == data::chart::kline::TpoProfileStatus::Incomplete
-                })
-                .map(|profile| profile.start)
-                .collect::<Vec<_>>();
-            for start in incomplete {
-                self.mark_profile_dirty(start);
-            }
         }
     }
 

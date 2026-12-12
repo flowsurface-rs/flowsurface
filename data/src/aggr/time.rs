@@ -41,15 +41,16 @@ impl<D: DataPoint> TimeSeries<D> {
         (earliest, latest)
     }
 
-    /// Ensures a datapoint bucket exists at `rounded_t` and ingests all trades into it.
-    pub fn ingest_trades_bucket(&mut self, rounded_t: UnixMs, trades: &[Trade], step: PriceStep)
+    pub fn ingest_trades<'a>(&mut self, trades: impl Iterator<Item = &'a Trade>)
     where
         D: Default,
     {
-        let bucket = self.datapoints.entry(rounded_t).or_default();
-
         for trade in trades {
-            bucket.add_trade(trade, step);
+            let time = trade.time.floor_to(self.interval);
+            self.datapoints
+                .entry(time)
+                .or_default()
+                .add_trade(trade, self.tick_size);
         }
     }
 

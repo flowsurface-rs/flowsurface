@@ -1,142 +1,57 @@
-use data::{TickerStore, chart::kline::FetchRange};
-use exchange::{Kline, TickerInfo, Timeframe, UnixMs};
-use std::collections::BTreeMap;
+use data::TickerStore;
+use exchange::{TickerInfo, Timeframe, UnixMs};
 
 const PROFILE_KLINE_RETAINED_SPANS: u64 = 8;
 const PROFILE_KLINE_MAX_BARS: u64 = 250_000;
 
-struct MissingRangePlan {
-    windows: Vec<(UnixMs, UnixMs)>,
-    cutoff: UnixMs,
-    ranges: Vec<(UnixMs, UnixMs)>,
-}
-
 #[derive(Default)]
 pub(super) struct ProfileKlineSource {
     timeframe: Option<Timeframe>,
-    bars: BTreeMap<UnixMs, Kline>,
-    empty_ranges: Vec<(UnixMs, UnixMs)>,
     retained: Option<(UnixMs, UnixMs)>,
+    applied: Option<(TickerInfo, Option<(u64, u64)>)>,
     revision: u64,
-    missing_plan: Option<MissingRangePlan>,
 }
 
 impl ProfileKlineSource {
-    pub(super) fn sync_bars(
+    pub(super) fn sync_version(
         &mut self,
-        ticker_store: &TickerStore,
+        store: &TickerStore,
         ticker: TickerInfo,
         timeframe: Timeframe,
     ) -> bool {
-        let Some((start, end)) = self.retained(timeframe) else {
-            return false;
-        };
-        let bars = ticker_store
-            .kline_bars(ticker, timeframe)
-            .into_iter()
-            .flat_map(|bars| bars.range(start..end))
-            .map(|(&time, bar)| (time, bar.kline))
-            .collect();
-        if self.bars == bars {
+        if self.retained(timeframe).is_none() {
             return false;
         }
-        self.bars = bars;
-        self.missing_plan = None;
+        let applied = Some((ticker, store.kline_version(ticker, timeframe)));
+        if self.applied == applied {
+            return false;
+        }
+        self.applied = applied;
         self.revision = self.revision.wrapping_add(1);
         true
     }
 
-    pub(super) fn insert_bars(&mut self, timeframe: Timeframe, bars: &[Kline]) -> Vec<UnixMs> {
-        if self.timeframe != Some(timeframe) {
-            return Vec::new();
-        }
-        let Some(retained) = self.retained else {
-            return Vec::new();
-        };
-        let mut changed = Vec::new();
-        for bar in bars {
-            if !contains(retained, bar.time) {
-                continue;
-            }
-            if self
-                .bars
-                .get(&bar.time)
-                .is_some_and(|current| current == bar)
-            {
-                continue;
-            }
-            if self.bars.insert(bar.time, *bar).is_none() {
-                self.missing_plan = None;
-            }
-            changed.push(bar.time);
-        }
-        if !changed.is_empty() {
-            self.revision = self.revision.wrapping_add(1);
-        }
-        changed
-    }
-
-    pub(super) fn bars_ref(&self, timeframe: Timeframe) -> Option<&BTreeMap<UnixMs, Kline>> {
-        (self.timeframe == Some(timeframe)).then_some(&self.bars)
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub(super) fn fetch_ranges(
+    pub(super) fn apply_next_version(
         &mut self,
-        windows: &[(UnixMs, UnixMs)],
-        now: UnixMs,
-        ticker_info: TickerInfo,
+        store: &TickerStore,
+        ticker: TickerInfo,
         timeframe: Timeframe,
-    ) -> Vec<(FetchRange, Vec<TickerInfo>)> {
-        if self.timeframe != Some(timeframe) {
-            return Vec::new();
-        }
-        let Some(retained) = self.retained else {
-            return Vec::new();
+    ) -> bool {
+        let Some((generation, revision)) = store.kline_version(ticker, timeframe) else {
+            return false;
         };
-        let cutoff = now.floor_to(timeframe);
-        if !self
-            .missing_plan
-            .as_ref()
-            .is_some_and(|plan| plan.windows == windows && plan.cutoff == cutoff)
+        if self.retained(timeframe).is_none()
+            || self.applied != Some((ticker, Some((generation, revision.wrapping_sub(1)))))
         {
-            let mut ranges = windows
-                .iter()
-                .copied()
-                .filter_map(|(start, end)| {
-                    let start = start.max(retained.0);
-                    let end = end.min(retained.1);
-                    (start < end).then_some((start, end))
-                })
-                .flat_map(|(start, end)| self.missing_ranges(start, end, cutoff, timeframe))
-                .collect::<Vec<_>>();
-            ranges.sort_unstable();
-            ranges.dedup();
-            self.missing_plan = Some(MissingRangePlan {
-                windows: windows.to_vec(),
-                cutoff,
-                ranges,
-            });
+            return false;
         }
+        self.applied = Some((ticker, Some((generation, revision))));
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
 
-        self.missing_plan
-            .as_ref()
-            .into_iter()
-            .flat_map(|plan| &plan.ranges)
-            .map(|&(from, to)| {
-                (
-                    FetchRange::ProfileKline {
-                        timeframe,
-                        from,
-                        to,
-                    },
-                    vec![ticker_info],
-                )
-            })
-            .collect()
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(super) fn configure_retention(
@@ -148,8 +63,6 @@ impl ProfileKlineSource {
         let timeframe_changed = self.timeframe != Some(timeframe);
         if timeframe_changed {
             self.timeframe = Some(timeframe);
-            self.bars.clear();
-            self.empty_ranges.clear();
             self.retained = None;
         }
         let required = windows.iter().fold(
@@ -190,17 +103,8 @@ impl ProfileKlineSource {
         if !retained_changed && !timeframe_changed {
             return false;
         }
-        self.missing_plan = None;
+        self.applied = None;
         self.retained = Some(next);
-        self.bars.retain(|time, _| contains(next, *time));
-        self.empty_ranges = self
-            .empty_ranges
-            .drain(..)
-            .filter_map(|(start, end)| {
-                let clipped = (start.max(next.0), end.min(next.1));
-                (clipped.0 < clipped.1).then_some(clipped)
-            })
-            .collect();
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -218,67 +122,12 @@ impl ProfileKlineSource {
             .flatten()
     }
 
-    pub fn clear(&mut self) -> bool {
-        let changed = !self.bars.is_empty()
-            || !self.empty_ranges.is_empty()
-            || self.retained.is_some()
-            || self.timeframe.is_some();
-        if changed {
-            self.bars.clear();
-            self.empty_ranges.clear();
+    pub(super) fn clear(&mut self) {
+        if self.timeframe.take().is_some() {
             self.retained = None;
-            self.timeframe = None;
-            self.missing_plan = None;
+            self.applied = None;
             self.revision = self.revision.wrapping_add(1);
         }
-        changed
-    }
-
-    fn missing_ranges(
-        &self,
-        start: UnixMs,
-        end: UnixMs,
-        now: UnixMs,
-        timeframe: Timeframe,
-    ) -> Vec<(UnixMs, UnixMs)> {
-        let start = start.floor_to(timeframe);
-        let end = end
-            .saturating_add(timeframe.to_milliseconds() - 1)
-            .floor_to(timeframe)
-            .min(now.floor_to(timeframe));
-        if start >= end {
-            return Vec::new();
-        }
-
-        let mut missing = Vec::new();
-        let mut missing_start = None;
-        let mut expected = start;
-        while expected < end {
-            let covered = self.bars.contains_key(&expected) || self.empty_range_contains(expected);
-            if covered {
-                if let Some(from) = missing_start.take() {
-                    missing.push((from, expected));
-                }
-            } else if missing_start.is_none() {
-                missing_start = Some(expected);
-            }
-            let next = expected.offset_by_timeframe(timeframe, 1);
-            if next <= expected {
-                break;
-            }
-            expected = next;
-        }
-        if let Some(from) = missing_start {
-            missing.push((from, end));
-        }
-        missing
-    }
-
-    fn empty_range_contains(&self, time: UnixMs) -> bool {
-        let index = self.empty_ranges.partition_point(|(_, end)| *end <= time);
-        self.empty_ranges
-            .get(index)
-            .is_some_and(|(start, end)| contains((*start, *end), time))
     }
 }
 
