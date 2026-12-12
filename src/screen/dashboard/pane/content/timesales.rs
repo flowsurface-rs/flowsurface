@@ -101,7 +101,11 @@ impl TimeAndSales {
         self.recent_trades.is_empty() && self.paused_trades_buffer.is_empty()
     }
 
-    pub fn view<'a>(&'a self, timezone: data::UserTimezone) -> Element<'a, Message> {
+    pub fn view<'a>(
+        &'a self,
+        timezone: data::UserTimezone,
+        _ticker_store: &'a data::TickerStore,
+    ) -> Element<'a, Message> {
         if self.is_empty() {
             return center(text("Waiting for data...").size(crate::style::text_size::TITLE)).into();
         }

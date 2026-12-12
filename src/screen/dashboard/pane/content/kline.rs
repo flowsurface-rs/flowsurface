@@ -208,7 +208,10 @@ impl KlineChart {
 
         let selected_tickers = chart.data.selected_tickers();
         chart.fetch.rebuild_handlers(&selected_tickers);
-        chart.data.configure_series_for_basis(chart.basis);
+        let empty_store = data::TickerStore::default();
+        chart
+            .data
+            .configure_series_for_basis(chart.basis, &empty_store);
         chart.drawings.tools.set_basis(basis);
         chart.sync_tick_drawing_sequence();
         chart
@@ -234,10 +237,11 @@ impl KlineChart {
         &mut self,
         message: Message,
         chart_settings: &mut ChartSettings,
+        ticker_store: &data::TickerStore,
     ) -> Option<Action> {
         match message {
             Message::IndicatorRebuildCompleted { job_id } => {
-                self.complete_indicator_rebuild(job_id);
+                self.complete_indicator_rebuild(job_id, ticker_store);
             }
             Message::ToggleDrawingSidebar => {
                 if !self.close_contextual_settings() {
@@ -274,27 +278,30 @@ impl KlineChart {
                     self.indicator_browser.set_search_query(query);
                 }
                 indicator_browser::Message::ToggleIndicator(indicator) => {
-                    return self.apply_browser_action(ChartCommand::AddIndicator(indicator));
+                    return self
+                        .apply_browser_action(ChartCommand::AddIndicator(indicator), ticker_store);
                 }
                 indicator_browser::Message::ToggleStudy(study) => {
-                    return self
-                        .apply_browser_action(ChartCommand::Study(StudyCommand::Toggle(study)));
+                    return self.apply_browser_action(
+                        ChartCommand::Study(StudyCommand::Toggle(study)),
+                        ticker_store,
+                    );
                 }
             },
             Message::OpenNetworkSettings => return Some(Action::OpenNetworkSettings),
             Message::Settings(message) => {
                 let effect = self
                     .with_settings_context(|inspector, context| inspector.update(message, context));
-                let action = self.apply_inspector_effect(effect);
-                self.reconcile_settings_target();
+                let action = self.apply_inspector_effect(effect, ticker_store);
+                self.reconcile_settings_target(ticker_store);
                 return action;
             }
             Message::SeriesEditor(message) => {
                 let effect = self.with_settings_context(|inspector, context| {
                     inspector.update(SettingsMessage::SeriesEditor(message), context)
                 });
-                let action = self.apply_inspector_effect(effect);
-                self.reconcile_settings_target();
+                let action = self.apply_inspector_effect(effect, ticker_store);
+                self.reconcile_settings_target(ticker_store);
                 return action;
             }
             Message::Drawing(message) => {
@@ -310,30 +317,45 @@ impl KlineChart {
                         self.apply_drawing_update(update);
                     }
                     KlineWidgetEvent::Study(event) => {
-                        let _ = self.apply_command(ChartCommand::StudyInteraction(event));
+                        let _ =
+                            self.apply_command(ChartCommand::StudyInteraction(event), ticker_store);
                     }
                     KlineWidgetEvent::StudySettings(id) => {
                         if self.studies.study(id).is_some() {
-                            self.change_settings_target(|inspector| inspector.open_study(id));
+                            self.change_settings_target(ticker_store, |inspector| {
+                                inspector.open_study(id)
+                            });
                         }
                     }
                     KlineWidgetEvent::StudyVisibilityToggled(id) => {
-                        let _ = self
-                            .apply_command(ChartCommand::Study(StudyCommand::ToggleVisibility(id)));
+                        let _ = self.apply_command(
+                            ChartCommand::Study(StudyCommand::ToggleVisibility(id)),
+                            ticker_store,
+                        );
                     }
                     KlineWidgetEvent::StudyRemove(id) => {
-                        let _ = self.apply_command(ChartCommand::Study(StudyCommand::Remove(id)));
+                        let _ = self.apply_command(
+                            ChartCommand::Study(StudyCommand::Remove(id)),
+                            ticker_store,
+                        );
                     }
                     KlineWidgetEvent::StudiesVisibilityToggled => {
-                        let _ = self
-                            .apply_command(ChartCommand::Study(StudyCommand::ToggleAllVisibility));
+                        let _ = self.apply_command(
+                            ChartCommand::Study(StudyCommand::ToggleAllVisibility),
+                            ticker_store,
+                        );
                     }
                     KlineWidgetEvent::StudiesExpansionToggled => {
-                        let _ =
-                            self.apply_command(ChartCommand::Study(StudyCommand::ToggleExpansion));
+                        let _ = self.apply_command(
+                            ChartCommand::Study(StudyCommand::ToggleExpansion),
+                            ticker_store,
+                        );
                     }
                     KlineWidgetEvent::StudiesRemove => {
-                        let _ = self.apply_command(ChartCommand::Study(StudyCommand::RemoveAll));
+                        let _ = self.apply_command(
+                            ChartCommand::Study(StudyCommand::RemoveAll),
+                            ticker_store,
+                        );
                     }
                     KlineWidgetEvent::UndoRequested => return self.undo_edit(),
                     KlineWidgetEvent::RedoRequested => return self.redo_edit(),
@@ -455,7 +477,7 @@ impl KlineChart {
                     }
                     KlineWidgetEvent::TickerSettings(ticker) => {
                         let is_base_ticker = ticker == self.data.base_ticker();
-                        self.change_settings_target(|inspector| {
+                        self.change_settings_target(ticker_store, |inspector| {
                             if is_base_ticker {
                                 inspector.open_candlestick();
                             } else {
@@ -464,7 +486,7 @@ impl KlineChart {
                         });
                     }
                     KlineWidgetEvent::FootprintSettings => {
-                        self.change_settings_target(InspectorState::open_footprint);
+                        self.change_settings_target(ticker_store, InspectorState::open_footprint);
                     }
                     KlineWidgetEvent::TickerVisibilityToggled(ticker_info) => {
                         let command = if ticker_info == self.data.base_ticker() {
@@ -474,27 +496,33 @@ impl KlineChart {
                         } else {
                             ChartCommand::ToggleComparisonVisibility { ticker_info }
                         };
-                        let _ = self.apply_command(command);
+                        let _ = self.apply_command(command, ticker_store);
                     }
                     KlineWidgetEvent::FootprintsVisibilityToggled => {
-                        let _ = self.apply_command(ChartCommand::SetFootprintVisible {
-                            visible: !self.options.footprint.visible,
-                        });
+                        let _ = self.apply_command(
+                            ChartCommand::SetFootprintVisible {
+                                visible: !self.options.footprint.visible,
+                            },
+                            ticker_store,
+                        );
                     }
                     KlineWidgetEvent::IndicatorSettings(id) => {
                         if let Some(indicator) = self.indicator_kind(id) {
-                            self.change_settings_target(|inspector| {
+                            self.change_settings_target(ticker_store, |inspector| {
                                 inspector.open_indicator(id, indicator);
                             });
                         }
                     }
                     KlineWidgetEvent::IndicatorVisibilityToggled(id) => {
-                        let _ = self.apply_command(ChartCommand::indicator_style(
-                            IndicatorStyleCommand::ToggleVisibility(id),
-                        ));
+                        let _ = self.apply_command(
+                            ChartCommand::indicator_style(IndicatorStyleCommand::ToggleVisibility(
+                                id,
+                            )),
+                            ticker_store,
+                        );
                     }
                     KlineWidgetEvent::IndicatorRemove(id) => {
-                        let _ = self.apply_command(ChartCommand::RemoveIndicator(id));
+                        let _ = self.apply_command(ChartCommand::RemoveIndicator(id), ticker_store);
                     }
                     KlineWidgetEvent::TickerRemove(ticker) if ticker != self.data.base_ticker() => {
                         return Some(Action::RemoveSeries(ticker));
@@ -516,7 +544,7 @@ impl KlineChart {
                         self.apply_drawing_update(update);
                     }
                 }
-                self.reconcile_settings_target();
+                self.reconcile_settings_target(ticker_store);
             }
         }
         self.prepare_visible_trade_profile();
@@ -529,6 +557,7 @@ impl KlineChart {
         pixel_ratio: PixelRatio,
         theme: &'a ThemeState,
         inspector_open: bool,
+        ticker_store: &'a data::TickerStore,
     ) -> iced::Element<'a, Message> {
         let theme_accents = theme.accents();
         let chart: iced::Element<'_, Message> =
@@ -545,6 +574,7 @@ impl KlineChart {
                 let drawing_snapshot = self.drawings.tools.snapshot();
                 let chart = KlineWidget::new(
                     self.data.series(),
+                    ticker_store,
                     self.data.indicator_host(),
                     self.basis,
                     &self.indicators.composition,
@@ -663,23 +693,30 @@ impl KlineChart {
         .into()
     }
 
-    pub fn invalidate(&mut self, now: Option<Instant>) -> Option<ChartAction> {
+    pub fn invalidate(
+        &mut self,
+        now: Option<Instant>,
+        ticker_store: &data::TickerStore,
+    ) -> Option<ChartAction> {
         if let Some(ts) = now {
             self.last_maintenance_at = ts;
 
-            if self.flush_settings_update() {
+            if self.flush_settings_update(ticker_store) {
                 self.render_invalidation.invalidate();
             }
 
-            if self.studies.rebuild(self.basis, &self.data, UnixMs::now()) {
+            if self
+                .studies
+                .rebuild(self.basis, &self.data, UnixMs::now(), ticker_store)
+            {
                 self.render_invalidation.invalidate();
             }
 
             let action = self
-                .request_fetch_action(true)
+                .request_fetch_action(true, ticker_store)
                 .map(ChartAction::RequestFetch);
-            self.recalculate_indicators();
-            self.preview_clean_indicators();
+            self.recalculate_indicators(ticker_store);
+            self.preview_clean_indicators(ticker_store);
             self.redraw_data_if_due(ts);
             self.prepare_visible_trade_profile();
             return action;
@@ -690,18 +727,25 @@ impl KlineChart {
         None
     }
 
-    pub fn rebuild_indicators(&mut self) -> Option<iced::Task<Message>> {
+    pub fn rebuild_indicators(
+        &mut self,
+        ticker_store: &data::TickerStore,
+    ) -> Option<iced::Task<Message>> {
         if let Some(job_id) = self.indicators.pending_rebuild_job() {
-            self.complete_indicator_rebuild(job_id);
+            self.complete_indicator_rebuild(job_id, ticker_store);
         }
         if self.settings_reconfigure_pending {
             return None;
         }
 
         let trade_data_enabled = self.trade_data_enabled();
-        let worker =
-            self.indicators
-                .begin_full_rebuild(&self.data, &self.fetch, trade_data_enabled)?;
+        let worker = self.indicators.begin_full_rebuild(
+            &self.data,
+            &self.fetch,
+            self.basis,
+            trade_data_enabled,
+            ticker_store,
+        )?;
         self.refresh_indicator_presentation();
         self.render_invalidation.invalidate();
         Some(iced::Task::perform(worker, |job_id| {
@@ -709,36 +753,40 @@ impl KlineChart {
         }))
     }
 
-    fn complete_indicator_rebuild(&mut self, job_id: u64) {
+    fn complete_indicator_rebuild(&mut self, job_id: u64, ticker_store: &data::TickerStore) {
         let trade_data_enabled = self.trade_data_enabled();
-        if self
-            .indicators
-            .complete_full_rebuild(&mut self.data, job_id, trade_data_enabled)
-        {
+        if self.indicators.complete_full_rebuild(
+            &mut self.data,
+            job_id,
+            self.basis,
+            trade_data_enabled,
+            ticker_store,
+        ) {
             self.render_invalidation.invalidate();
         }
         self.refresh_indicator_presentation();
     }
 
-    fn request_settings_update(&mut self, policy: UpdatePolicy) {
+    fn request_settings_update(&mut self, policy: UpdatePolicy, ticker_store: &data::TickerStore) {
         match policy {
             UpdatePolicy::Redraw => self.render_invalidation.invalidate(),
             UpdatePolicy::DeferredReconfigure => self.settings_reconfigure_pending = true,
             UpdatePolicy::ImmediateReconfigure => {
                 self.settings_reconfigure_pending = true;
-                self.flush_settings_update();
+                self.flush_settings_update(ticker_store);
                 self.render_invalidation.invalidate();
             }
         }
     }
 
-    fn flush_settings_update(&mut self) -> bool {
+    fn flush_settings_update(&mut self, ticker_store: &data::TickerStore) -> bool {
         if !std::mem::take(&mut self.settings_reconfigure_pending) {
             return false;
         }
 
-        self.data.configure_series_for_basis(self.basis);
-        self.reconcile_indicator_layout(false);
+        self.data
+            .configure_series_for_basis(self.basis, ticker_store);
+        self.reconcile_indicator_layout(false, ticker_store);
         self.sync_tick_drawing_sequence();
         self.prune_stale_indicator_y_ranges();
         self.refresh_indicator_presentation();
@@ -885,8 +933,12 @@ impl KlineChart {
             || self.drawings.tools.can_handle_escape()
     }
 
-    fn change_settings_target(&mut self, change: impl FnOnce(&mut InspectorState)) {
-        self.flush_settings_update();
+    fn change_settings_target(
+        &mut self,
+        ticker_store: &data::TickerStore,
+        change: impl FnOnce(&mut InspectorState),
+    ) {
+        self.flush_settings_update(ticker_store);
         change(&mut self.inspector);
         self.render_invalidation.invalidate();
     }
@@ -895,7 +947,8 @@ impl KlineChart {
         if !self.has_settings_target() {
             return false;
         }
-        self.change_settings_target(InspectorState::close_contextual_settings);
+        self.inspector.close_contextual_settings();
+        self.render_invalidation.invalidate();
         true
     }
 
@@ -960,11 +1013,15 @@ impl KlineChart {
             .history_requirement(active_indicators, self.basis, reference_time)
     }
 
-    fn recalculate_indicators(&mut self) -> bool {
+    fn recalculate_indicators(&mut self, ticker_store: &data::TickerStore) -> bool {
         let trade_data_enabled = self.trade_data_enabled();
-        let changed = self
-            .indicators
-            .recalculate(&mut self.data, &self.fetch, trade_data_enabled);
+        let changed = self.indicators.recalculate(
+            &mut self.data,
+            &self.fetch,
+            self.basis,
+            trade_data_enabled,
+            ticker_store,
+        );
         if changed {
             self.refresh_indicator_presentation();
             self.render_invalidation.invalidate();
@@ -972,11 +1029,14 @@ impl KlineChart {
         changed
     }
 
-    fn preview_clean_indicators(&mut self) -> bool {
+    fn preview_clean_indicators(&mut self, ticker_store: &data::TickerStore) -> bool {
         let trade_data_enabled = self.trade_data_enabled();
-        let changed = self
-            .indicators
-            .preview_clean(&mut self.data, trade_data_enabled);
+        let changed = self.indicators.preview_clean(
+            &mut self.data,
+            self.basis,
+            trade_data_enabled,
+            ticker_store,
+        );
         if changed {
             self.refresh_indicator_presentation();
             self.render_invalidation.invalidate();
@@ -984,7 +1044,7 @@ impl KlineChart {
         changed
     }
 
-    fn reconcile_indicator_layout(&mut self, rebuild_all: bool) {
+    fn reconcile_indicator_layout(&mut self, rebuild_all: bool, ticker_store: &data::TickerStore) {
         let selected_tickers = self.data.selected_tickers();
         self.indicators
             .composition
@@ -993,7 +1053,7 @@ impl KlineChart {
         let active_indicators = self.indicators.selected_indicators();
         self.configure_indicator_runtimes(&active_indicators, rebuild_all);
         self.studies
-            .configure_caches(self.basis, &mut self.data, &mut self.fetch);
+            .configure_caches(self.basis, &mut self.data, &mut self.fetch, ticker_store);
     }
 
     fn configure_indicator_runtimes(
@@ -1025,13 +1085,13 @@ impl KlineChart {
             .refresh_presentation(&self.data, self.basis, trade_data_enabled);
     }
 
-    fn reconcile_settings_target(&mut self) {
+    fn reconcile_settings_target(&mut self, ticker_store: &data::TickerStore) {
         let was_open = self.has_settings_target();
         self.with_settings_context(|inspector, context| {
             inspector.reconcile_missing_target(context)
         });
         if was_open && !self.has_settings_target() {
-            self.flush_settings_update();
+            self.flush_settings_update(ticker_store);
             self.render_invalidation.invalidate();
         }
     }
@@ -1149,7 +1209,11 @@ impl KlineChart {
         }
     }
 
-    fn request_fetch_action(&mut self, allow_trade: bool) -> Option<Vec<FetchSpec>> {
+    fn request_fetch_action(
+        &mut self,
+        allow_trade: bool,
+        ticker_store: &data::TickerStore,
+    ) -> Option<Vec<FetchSpec>> {
         let horizontal_offset = self.viewport.horizontal_world.offset();
         let visible_points = self.visible_points();
         let active_indicators = self.selected_indicators();
@@ -1158,13 +1222,19 @@ impl KlineChart {
         let history_requirement =
             self.indicator_history_requirement(&active_indicators, visible_points);
         let base_ticker = self.data.base_ticker();
+        let oi_covered_range = match self.basis {
+            Basis::Time(timeframe) => ticker_store.oi_covered_range(base_ticker, timeframe),
+            Basis::Tick(_) => None,
+        };
 
         let input = FetchPlanInput {
             basis: self.basis,
             horizontal_offset,
             base_ticker,
             series: self.data.series(),
+            ticker_store,
             open_interest_required: data_requirements.open_interest,
+            oi_covered_range,
             trade_data_required: data_requirements.trades,
             trade_fetch_enabled: crate::connector::fetcher::is_trade_fetch_enabled(),
             visible_points,
@@ -1197,6 +1267,7 @@ impl KlineChart {
             UnixMs::now(),
             &mut self.fetch,
             &mut batches,
+            ticker_store,
         );
 
         let mut requests = self.fetch.collect_requests(
@@ -1232,7 +1303,7 @@ impl KlineChart {
             .retain(|panel_id| composition.panel(panel_id).is_some());
     }
 
-    fn set_basis(&mut self, basis: Basis) {
+    fn set_basis(&mut self, basis: Basis, ticker_store: &data::TickerStore) {
         self.drawings.finish_pending_edit();
         let previous_basis = self.basis;
         let basis_changed = previous_basis != basis;
@@ -1259,7 +1330,8 @@ impl KlineChart {
         self.basis = basis;
         self.studies.set_basis(basis);
 
-        self.data.reset_for_basis(self.basis, preserve_raw_trades);
+        self.data
+            .reset_for_basis(self.basis, preserve_raw_trades, ticker_store);
         self.sync_tick_drawing_sequence();
         self.indicators
             .mark_rebuild_pending(IndicatorRebuildReason::BasisChanged);
@@ -1328,27 +1400,40 @@ impl KlineChart {
         self.reconcile_data_requirements(previous_requirements);
         let _ = self.viewport.indicator_y_ranges.reset(panel_id);
         self.drawings.clear_history();
-        self.request_settings_update(UpdatePolicy::ImmediateReconfigure);
+        self.request_settings_update(
+            UpdatePolicy::DeferredReconfigure,
+            &data::TickerStore::default(),
+        );
         true
     }
 
-    fn apply_browser_action(&mut self, command: ChartCommand) -> Option<Action> {
-        match self.apply_command(command) {
+    fn apply_browser_action(
+        &mut self,
+        command: ChartCommand,
+        ticker_store: &data::TickerStore,
+    ) -> Option<Action> {
+        match self.apply_command(command, ticker_store) {
             Some(ChartAction::RequestFetch(fetch)) => Some(Action::RequestFetch(fetch)),
             _ => None,
         }
     }
 
-    fn apply_inspector_effect(&mut self, effect: InspectorEffect) -> Option<Action> {
+    fn apply_inspector_effect(
+        &mut self,
+        effect: InspectorEffect,
+        ticker_store: &data::TickerStore,
+    ) -> Option<Action> {
         match effect {
             InspectorEffect::None => None,
-            InspectorEffect::Command(command) => match self.apply_command_inner(command) {
-                Some(ChartAction::RequestFetch(fetch)) => Some(Action::RequestFetch(fetch)),
-                _ => None,
-            },
+            InspectorEffect::Command(command) => {
+                match self.apply_command_inner(command, ticker_store) {
+                    Some(ChartAction::RequestFetch(fetch)) => Some(Action::RequestFetch(fetch)),
+                    _ => None,
+                }
+            }
             InspectorEffect::StudyConfigurator(message) => {
                 let command = self.studies.update_configurator(message)?;
-                let _ = self.apply_command_inner(ChartCommand::Study(command));
+                let _ = self.apply_command_inner(ChartCommand::Study(command), ticker_store);
                 None
             }
             InspectorEffect::OpenUrl(url) => Some(Action::OpenUrl(url)),
@@ -1366,7 +1451,7 @@ impl KlineChart {
         }
     }
 
-    pub fn apply_data(&mut self, update: DataUpdate<'_>) {
+    pub fn apply_data(&mut self, update: DataUpdate<'_>, ticker_store: &data::TickerStore) {
         if let Some(timeframe) = update.kline_timeframe()
             && self.basis != Basis::Time(timeframe)
         {
@@ -1381,6 +1466,7 @@ impl KlineChart {
             &mut self.fetch,
             &mut self.indicators,
             trade_data_enabled,
+            ticker_store,
         );
         self.sync_tick_drawing_sequence();
         match effect {
@@ -1454,14 +1540,22 @@ impl KlineChart {
         }
     }
 
-    pub fn apply_command(&mut self, command: ChartCommand) -> Option<ChartAction> {
-        let action = self.apply_command_inner(command);
-        self.reconcile_settings_target();
+    pub fn apply_command(
+        &mut self,
+        command: ChartCommand,
+        ticker_store: &data::TickerStore,
+    ) -> Option<ChartAction> {
+        let action = self.apply_command_inner(command, ticker_store);
+        self.reconcile_settings_target(ticker_store);
         self.prepare_visible_trade_profile();
         action
     }
 
-    fn apply_command_inner(&mut self, command: ChartCommand) -> Option<ChartAction> {
+    fn apply_command_inner(
+        &mut self,
+        command: ChartCommand,
+        ticker_store: &data::TickerStore,
+    ) -> Option<ChartAction> {
         let mut request_fetch = false;
         let previous_requirements = self.data_requirements();
         let previous_panels = self
@@ -1474,7 +1568,8 @@ impl KlineChart {
 
         let policy = match command {
             ChartCommand::SetBasis(basis) => {
-                self.set_basis(basis);
+                self.set_basis(basis, ticker_store);
+                request_fetch = true;
                 Some(UpdatePolicy::ImmediateReconfigure)
             }
             ChartCommand::SetTradeDataEnabled(enabled) => self
@@ -1632,13 +1727,13 @@ impl KlineChart {
         self.prune_drawings_for_removed_panels(removed_panels);
 
         if let Some(policy) = policy {
-            self.request_settings_update(policy);
+            self.request_settings_update(policy, ticker_store);
             if policy != UpdatePolicy::ImmediateReconfigure {
                 self.refresh_indicator_presentation();
             }
             if request_fetch && policy == UpdatePolicy::ImmediateReconfigure {
                 return self
-                    .request_fetch_action(false)
+                    .request_fetch_action(false, ticker_store)
                     .map(ChartAction::RequestFetch);
             }
         }
@@ -1690,7 +1785,11 @@ impl KlineChart {
         )
     }
 
-    fn apply_shared_settings(&mut self, settings: PreparedSettings) {
+    fn apply_shared_settings(
+        &mut self,
+        settings: PreparedSettings,
+        ticker_store: &data::TickerStore,
+    ) {
         self.settings_reconfigure_pending = false;
         let previous_requirements = self.data_requirements();
         self.indicators.instances = settings.instances;
@@ -1709,7 +1808,7 @@ impl KlineChart {
         self.options = settings.options;
         self.studies.restore_snapshot(settings.studies);
 
-        self.reconcile_indicator_layout(true);
+        self.reconcile_indicator_layout(true, ticker_store);
         self.sync_tick_drawing_sequence();
         self.prune_stale_indicator_y_ranges();
         self.reconcile_data_requirements(previous_requirements);
@@ -1723,7 +1822,8 @@ impl KlineChart {
 
         self.selected_preset = config.selected_preset;
         self.drawings.clear_history();
-        self.apply_shared_settings(settings);
+        let empty_store = data::TickerStore::default();
+        self.apply_shared_settings(settings, &empty_store);
 
         self.drawing_sidebar_visible = config.drawing_sidebar_visible;
         self.drawings.floating_toolbar =
@@ -1778,9 +1878,10 @@ impl KlineChart {
     pub fn apply_settings_snapshot(
         &mut self,
         snapshot: &SettingsSnapshot,
+        ticker_store: &data::TickerStore,
     ) -> Option<Vec<FetchSpec>> {
         let settings = PreparedSettings::from_snapshot(snapshot, self.basis).ok()?;
-        self.apply_prepared_settings(settings)
+        self.apply_prepared_settings(settings, ticker_store)
     }
 
     fn prune_drawings_for_removed_panels(&mut self, removed_panels: Vec<PanelId>) {
@@ -1795,7 +1896,11 @@ impl KlineChart {
         self.drawings.clear_history();
     }
 
-    fn apply_prepared_settings(&mut self, settings: PreparedSettings) -> Option<Vec<FetchSpec>> {
+    fn apply_prepared_settings(
+        &mut self,
+        settings: PreparedSettings,
+        ticker_store: &data::TickerStore,
+    ) -> Option<Vec<FetchSpec>> {
         let previous_panels = self
             .indicators
             .composition
@@ -1809,14 +1914,14 @@ impl KlineChart {
             .collect();
         self.prune_drawings_for_removed_panels(removed_panels);
 
-        self.apply_shared_settings(settings);
+        self.apply_shared_settings(settings, ticker_store);
         let selected_tickers = self.data.selected_tickers();
         self.fetch.rebuild_handlers(&selected_tickers);
         self.refresh_indicator_presentation();
-        self.reconcile_settings_target();
+        self.reconcile_settings_target(ticker_store);
         self.render_invalidation.invalidate();
 
-        self.request_fetch_action(false)
+        self.request_fetch_action(false, ticker_store)
     }
 
     pub fn trade_data_enabled(&self) -> bool {
@@ -1905,6 +2010,7 @@ impl KlineChart {
         &mut self,
         id: uuid::Uuid,
         settings: &SettingsSnapshot,
+        ticker_store: &data::TickerStore,
     ) -> Result<Option<Action>, String> {
         let mut prepared = self.prepare_preset_settings(settings)?;
         prepared
@@ -1913,7 +2019,7 @@ impl KlineChart {
         prepared.studies.edits = self.studies.snapshot().edits;
         self.selected_preset = Some(id);
         Ok(self
-            .apply_prepared_settings(prepared)
+            .apply_prepared_settings(prepared, ticker_store)
             .map(Action::RequestFetch))
     }
 

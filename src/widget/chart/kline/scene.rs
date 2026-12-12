@@ -873,6 +873,7 @@ fn format_value(value: f32, step: f32) -> String {
 #[derive(Clone, Copy)]
 pub struct ChartCoordinates<'a> {
     pub(super) series: &'a [KlineSeries],
+    pub(super) ticker_store: &'a data::TickerStore,
     pub(super) composition: &'a ChartComposition,
     pub(super) basis: Basis,
     pub(super) timezone: UserTimezone,
@@ -1059,6 +1060,7 @@ impl Scene {
     pub(super) fn for_each_bar(
         &self,
         series: &[KlineSeries],
+        ticker_store: &data::TickerStore,
         f: impl FnMut(usize, usize, &KlineSeries, i64, data::chart::kline::series::KlineSeriesPoint<'_>),
     ) {
         data::chart::kline::series::KlineWindows {
@@ -1066,7 +1068,7 @@ impl Scene {
             windows: &self.bar_units,
             axis: self.x.axis,
         }
-        .for_each_point(self.x.min_unit, self.x.max_unit, f);
+        .for_each_point(self.x.min_unit, self.x.max_unit, ticker_store, f);
     }
 }
 

@@ -63,6 +63,7 @@ impl DataUpdate<'_> {
         fetch: &mut FetchCoordinator,
         indicators: &mut IndicatorState,
         trade_data_enabled: bool,
+        ticker_store: &data::TickerStore,
     ) -> DataUpdateEffect {
         let indicator_ids = indicators.incremental_ids();
         match self {
@@ -88,7 +89,8 @@ impl DataUpdate<'_> {
                     return DataUpdateEffect::Unchanged;
                 }
 
-                let change = data.insert_historical_klines(*ticker_info, klines, basis);
+                let change =
+                    data.insert_historical_klines(*ticker_info, klines, basis, ticker_store);
                 if *is_batches_done && let Some(req_id) = req_id {
                     if *has_data {
                         fetch.mark_completed(*ticker_info, *req_id);
@@ -122,6 +124,7 @@ impl DataUpdate<'_> {
                     basis,
                     &indicator_ids,
                     trade_data_enabled,
+                    ticker_store,
                 ) else {
                     return DataUpdateEffect::Unchanged;
                 };
@@ -144,7 +147,9 @@ impl DataUpdate<'_> {
                     indicators,
                     update.coverage_frames,
                     update.committed_bar,
+                    basis,
                     trade_data_enabled,
+                    ticker_store,
                 );
                 DataUpdateEffect::LiveChanged
             }
@@ -169,6 +174,7 @@ impl DataUpdate<'_> {
                     basis,
                     &update_indicator_ids,
                     trade_data_enabled,
+                    ticker_store,
                 ) else {
                     return DataUpdateEffect::Unchanged;
                 };
@@ -190,7 +196,9 @@ impl DataUpdate<'_> {
                     indicators,
                     update.coverage_frames,
                     update.committed_bar,
+                    basis,
                     trade_data_enabled,
+                    ticker_store,
                 );
                 DataUpdateEffect::LiveChanged
             }
@@ -204,8 +212,13 @@ impl DataUpdate<'_> {
                     return DataUpdateEffect::Unchanged;
                 }
 
-                let change =
-                    data.insert_historical_trades(*ticker_info, trades, *is_batches_done, basis);
+                let change = data.insert_historical_trades(
+                    *ticker_info,
+                    trades,
+                    *is_batches_done,
+                    basis,
+                    ticker_store,
+                );
                 if let Some(req_id) = req_id {
                     fetch.record_trade_batch(*req_id, trades.len());
                 }
@@ -293,9 +306,11 @@ fn apply_live_state(
     indicators: &mut IndicatorState,
     mut coverage_frames: Vec<indicator_engine::IndicatorFrame>,
     committed_bar: bool,
+    basis: Basis,
     trade_data_enabled: bool,
+    ticker_store: &data::TickerStore,
 ) {
-    if let Some(frame) = data.latest_indicator_frame(trade_data_enabled) {
+    if let Some(frame) = data.latest_indicator_frame(basis, trade_data_enabled, ticker_store) {
         coverage_frames.push(frame);
     }
     indicators.update_coverage_frames(&coverage_frames);

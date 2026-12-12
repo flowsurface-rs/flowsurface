@@ -48,6 +48,7 @@ impl PlotRenderer<'_> {
         };
         let marks = MarkRenderer {
             indicators: self.indicators,
+            ticker_store: self.coordinates.ticker_store,
             scene,
             palette,
             generated_accents,

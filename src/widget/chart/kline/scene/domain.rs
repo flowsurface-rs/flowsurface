@@ -7,6 +7,7 @@ use exchange::unit::Price;
 
 pub struct WindowDomains<'a> {
     pub windows: KlineWindows<'a>,
+    pub ticker_store: &'a data::TickerStore,
     pub indicators: IndicatorView<'a>,
     pub coordinates: ChartCoordinates<'a>,
     pub min_x_unit: i64,
@@ -22,6 +23,7 @@ impl WindowDomains<'_> {
         self.windows.for_each_point(
             self.min_x_unit,
             self.max_x_unit,
+            self.ticker_store,
             |series_index, _, _, unit, point| {
                 if series_index != 0 {
                     return;
@@ -44,6 +46,7 @@ impl WindowDomains<'_> {
         self.windows.for_each_point(
             self.min_x_unit,
             self.max_x_unit,
+            self.ticker_store,
             |series_index, _, _, unit, point| {
                 if unit < first_units[series_index] {
                     first_units[series_index] = unit;
@@ -83,6 +86,7 @@ impl WindowDomains<'_> {
         self.windows.for_each_point(
             self.min_x_unit,
             self.max_x_unit,
+            self.ticker_store,
             |series_index, _bar_index, _series, _unit, point| {
                 if !visible_series[series_index] {
                     return;
@@ -239,6 +243,7 @@ impl WindowDomains<'_> {
         self.windows.for_each_point(
             self.min_x_unit,
             self.max_x_unit,
+            self.ticker_store,
             |series_index, _bar_index, _series, _unit, point| {
                 if !visible_series[series_index] {
                     return;

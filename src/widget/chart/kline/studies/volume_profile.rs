@@ -38,6 +38,7 @@ impl ProfileBarSource<'_> {
         series: &data::chart::kline::series::KlineSeries,
         earliest: UnixMs,
         latest: UnixMs,
+        ticker_store: &data::TickerStore,
     ) -> Vec<Kline> {
         if earliest >= latest {
             return Vec::new();
@@ -50,7 +51,7 @@ impl ProfileBarSource<'_> {
             Self::Chart { retained, .. } => {
                 let start = earliest.max(retained.0);
                 let end = latest.min(retained.1);
-                series.klines_in_range(start, end)
+                series.klines_in_range(start, end, ticker_store)
             }
         }
     }
@@ -394,9 +395,12 @@ impl<'a> VolumeProfileObject<'a> {
                         tick_size,
                     },
                     || {
-                        let bars = self
-                            .profile_bars
-                            .collect_visible(base_series, earliest, latest);
+                        let bars = self.profile_bars.collect_visible(
+                            base_series,
+                            earliest,
+                            latest,
+                            context.coordinates.ticker_store,
+                        );
                         data::chart::kline::kline_volume_profile(&bars, earliest, latest, tick_size)
                     },
                 ),

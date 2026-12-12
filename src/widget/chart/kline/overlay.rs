@@ -327,7 +327,7 @@ impl OverlayView<'_> {
         timer_text: Option<&str>,
     ) -> Option<canvas::Text> {
         let base_series = self.coordinates.series.first()?;
-        let last_point = base_series.latest_point()?;
+        let last_point = base_series.latest_point(self.coordinates.ticker_store)?;
         let last_bar = last_point.kline;
         let panel_bounds = self
             .drawing
@@ -389,7 +389,11 @@ impl OverlayView<'_> {
             let Some(series) = self.coordinates.series.get(index) else {
                 continue;
             };
-            let Some(bar) = series.bar_at_or_before_unit(scene.x.axis, scene.x.max_unit) else {
+            let Some(bar) = series.bar_at_or_before_unit(
+                scene.x.axis,
+                scene.x.max_unit,
+                self.coordinates.ticker_store,
+            ) else {
                 continue;
             };
             let color = iced::Color {
@@ -479,7 +483,11 @@ impl OverlayView<'_> {
                 {
                     return None;
                 }
-                let bar = series.bar_at_or_before_unit(scene.x.axis, scene.x.max_unit)?;
+                let bar = series.bar_at_or_before_unit(
+                    scene.x.axis,
+                    scene.x.max_unit,
+                    self.coordinates.ticker_store,
+                )?;
                 let anchor = scene
                     .primary
                     .series_percent_anchors
@@ -545,7 +553,7 @@ impl OverlayView<'_> {
         let Some(base_series) = self.coordinates.series.first() else {
             return;
         };
-        let Some(last_point) = base_series.latest_point() else {
+        let Some(last_point) = base_series.latest_point(self.coordinates.ticker_store) else {
             return;
         };
         let last_bar = last_point.kline;

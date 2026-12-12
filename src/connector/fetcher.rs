@@ -1,5 +1,7 @@
+use data::TickerStore;
 use data::chart::kline::OpenInterestSeries;
 use data::chart::kline::fetch_plan::supports_open_interest;
+use data::store::{KlineFetchPlan, KlineLookup, OiLookup};
 use exchange::adapter::{AdapterError, AdapterHandles, Exchange, KlinePage, StreamKind};
 use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs};
 use iced::{
@@ -44,6 +46,12 @@ pub fn is_trade_fetch_enabled() -> bool {
     trade_fetch_mode() != TradeFetchMode::Off
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchSource {
+    Network,
+    Store,
+}
+
 #[derive(Debug, Clone)]
 pub enum FetchedData {
     Trades {
@@ -64,10 +72,12 @@ pub enum FetchedData {
         req_id: Option<uuid::Uuid>,
         is_batches_done: bool,
         has_data: bool,
+        source: FetchSource,
     },
     OpenInterest {
         series: OpenInterestSeries,
         req_id: Option<uuid::Uuid>,
+        source: FetchSource,
     },
 }
 
@@ -452,12 +462,21 @@ impl Clone for FetchSpec {
 }
 
 #[derive(Debug, Clone)]
+pub enum StoreUpdate {
+    Tail1m {
+        ticker_info: TickerInfo,
+        bars: Vec<Kline>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum FetchUpdate {
     Data {
         pane_id: Uuid,
         stream: StreamKind,
         data: FetchedData,
     },
+    Store(StoreUpdate),
     Error {
         pane_id: Uuid,
         error: String,
@@ -467,6 +486,7 @@ pub enum FetchUpdate {
 
 pub fn request_fetch(
     sources: &DataSources,
+    ticker_store: &TickerStore,
     pane_id: Uuid,
     ready_streams: &[StreamKind],
     req_id: Uuid,
@@ -511,49 +531,153 @@ pub fn request_fetch(
                             .min(now.floor_to(timeframe)),
                     ),
                 };
-                let (task, handle) = Task::sip(
-                    fetch_klines_paged(handles, ticker_info, timeframe, from, to),
-                    move |batch| FetchUpdate::Data {
-                        pane_id: pane_uid,
-                        stream: StreamKind::Kline {
+                let kline_stream = StreamKind::Kline {
+                    ticker_info,
+                    timeframe,
+                };
+
+                let now_1m = now.floor_to(Timeframe::M1);
+                let KlineFetchPlan::Direct(plan) =
+                    ticker_store.plan_kline_fetch(ticker_info, timeframe, from, to, now_1m);
+
+                let tail_task = if plan.missing_live_1m.is_empty() {
+                    None
+                } else {
+                    Some(Task::sip(
+                        fetch_klines_ranges(
+                            handles.clone(),
                             ticker_info,
-                            timeframe,
-                        },
-                        data: FetchedData::Klines {
-                            data: batch,
-                            req_id: Some(req_id),
-                            is_batches_done: false,
-                            has_data: true,
-                        },
-                    },
-                    move |result| match result {
-                        Ok(has_data) => FetchUpdate::Data {
-                            pane_id: pane_uid,
-                            stream: StreamKind::Kline {
+                            Timeframe::M1,
+                            plan.missing_live_1m,
+                        ),
+                        move |bars| FetchUpdate::Store(StoreUpdate::Tail1m { ticker_info, bars }),
+                        move |result| {
+                            if let Err(err) = result {
+                                log::warn!("Live 1m tail fetch failed for {ticker_info:?}: {err}");
+                            }
+                            FetchUpdate::Store(StoreUpdate::Tail1m {
                                 ticker_info,
-                                timeframe,
-                            },
+                                bars: Vec::new(),
+                            })
+                        },
+                    ))
+                };
+
+                let main_task = match plan.lookup {
+                    KlineLookup::Hit(cached) => {
+                        let has_data = !cached.is_empty();
+                        Task::done(FetchUpdate::Data {
+                            pane_id: pane_uid,
+                            stream: kline_stream,
                             data: FetchedData::Klines {
-                                data: Vec::new(),
+                                data: cached,
                                 req_id: Some(req_id),
                                 is_batches_done: true,
                                 has_data,
+                                source: FetchSource::Store,
                             },
-                        },
-                        Err(err) => {
-                            log::error!("Kline fetch failed: {err}");
-                            FetchUpdate::Error {
-                                pane_id: pane_uid,
-                                error: err.ui_message(),
+                        })
+                    }
+                    KlineLookup::Partial { cached, missing } => {
+                        let cached_task = Task::done(FetchUpdate::Data {
+                            pane_id: pane_uid,
+                            stream: kline_stream,
+                            data: FetchedData::Klines {
+                                data: cached,
                                 req_id: Some(req_id),
-                            }
-                        }
-                    },
-                )
-                .abortable();
+                                is_batches_done: false,
+                                has_data: true,
+                                source: FetchSource::Store,
+                            },
+                        });
 
-                on_fetch_handle(req_id, handle.abort_on_drop());
-                return task;
+                        let (net_task, handle) = Task::sip(
+                            fetch_klines_ranges(handles, ticker_info, timeframe, missing),
+                            move |batch| FetchUpdate::Data {
+                                pane_id: pane_uid,
+                                stream: kline_stream,
+                                data: FetchedData::Klines {
+                                    data: batch,
+                                    req_id: Some(req_id),
+                                    is_batches_done: false,
+                                    has_data: true,
+                                    source: FetchSource::Network,
+                                },
+                            },
+                            move |result| match result {
+                                Ok(_) => FetchUpdate::Data {
+                                    pane_id: pane_uid,
+                                    stream: kline_stream,
+                                    data: FetchedData::Klines {
+                                        data: Vec::new(),
+                                        req_id: Some(req_id),
+                                        is_batches_done: true,
+                                        has_data: true,
+                                        source: FetchSource::Network,
+                                    },
+                                },
+                                Err(err) => {
+                                    log::error!("Kline fetch failed: {err}");
+                                    FetchUpdate::Error {
+                                        pane_id: pane_uid,
+                                        error: err.ui_message(),
+                                        req_id: Some(req_id),
+                                    }
+                                }
+                            },
+                        )
+                        .abortable();
+
+                        on_fetch_handle(req_id, handle.abort_on_drop());
+                        cached_task.chain(net_task)
+                    }
+                    KlineLookup::Miss(from, to) => {
+                        let (task, handle) = Task::sip(
+                            fetch_klines_ranges(handles, ticker_info, timeframe, vec![(from, to)]),
+                            move |batch| FetchUpdate::Data {
+                                pane_id: pane_uid,
+                                stream: kline_stream,
+                                data: FetchedData::Klines {
+                                    data: batch,
+                                    req_id: Some(req_id),
+                                    is_batches_done: false,
+                                    has_data: true,
+                                    source: FetchSource::Network,
+                                },
+                            },
+                            move |result| match result {
+                                Ok(has_data) => FetchUpdate::Data {
+                                    pane_id: pane_uid,
+                                    stream: kline_stream,
+                                    data: FetchedData::Klines {
+                                        data: Vec::new(),
+                                        req_id: Some(req_id),
+                                        is_batches_done: true,
+                                        has_data,
+                                        source: FetchSource::Network,
+                                    },
+                                },
+                                Err(err) => {
+                                    log::error!("Kline fetch failed: {err}");
+                                    FetchUpdate::Error {
+                                        pane_id: pane_uid,
+                                        error: err.ui_message(),
+                                        req_id: Some(req_id),
+                                    }
+                                }
+                            },
+                        )
+                        .abortable();
+
+                        on_fetch_handle(req_id, handle.abort_on_drop());
+                        task
+                    }
+                };
+
+                return match tail_task {
+                    Some(tail) => Task::batch([main_task, tail]),
+                    None => main_task,
+                };
             }
         }
         FetchRange::OpenInterest { from, to } => {
@@ -572,6 +696,7 @@ pub fn request_fetch(
             if let Some((stream, pane_uid)) = kline_stream {
                 return open_interest_fetch_task(
                     handles,
+                    ticker_store,
                     pane_uid,
                     stream,
                     Some(req_id),
@@ -705,6 +830,7 @@ pub fn request_fetch(
 
 pub fn request_fetch_many(
     sources: &DataSources,
+    ticker_store: &TickerStore,
     pane_id: Uuid,
     ready_streams: &[StreamKind],
     reqs: impl IntoIterator<Item = (Uuid, FetchRange, Option<StreamKind>)>,
@@ -713,6 +839,7 @@ pub fn request_fetch_many(
     Task::batch(reqs.into_iter().map(|(req_id, fetch, stream)| {
         request_fetch(
             sources,
+            ticker_store,
             pane_id,
             ready_streams,
             req_id,
@@ -725,95 +852,135 @@ pub fn request_fetch_many(
 
 pub fn open_interest_fetch_task(
     handles: AdapterHandles,
+    ticker_store: &TickerStore,
     pane_id: Uuid,
     stream: StreamKind,
     req_id: Option<Uuid>,
     range: Option<(UnixMs, UnixMs)>,
     on_fetch_handle: &mut impl FnMut(Uuid, Handle),
 ) -> Task<FetchUpdate> {
-    let fetch_task = match stream {
-        StreamKind::Kline {
-            ticker_info,
-            timeframe,
-        } => {
-            if !supports_open_interest(ticker_info, timeframe) {
-                return Task::done(FetchUpdate::Error {
-                    pane_id,
-                    error: format!(
-                        "Open Interest is not available for {}",
-                        ticker_info.exchange()
-                    ),
-                    req_id,
-                });
-            }
-
-            let fetch = async move {
-                handles
-                    .fetch_open_interest(ticker_info, timeframe, range)
-                    .await
-                    .map(|data| {
-                        OpenInterestSeries::from_points(
-                            data.into_iter().map(|point| (point.time, point.value)),
-                        )
-                    })
-            };
-
-            Task::perform(
-                iced::futures::TryFutureExt::map_err(fetch, move |err| {
-                    log::error!("Open Interest fetch failed: {err}");
-                    err.ui_message()
-                }),
-                move |result| match result {
-                    Ok(batch) => {
-                        let data = FetchedData::OpenInterest {
-                            series: batch,
-                            req_id,
-                        };
-                        FetchUpdate::Data {
-                            pane_id,
-                            data,
-                            stream,
-                        }
-                    }
-                    Err(err) => FetchUpdate::Error {
-                        pane_id,
-                        error: err,
-                        req_id,
-                    },
-                },
-            )
-        }
-        _ => Task::none(),
+    let StreamKind::Kline {
+        ticker_info,
+        timeframe,
+    } = stream
+    else {
+        return Task::none();
     };
 
-    let (task, handle) = fetch_task.abortable();
+    if !supports_open_interest(ticker_info, timeframe) {
+        return Task::done(FetchUpdate::Error {
+            pane_id,
+            error: format!(
+                "Open Interest is not available for {}",
+                ticker_info.exchange()
+            ),
+            req_id,
+        });
+    }
+
+    let (cached_prefix, fetch_ranges) = match range {
+        Some((from, to)) => match ticker_store.lookup_oi(ticker_info, timeframe, from, to) {
+            OiLookup::Hit(cached) => {
+                return Task::done(FetchUpdate::Data {
+                    pane_id,
+                    data: FetchedData::OpenInterest {
+                        series: cached,
+                        req_id,
+                        source: FetchSource::Store,
+                    },
+                    stream,
+                });
+            }
+            OiLookup::Partial { cached, missing } => (Some(cached), missing),
+            OiLookup::Miss(f, t) => (None, vec![(f, t)]),
+        },
+        None => (None, Vec::new()),
+    };
+
+    let fetch = async move {
+        let mut combined = OpenInterestSeries::default();
+        if fetch_ranges.is_empty() {
+            let data = handles
+                .fetch_open_interest(ticker_info, timeframe, None)
+                .await?;
+            combined.extend(data.into_iter().map(|point| (point.time, point.value)));
+        } else {
+            for (from, to) in fetch_ranges {
+                let data = handles
+                    .fetch_open_interest(ticker_info, timeframe, Some((from, to)))
+                    .await?;
+                combined.extend(data.into_iter().map(|point| (point.time, point.value)));
+            }
+        }
+        Ok::<OpenInterestSeries, AdapterError>(combined)
+    };
+
+    let net_task = Task::perform(
+        iced::futures::TryFutureExt::map_err(fetch, move |err| {
+            log::error!("Open Interest fetch failed: {err}");
+            err.ui_message()
+        }),
+        move |result| match result {
+            Ok(batch) => FetchUpdate::Data {
+                pane_id,
+                data: FetchedData::OpenInterest {
+                    series: batch,
+                    req_id,
+                    source: FetchSource::Network,
+                },
+                stream,
+            },
+            Err(err) => FetchUpdate::Error {
+                pane_id,
+                error: err,
+                req_id,
+            },
+        },
+    );
+
+    let (task, handle) = net_task.abortable();
     if let Some(req_id) = req_id {
         on_fetch_handle(req_id, handle.abort_on_drop());
     }
-    task
+
+    match cached_prefix {
+        Some(cached) => Task::done(FetchUpdate::Data {
+            pane_id,
+            data: FetchedData::OpenInterest {
+                series: cached,
+                req_id: None,
+                source: FetchSource::Store,
+            },
+            stream,
+        })
+        .chain(task),
+        None => task,
+    }
 }
 
-fn fetch_klines_paged(
+fn fetch_klines_ranges(
     handles: AdapterHandles,
     ticker_info: TickerInfo,
     timeframe: Timeframe,
-    from_time: UnixMs,
-    to_time: UnixMs,
+    ranges: Vec<(UnixMs, UnixMs)>,
 ) -> impl Straw<bool, Vec<Kline>, AdapterError> {
     sipper(async move |mut progress| {
-        let mut cursor = from_time;
         let mut had_data = false;
 
-        while cursor < to_time {
-            let page = handles
-                .fetch_klines_page(ticker_info, timeframe, cursor, to_time)
-                .await?;
-            let next_cursor = advance_kline_page(cursor, to_time, &page)?;
-            if !page.data.is_empty() {
-                had_data = true;
-                progress.send(page.data).await;
+        for (from_time, to_time) in ranges {
+            let mut cursor = from_time;
+
+            while cursor < to_time {
+                let page = handles
+                    .fetch_klines_page(ticker_info, timeframe, cursor, to_time)
+                    .await?;
+                let next_cursor = advance_kline_page(cursor, to_time, &page)?;
+                if !page.data.is_empty() {
+                    had_data = true;
+                    progress.send(page.data).await;
+                }
+                cursor = next_cursor;
             }
-            cursor = next_cursor;
         }
 
         Ok(had_data)

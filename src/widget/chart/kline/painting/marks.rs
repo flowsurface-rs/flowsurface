@@ -53,6 +53,7 @@ struct IndicatorLineRun {
 
 pub struct MarkRenderer<'a> {
     pub indicators: IndicatorView<'a>,
+    pub ticker_store: &'a data::TickerStore,
     pub scene: &'a Scene,
     pub palette: &'a Extended,
     pub generated_accents: &'a [iced::Color; ACCENT_COUNT],
@@ -74,6 +75,7 @@ impl MarkRenderer<'_> {
         let in_visible_range = |unit| unit >= scene.x.min_unit && unit <= scene.x.max_unit;
         scene.for_each_bar(
             self.indicators.series,
+            self.ticker_store,
             |series_index, bar_index, series, x_unit, _bar| {
                 if series_index != 0 || !in_visible_range(x_unit) {
                     return;
@@ -234,6 +236,7 @@ impl MarkRenderer<'_> {
         let in_visible_range = |unit| unit >= scene.x.min_unit && unit <= scene.x.max_unit;
         scene.for_each_bar(
             self.indicators.series,
+            self.ticker_store,
             |series_index, _, _series, x_unit, point| {
                 if series_index != 0 || !in_visible_range(x_unit) {
                     return;
@@ -282,6 +285,7 @@ impl MarkRenderer<'_> {
         let path = canvas::Path::new(|builder| {
             scene.for_each_bar(
                 self.indicators.series,
+                self.ticker_store,
                 |iter_series_index, _, _series, x_unit, point| {
                     if iter_series_index != series_index || !in_visible_range(x_unit) {
                         return;
@@ -1020,6 +1024,7 @@ impl MarkRenderer<'_> {
         self.draw_indicator_segments(frame, value_id, &map_y);
         scene.for_each_bar(
             self.indicators.series,
+            self.ticker_store,
             |series_index, bar_index, series, x_unit, _point| {
                 if series_index != 0 {
                     return;
@@ -1603,6 +1608,7 @@ impl MarkRenderer<'_> {
                 let mut values = Vec::new();
                 scene.for_each_bar(
                     self.indicators.series,
+                    self.ticker_store,
                     |series_index, bar_index, series, x_unit, _bar| {
                         if series_index != 0
                             || x_unit < scene.x.min_unit

@@ -158,12 +158,18 @@ impl LayoutManager {
         self.get_mut(id).map(|e| &mut e.dashboard)
     }
 
+    pub fn active_dashboard_mut(&mut self) -> Option<&mut Dashboard> {
+        let active_id = self.active_layout_id()?.unique;
+        self.mut_dashboard(active_id)
+    }
+
     pub fn update_dashboard(
         &mut self,
         message: dashboard::Message,
         main_window: &crate::window::Window,
         layout_id: &Uuid,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
     ) -> Option<(iced::Task<dashboard::Message>, Option<dashboard::Event>)> {
         let layout_index = self
             .layouts
@@ -171,7 +177,13 @@ impl LayoutManager {
             .position(|layout| layout.id.unique == *layout_id)?;
         let dashboard = &mut self.layouts[layout_index].dashboard;
 
-        Some(dashboard.update(message, main_window, data_sources, &self.chart_resources))
+        Some(dashboard.update(
+            message,
+            main_window,
+            data_sources,
+            ticker_store,
+            &self.chart_resources,
+        ))
     }
 
     pub fn update_chart_resources(

@@ -168,6 +168,7 @@ impl ProfileState {
         plan: &ProfilePlan,
         basis: Basis,
         data: &KlineData,
+        ticker_store: &data::TickerStore,
     ) {
         let intervals = plan
             .kline_volume_profiles
@@ -204,7 +205,7 @@ impl ProfileState {
         let bars = if let Some((start, end)) = self.source.retained(source.timeframe) {
             if basis == Basis::Time(source.timeframe) {
                 data.base_series()
-                    .map(|series| series.klines_in_range(start, end))
+                    .map(|series| series.klines_in_range(start, end, ticker_store))
                     .unwrap_or_default()
             } else {
                 self.source
@@ -327,6 +328,7 @@ impl ProfileState {
         timeframe: Timeframe,
         invalidate_tpo: bool,
         chart_source: Option<&KlineSeries>,
+        ticker_store: &data::TickerStore,
     ) -> bool {
         let fallback_start = now.floor_to(Timeframe::D1);
         let windows = if windows.is_empty() {
@@ -350,11 +352,16 @@ impl ProfileState {
             {
                 let bars = match previous {
                     Some((previous_start, previous_end)) => {
-                        let mut bars = series.klines_in_range(start, end.min(previous_start));
-                        bars.extend(series.klines_in_range(start.max(previous_end), end));
+                        let mut bars =
+                            series.klines_in_range(start, end.min(previous_start), ticker_store);
+                        bars.extend(series.klines_in_range(
+                            start.max(previous_end),
+                            end,
+                            ticker_store,
+                        ));
                         bars
                     }
-                    None => series.klines_in_range(start, end),
+                    None => series.klines_in_range(start, end, ticker_store),
                 };
                 for index in self.recurring.values_mut() {
                     index.upsert_bars(&bars);
@@ -390,6 +397,7 @@ impl ProfileState {
         price_step: PriceStep,
         source_timeframe: Timeframe,
         now: UnixMs,
+        ticker_store: &data::TickerStore,
     ) -> bool {
         let source = &self.source;
         self.tpo.rebuild(
@@ -408,7 +416,7 @@ impl ProfileState {
                     return Vec::new();
                 }
                 if let Some(series) = chart_source {
-                    series.klines_in_range(start, end)
+                    series.klines_in_range(start, end, ticker_store)
                 } else {
                     source
                         .bars_ref(source_timeframe)

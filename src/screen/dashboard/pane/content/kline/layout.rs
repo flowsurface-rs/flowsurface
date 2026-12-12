@@ -892,7 +892,9 @@ impl IndicatorState {
         &mut self,
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
         trade_data_enabled: bool,
+        ticker_store: &data::TickerStore,
     ) -> Option<impl std::future::Future<Output = u64> + Send + 'static + use<>> {
         let active_ids = self.selected_indicators();
         if let Some(snapshot) = self.rebuild.snapshot_mut() {
@@ -901,8 +903,11 @@ impl IndicatorState {
             });
             let obsolete = !snapshot.matches_calculation(data, &self.instances, &active_ids)
                 || (epochs_changed
-                    && !snapshot
-                        .accepts_prefix(&data.committed_indicator_frames(trade_data_enabled)));
+                    && !snapshot.accepts_prefix(&data.committed_indicator_frames(
+                        basis,
+                        trade_data_enabled,
+                        ticker_store,
+                    )));
             if obsolete {
                 self.rebuild.cancel();
             } else if epochs_changed {
@@ -916,7 +921,7 @@ impl IndicatorState {
             self.rebuild.prepare(RebuildSnapshot {
                 plan,
                 active_ids,
-                frames: data.committed_indicator_frames(trade_data_enabled),
+                frames: data.committed_indicator_frames(basis, trade_data_enabled, ticker_store),
                 instances: std::sync::Arc::new(self.instances.clone()),
                 basis: data.base_series().map(|series| series.basis()),
                 base_ticker: data.base_ticker(),
@@ -929,7 +934,9 @@ impl IndicatorState {
         &mut self,
         data: &mut KlineData,
         job_id: u64,
+        basis: data::chart::Basis,
         trade_data_enabled: bool,
+        ticker_store: &data::TickerStore,
     ) -> bool {
         let Some(completed) = self.rebuild.poll(job_id) else {
             return false;
@@ -941,7 +948,7 @@ impl IndicatorState {
         ) {
             return false;
         }
-        let frames = data.committed_indicator_frames(trade_data_enabled);
+        let frames = data.committed_indicator_frames(basis, trade_data_enabled, ticker_store);
         if !completed.snapshot.accepts_prefix(&frames) {
             return false;
         }
@@ -956,9 +963,16 @@ impl IndicatorState {
             &snapshot.frames,
             &snapshot.plan.dirty_ids,
             &snapshot.plan.replay_ids,
+            basis,
             trade_data_enabled,
+            ticker_store,
         );
-        data.preview_indicator_open_for(&snapshot.plan.replay_ids, trade_data_enabled);
+        data.preview_indicator_open_for(
+            &snapshot.plan.replay_ids,
+            basis,
+            trade_data_enabled,
+            ticker_store,
+        );
         true
     }
 
@@ -1055,11 +1069,18 @@ impl IndicatorState {
         frames: &[indicator_engine::IndicatorFrame],
         dirty_ids: &[IndicatorInstanceId],
         replay_ids: &[IndicatorInstanceId],
+        basis: data::chart::Basis,
         trade_data_enabled: bool,
+        ticker_store: &data::TickerStore,
     ) {
         let active_ids = self.selected_indicators();
         data.merge_indicator_host(host, replay_ids, &active_ids, &self.instances);
-        self.input_coverage = data.indicator_input_coverage_for_frames(frames, trade_data_enabled);
+        self.input_coverage = data.indicator_input_coverage_for_frames(
+            frames,
+            basis,
+            trade_data_enabled,
+            ticker_store,
+        );
         self.dirty_reasons.retain(|id, _| !dirty_ids.contains(id));
         self.preview_dirty = self.dirty_reasons.keys().any(|id| active_ids.contains(id));
     }
@@ -1068,7 +1089,9 @@ impl IndicatorState {
         &mut self,
         data: &mut KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
         trade_data_enabled: bool,
+        ticker_store: &data::TickerStore,
     ) -> bool {
         if !self.needs_rebuild() {
             return false;
@@ -1084,7 +1107,13 @@ impl IndicatorState {
             let IndicatorUpdateScope::From(start) = group.scope else {
                 continue;
             };
-            let frames = data.append_indicator_frames(&group.dirty_ids, start, trade_data_enabled);
+            let frames = data.append_indicator_frames(
+                &group.dirty_ids,
+                start,
+                basis,
+                trade_data_enabled,
+                ticker_store,
+            );
             incremental_frames.extend(frames.iter().cloned());
             self.dirty_reasons
                 .retain(|id, _| !group.dirty_ids.contains(id));
@@ -1097,7 +1126,7 @@ impl IndicatorState {
         }
 
         self.input_coverage.update_frames(&incremental_frames);
-        if let Some(frame) = data.latest_indicator_frame(trade_data_enabled) {
+        if let Some(frame) = data.latest_indicator_frame(basis, trade_data_enabled, ticker_store) {
             self.input_coverage.update_frames(&[frame]);
         }
 
@@ -1110,7 +1139,12 @@ impl IndicatorState {
             Vec::new()
         };
         if !clean_preview.is_empty() {
-            data.preview_indicator_open_for(&clean_preview, trade_data_enabled);
+            data.preview_indicator_open_for(
+                &clean_preview,
+                basis,
+                trade_data_enabled,
+                ticker_store,
+            );
             self.preview_dirty = false;
         } else if self.dirty_reasons.is_empty() {
             self.preview_dirty = false;
@@ -1118,12 +1152,18 @@ impl IndicatorState {
         changed
     }
 
-    pub(super) fn preview_clean(&mut self, data: &mut KlineData, trade_data_enabled: bool) -> bool {
+    pub(super) fn preview_clean(
+        &mut self,
+        data: &mut KlineData,
+        basis: data::chart::Basis,
+        trade_data_enabled: bool,
+        ticker_store: &data::TickerStore,
+    ) -> bool {
         if !self.preview_dirty {
             return false;
         }
         let ids = self.incremental_ids();
-        data.preview_indicator_open_for(&ids, trade_data_enabled);
+        data.preview_indicator_open_for(&ids, basis, trade_data_enabled, ticker_store);
         self.preview_dirty = false;
         true
     }

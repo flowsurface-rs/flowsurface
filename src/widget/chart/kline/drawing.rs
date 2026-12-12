@@ -150,7 +150,10 @@ impl DrawingView<'_> {
                     return None;
                 }
                 series
-                    .point_at(index.floor() as usize)
+                    .point_at(
+                        index.floor() as usize,
+                        self.context.coordinates.ticker_store,
+                    )
                     .map(|point| point.kline.time)
             }
             _ => None,
@@ -273,7 +276,9 @@ impl DrawingView<'_> {
         let units = scene.bar_units.first()?;
         let unit_index = units.values().binary_search(&x_unit).ok()?;
         let source_index = units.global_index(unit_index)?;
-        let bar = series.point_at(source_index)?.kline;
+        let bar = series
+            .point_at(source_index, self.context.coordinates.ticker_store)?
+            .kline;
         let value_scale = self
             .context
             .coordinates

@@ -1,12 +1,12 @@
 use super::viewport::{BarUnitWindow, TickIndex, XAxis};
+use crate::TickerStore;
 use crate::aggr::{
     ticks::{TickAccumulation, TickAggr},
-    time::TimeSeries,
+    time::{KlineInsertReport, OrderedChange, TradeInsertReport},
 };
+use crate::chart::Basis;
 use crate::chart::kline::IndicatorUpdateScope;
-use crate::chart::kline::bar::KlineDataPoint;
 use crate::chart::kline::footprint::{ClusterKind, KlineTrades};
-use crate::chart::kline::indicators::OpenInterestSeries;
 use crate::chart::kline::poc::{NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl};
 pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
 use crate::chart::kline::studies::big_trades::BigTradesCache;
@@ -14,18 +14,20 @@ use crate::chart::kline::studies::volume_profile::{
     AnchoredProfileDistribution, ProfileAccumulator, ProfileDistribution, ProfileLevel,
 };
 use crate::chart::kline::{LineStrokeStyle, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
-use crate::chart::{Basis, PlotData};
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
 use exchange::{
     Kline, TickerInfo, Timeframe, Trade, UnixMs,
     unit::{Price, PriceStep, qty::Qty},
 };
 use indicator_engine::{ChartFrame, IndicatorFrame, InstrumentContext, TimeOrTick, TradeAggregate};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+static EMPTY_FOOTPRINT: LazyLock<KlineTrades> = LazyLock::new(KlineTrades::new);
+static EMPTY_BARS: LazyLock<BTreeMap<UnixMs, Kline>> = LazyLock::new(BTreeMap::new);
 
 const NAKED_POC_LINE_END: UnixMs = UnixMs::new(u64::MAX);
 
@@ -291,24 +293,19 @@ impl VisibleTradeProfileCache {
 
     fn apply_range(
         &mut self,
-        series: &TimeSeries<KlineDataPoint>,
+        series: &TimeKlineSeries,
         earliest: UnixMs,
         latest: UnixMs,
         direction: isize,
     ) {
         if earliest <= latest {
-            for (_, point) in series.datapoints.range(earliest..=latest) {
-                self.apply_footprint(&point.footprint, direction);
+            for (_, footprint) in series.footprints.range(earliest..=latest) {
+                self.apply_footprint(footprint, direction);
             }
         }
     }
 
-    fn move_range(
-        &mut self,
-        series: &TimeSeries<KlineDataPoint>,
-        earliest: UnixMs,
-        latest: UnixMs,
-    ) {
+    fn move_range(&mut self, series: &TimeKlineSeries, earliest: UnixMs, latest: UnixMs) {
         if earliest > self.earliest {
             self.apply_range(
                 series,
@@ -345,7 +342,12 @@ impl VisibleTradeProfileCache {
         self.latest = latest;
     }
 
-    fn insert_trades(&mut self, series: &TimeSeries<KlineDataPoint>, trades: &[Trade]) {
+    fn insert_trades(
+        &mut self,
+        series: &TimeKlineSeries,
+        bars: &BTreeMap<UnixMs, Kline>,
+        trades: &[Trade],
+    ) {
         let mut new_rows = BTreeSet::new();
         for run in trades.chunk_by(|left, right| {
             left.time.floor_to(series.interval) == right.time.floor_to(series.interval)
@@ -354,13 +356,14 @@ impl VisibleTradeProfileCache {
             if time < self.earliest || time > self.latest {
                 continue;
             }
-            let Some(point) = series.datapoints.get(&time) else {
+            if !bars.contains_key(&time) {
                 continue;
-            };
+            }
+            let existing = series.footprints.get(&time);
             for trade in run {
                 let price = trade.price.round_to_step(series.tick_size);
-                let new_row =
-                    !point.footprint.trades.contains_key(&price) && new_rows.insert((time, price));
+                let new_row = existing.is_none_or(|fp| !fp.trades.contains_key(&price))
+                    && new_rows.insert((time, price));
                 let (buy, sell) = if trade.is_sell {
                     (Qty::ZERO, trade.qty)
                 } else {
@@ -376,10 +379,13 @@ impl VisibleTradeProfileCache {
         }
     }
 
-    fn insert_buckets(&mut self, series: &TimeSeries<KlineDataPoint>, times: &[UnixMs]) {
+    fn insert_buckets(&mut self, series: &TimeKlineSeries, times: &[UnixMs]) {
         for time in times {
-            if *time >= self.earliest && *time <= self.latest {
-                self.apply_footprint(&series.datapoints[time].footprint, 1);
+            if *time >= self.earliest
+                && *time <= self.latest
+                && let Some(footprint) = series.footprints.get(time)
+            {
+                self.apply_footprint(footprint, 1);
             }
         }
     }
@@ -426,7 +432,10 @@ pub struct KlineSeriesPoint<'a> {
 }
 
 pub enum KlineSeriesPoints<'a> {
-    Time(std::iter::Enumerate<std::collections::btree_map::Values<'a, UnixMs, KlineDataPoint>>),
+    Time {
+        bars: std::iter::Enumerate<std::collections::btree_map::Iter<'a, UnixMs, Kline>>,
+        footprints: &'a BTreeMap<UnixMs, KlineTrades>,
+    },
     Tick(std::iter::Enumerate<std::slice::Iter<'a, TickAccumulation>>),
 }
 
@@ -435,11 +444,13 @@ impl<'a> Iterator for KlineSeriesPoints<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Time(iter) => iter.next().map(|(index, point)| KlineSeriesPoint {
-                index,
-                kline: &point.kline,
-                footprint: &point.footprint,
-            }),
+            Self::Time { bars, footprints } => {
+                bars.next().map(|(index, (time, kline))| KlineSeriesPoint {
+                    index,
+                    kline,
+                    footprint: footprints.get(time).unwrap_or(&EMPTY_FOOTPRINT),
+                })
+            }
             Self::Tick(iter) => iter.next().map(|(index, point)| KlineSeriesPoint {
                 index,
                 kline: &point.kline,
@@ -450,7 +461,7 @@ impl<'a> Iterator for KlineSeriesPoints<'a> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
-            Self::Time(iter) => iter.size_hint(),
+            Self::Time { bars, .. } => bars.size_hint(),
             Self::Tick(iter) => iter.size_hint(),
         }
     }
@@ -459,11 +470,14 @@ impl<'a> Iterator for KlineSeriesPoints<'a> {
 impl<'a> DoubleEndedIterator for KlineSeriesPoints<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Time(iter) => iter.next_back().map(|(index, point)| KlineSeriesPoint {
-                index,
-                kline: &point.kline,
-                footprint: &point.footprint,
-            }),
+            Self::Time { bars, footprints } => {
+                bars.next_back()
+                    .map(|(index, (time, kline))| KlineSeriesPoint {
+                        index,
+                        kline,
+                        footprint: footprints.get(time).unwrap_or(&EMPTY_FOOTPRINT),
+                    })
+            }
             Self::Tick(iter) => iter.next_back().map(|(index, point)| KlineSeriesPoint {
                 index,
                 kline: &point.kline,
@@ -476,15 +490,332 @@ impl<'a> DoubleEndedIterator for KlineSeriesPoints<'a> {
 impl<'a> ExactSizeIterator for KlineSeriesPoints<'a> {
     fn len(&self) -> usize {
         match self {
-            Self::Time(iter) => iter.len(),
+            Self::Time { bars, .. } => bars.len(),
             Self::Tick(iter) => iter.len(),
+        }
+    }
+}
+
+struct TimeKlineSeries {
+    interval: Timeframe,
+    tick_size: PriceStep,
+    footprints: BTreeMap<UnixMs, KlineTrades>,
+}
+
+impl TimeKlineSeries {
+    fn new(interval: Timeframe, tick_size: PriceStep) -> Self {
+        Self {
+            interval,
+            tick_size,
+            footprints: BTreeMap::new(),
+        }
+    }
+
+    fn timerange(bars: &BTreeMap<UnixMs, Kline>) -> (UnixMs, UnixMs) {
+        let earliest = bars.keys().next().copied().unwrap_or(UnixMs::ZERO);
+        let latest = bars.keys().next_back().copied().unwrap_or(UnixMs::ZERO);
+        (earliest, latest)
+    }
+
+    fn align_down_to_phase(timestamp: UnixMs, phase: UnixMs, interval: u64) -> UnixMs {
+        let raw = timestamp.as_u64();
+        let phase = phase.as_u64();
+        if raw < phase {
+            return UnixMs::ZERO;
+        }
+        UnixMs::new(raw - ((raw - phase) % interval))
+    }
+
+    fn diff_bars_report(
+        previous_time_index: &[UnixMs],
+        bars: &BTreeMap<UnixMs, Kline>,
+        klines: &[Kline],
+    ) -> Option<KlineInsertReport> {
+        if klines.is_empty() && previous_time_index.len() == bars.len() {
+            return None;
+        }
+
+        let previous_latest = previous_time_index.last().copied();
+        let mut inserted_timestamps = Vec::new();
+        let mut changed_existing = false;
+
+        for &time in bars.keys() {
+            if previous_time_index.binary_search(&time).is_err() {
+                inserted_timestamps.push(time);
+            }
+        }
+        for kline in klines {
+            if previous_time_index.binary_search(&kline.time).is_ok() {
+                changed_existing = true;
+            }
+        }
+
+        let ordered_change = if !changed_existing
+            && inserted_timestamps
+                .iter()
+                .all(|timestamp| previous_latest.is_none_or(|latest| *timestamp > latest))
+        {
+            OrderedChange::Tail {
+                from: inserted_timestamps
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| previous_latest.unwrap_or(UnixMs::ZERO)),
+            }
+        } else {
+            OrderedChange::Rebuild
+        };
+
+        Some(KlineInsertReport {
+            inserted_timestamps,
+            ordered_change,
+        })
+    }
+
+    fn missing_kline_range(
+        &self,
+        bars: &BTreeMap<UnixMs, Kline>,
+        earliest: UnixMs,
+        latest: UnixMs,
+    ) -> Option<(UnixMs, UnixMs)> {
+        if bars.is_empty() {
+            return None;
+        }
+
+        let interval = self.interval.to_milliseconds();
+        if interval == 0 {
+            return None;
+        }
+
+        let (series_earliest, series_latest) = Self::timerange(bars);
+        let phase = UnixMs::new(series_earliest.as_u64() % interval);
+        let check_earliest =
+            Self::align_down_to_phase(earliest.max(series_earliest), phase, interval)
+                .max(series_earliest);
+        let check_latest = Self::align_down_to_phase(latest.min(series_latest), phase, interval)
+            .min(series_latest);
+
+        if check_earliest >= check_latest {
+            return None;
+        }
+
+        let mut first_missing = None;
+        let mut last_missing = None;
+        let mut time = check_earliest;
+        const MAX_INTEGRITY_SCAN: u64 = 1_000_000;
+
+        for _ in 0..MAX_INTEGRITY_SCAN {
+            if time >= check_latest {
+                break;
+            }
+            if !bars.contains_key(&time) {
+                first_missing.get_or_insert(time);
+                last_missing = Some(time);
+            }
+            time = time.saturating_add(interval);
+        }
+
+        first_missing.zip(last_missing)
+    }
+
+    fn insert_trades_existing_buckets_report(
+        &mut self,
+        bars: &BTreeMap<UnixMs, Kline>,
+        buffer: &[Trade],
+    ) -> Option<TradeInsertReport> {
+        if buffer.is_empty() {
+            return None;
+        }
+        let mut updated_times = FxHashSet::default();
+
+        for run in buffer.chunk_by(|left, right| {
+            left.time.floor_to(self.interval) == right.time.floor_to(self.interval)
+        }) {
+            let rounded_time = run[0].time.floor_to(self.interval);
+            if bars.contains_key(&rounded_time) {
+                updated_times.insert(rounded_time);
+                let fp = self.footprints.entry(rounded_time).or_default();
+                for trade in run {
+                    fp.add_trade_to_nearest_bin(trade, self.tick_size);
+                }
+            }
+        }
+
+        let earliest_updated = updated_times.iter().copied().min()?;
+        let mut previous_poc_prices = BTreeMap::new();
+        for time in updated_times {
+            if let Some(fp) = self.footprints.get_mut(&time) {
+                let previous = fp.poc;
+                fp.calculate_poc();
+                let previous_price = previous.map(|poc| poc.price);
+                if previous_price == fp.poc_price() {
+                    if let Some(previous) = previous {
+                        fp.set_poc_status(previous.status);
+                    }
+                } else {
+                    previous_poc_prices.insert(time, previous_price);
+                }
+            }
+        }
+        Some(TradeInsertReport {
+            earliest_updated,
+            previous_poc_prices,
+        })
+    }
+
+    fn backfill_new_buckets<'a>(
+        &mut self,
+        bars: &BTreeMap<UnixMs, Kline>,
+        trades: impl IntoIterator<Item = &'a Trade>,
+        newborn: &[UnixMs],
+    ) {
+        if newborn.is_empty() {
+            return;
+        }
+
+        let newborn_times = newborn.iter().copied().collect::<FxHashSet<UnixMs>>();
+        let mut updated_times = FxHashSet::default();
+
+        for trade in trades {
+            let rounded_time = trade.time.floor_to(self.interval);
+            if newborn_times.contains(&rounded_time) && bars.contains_key(&rounded_time) {
+                updated_times.insert(rounded_time);
+                self.footprints
+                    .entry(rounded_time)
+                    .or_default()
+                    .add_trade_to_nearest_bin(trade, self.tick_size);
+            }
+        }
+
+        for time in updated_times {
+            if let Some(fp) = self.footprints.get_mut(&time) {
+                fp.calculate_poc();
+            }
+        }
+    }
+
+    fn change_tick_size(&mut self, tick_size: PriceStep) {
+        self.tick_size = tick_size;
+        for fp in self.footprints.values_mut() {
+            fp.regroup(tick_size);
+        }
+    }
+
+    fn suggest_trade_fetch_range(
+        &self,
+        bars: &BTreeMap<UnixMs, Kline>,
+        visible_earliest: UnixMs,
+        visible_latest: UnixMs,
+    ) -> Option<(UnixMs, UnixMs)> {
+        if bars.is_empty() {
+            return None;
+        }
+
+        self.find_trade_gap(bars)
+            .and_then(|(last_t_before_gap, first_t_after_gap)| {
+                if last_t_before_gap.is_none() && first_t_after_gap.is_none() {
+                    return None;
+                }
+                let (data_earliest, data_latest) = Self::timerange(bars);
+
+                let gap_start = last_t_before_gap.map_or(data_earliest, |t| t.saturating_add(1));
+
+                let fetch_from = gap_start
+                    .max(visible_earliest)
+                    .floor_to(self.interval)
+                    .max(gap_start);
+
+                let fetch_to = match first_t_after_gap {
+                    Some(t) => t.saturating_sub(1),
+                    None => data_latest.min(visible_latest),
+                };
+
+                if fetch_from < fetch_to {
+                    if gap_start < visible_earliest {
+                        let interval_ms = self.interval.to_milliseconds();
+                        if fetch_to.as_u64().saturating_sub(fetch_from.as_u64()) < interval_ms {
+                            return None;
+                        }
+                    }
+                    Some((fetch_from, fetch_to))
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn find_trade_gap(
+        &self,
+        bars: &BTreeMap<UnixMs, Kline>,
+    ) -> Option<(Option<UnixMs>, Option<UnixMs>)> {
+        let empty_kline_time = bars
+            .keys()
+            .rev()
+            .find(|time| {
+                self.footprints
+                    .get(time)
+                    .is_none_or(|fp| fp.trades.is_empty())
+            })
+            .copied();
+
+        if let Some(target_time) = empty_kline_time {
+            let last_t_before_gap = self
+                .footprints
+                .range(..target_time)
+                .rev()
+                .find_map(|(_, fp)| fp.last_trade_t());
+
+            let first_t_after_gap = self
+                .footprints
+                .range(target_time.saturating_add(1)..)
+                .find_map(|(_, fp)| fp.first_trade_t());
+
+            Some((last_t_before_gap, first_t_after_gap))
+        } else {
+            None
+        }
+    }
+
+    fn max_qty_ts_range(
+        &self,
+        cluster_kind: ClusterKind,
+        earliest: UnixMs,
+        latest: UnixMs,
+        highest: Price,
+        lowest: Price,
+    ) -> Qty {
+        let mut max_cluster_qty = Qty::default();
+        for (_, fp) in self.footprints.range(earliest..=latest) {
+            max_cluster_qty =
+                max_cluster_qty.max(fp.max_cluster_qty(cluster_kind, highest, lowest));
+        }
+        max_cluster_qty
+    }
+}
+
+enum KlinePlotData {
+    TimeBased(TimeKlineSeries),
+    TickBased(TickAggr),
+}
+
+impl KlinePlotData {
+    fn basis(&self) -> Basis {
+        match self {
+            Self::TimeBased(series) => Basis::Time(series.interval),
+            Self::TickBased(series) => Basis::Tick(series.interval),
+        }
+    }
+
+    fn tick_size(&self) -> PriceStep {
+        match self {
+            Self::TimeBased(series) => series.tick_size,
+            Self::TickBased(series) => series.tick_size,
         }
     }
 }
 
 pub struct KlineSeries {
     pub ticker_info: TickerInfo,
-    data: PlotData<KlineDataPoint>,
+    data: KlinePlotData,
     time_index: Vec<UnixMs>,
     naked_pocs: NakedPocIndex<usize>,
     color: SeriesColor,
@@ -493,7 +824,6 @@ pub struct KlineSeries {
     raw_trades: Vec<Trade>,
     raw_trade_runs: Vec<Range<usize>>,
     trade_sequence_id: uuid::Uuid,
-    open_interest: Option<OpenInterestSeries>,
     trade_time_range: Option<(UnixMs, UnixMs)>,
     recurring_profile_caches: BTreeMap<Timeframe, RecurringProfileCache>,
     visible_profile_cache: Option<VisibleTradeProfileCache>,
@@ -552,11 +882,16 @@ impl KlineSeries {
         BarUnitWindow::from_units(values, start_index)
     }
 
-    pub fn bar_at_or_before_unit(&self, x_axis: XAxis, target_unit: i64) -> Option<&Kline> {
+    pub fn bar_at_or_before_unit<'a>(
+        &'a self,
+        x_axis: XAxis,
+        target_unit: i64,
+        ticker_store: &'a TickerStore,
+    ) -> Option<&'a Kline> {
         match x_axis {
             XAxis::Time { .. } => {
                 let bucket_end = x_axis.bucket_end(target_unit)?;
-                self.bar_at_or_before_time(bucket_end)
+                self.bar_at_or_before_time(bucket_end, ticker_store)
             }
             XAxis::Tick { .. } => {
                 let point_count = self.point_count();
@@ -566,7 +901,7 @@ impl KlineSeries {
                     .and_then(|index| usize::try_from(index).ok())
                     .unwrap_or_default();
                 let index = point_count.checked_sub(from_latest.checked_add(1)?)?;
-                self.point_at(index).map(|point| point.kline)
+                self.point_at(index, ticker_store).map(|point| point.kline)
             }
         }
     }
@@ -619,7 +954,6 @@ impl KlineSeries {
             raw_trades: Vec::new(),
             raw_trade_runs: Vec::new(),
             trade_sequence_id: uuid::Uuid::new_v4(),
-            open_interest: None,
             trade_time_range: None,
             recurring_profile_caches: BTreeMap::new(),
             visible_profile_cache: None,
@@ -639,8 +973,38 @@ impl KlineSeries {
         self.data.tick_size()
     }
 
+    fn time_bars<'a>(&self, ticker_store: &'a TickerStore) -> &'a BTreeMap<UnixMs, Kline> {
+        let KlinePlotData::TimeBased(series) = &self.data else {
+            return &EMPTY_BARS;
+        };
+        ticker_store
+            .kline_bars(self.ticker_info, series.interval)
+            .unwrap_or(&EMPTY_BARS)
+    }
+
+    pub fn first_time(&self) -> Option<UnixMs> {
+        match &self.data {
+            KlinePlotData::TimeBased(_) => self.time_index.first().copied(),
+            KlinePlotData::TickBased(series) => {
+                series.datapoints.first().map(|point| point.kline.time)
+            }
+        }
+    }
+
+    pub fn latest_time(&self) -> Option<UnixMs> {
+        match &self.data {
+            KlinePlotData::TimeBased(_) => self.time_index.last().copied(),
+            KlinePlotData::TickBased(series) => {
+                series.datapoints.last().map(|point| point.kline.time)
+            }
+        }
+    }
+
     pub fn point_count(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            KlinePlotData::TimeBased(_) => self.time_index.len(),
+            KlinePlotData::TickBased(series) => series.datapoints.len(),
+        }
     }
 
     pub fn time_index_range(&self, earliest: UnixMs, latest: UnixMs) -> Range<usize> {
@@ -652,43 +1016,52 @@ impl KlineSeries {
             ..self.time_index.partition_point(|time| *time <= latest)
     }
 
-    pub fn klines_in_range(&self, start: UnixMs, end: UnixMs) -> Vec<Kline> {
+    pub fn klines_in_range(
+        &self,
+        start: UnixMs,
+        end: UnixMs,
+        ticker_store: &TickerStore,
+    ) -> Vec<Kline> {
         if start >= end {
             return Vec::new();
         }
         let latest = end.saturating_sub(1);
         let indices = self.time_index_range(start, latest);
         let mut bars = Vec::with_capacity(indices.len());
-        self.for_each_point_in_range(indices, Some((start, latest)), |point| {
+        self.for_each_point_in_range(indices, Some((start, latest)), ticker_store, |point| {
             bars.push(*point.kline);
         });
         bars
     }
 
-    pub fn points(&self) -> KlineSeriesPoints<'_> {
+    pub fn points<'a>(&'a self, ticker_store: &'a TickerStore) -> KlineSeriesPoints<'a> {
         match &self.data {
-            PlotData::TimeBased(series) => {
-                KlineSeriesPoints::Time(series.datapoints.values().enumerate())
-            }
-            PlotData::TickBased(series) => {
+            KlinePlotData::TimeBased(series) => KlineSeriesPoints::Time {
+                bars: self.time_bars(ticker_store).iter().enumerate(),
+                footprints: &series.footprints,
+            },
+            KlinePlotData::TickBased(series) => {
                 KlineSeriesPoints::Tick(series.datapoints.iter().enumerate())
             }
         }
     }
 
-    fn bar_at_or_before_time(&self, time: UnixMs) -> Option<&Kline> {
-        let PlotData::TimeBased(series) = &self.data else {
+    fn bar_at_or_before_time<'a>(
+        &'a self,
+        time: UnixMs,
+        ticker_store: &'a TickerStore,
+    ) -> Option<&'a Kline> {
+        let KlinePlotData::TimeBased(_) = &self.data else {
             return None;
         };
-        series
-            .datapoints
+        self.time_bars(ticker_store)
             .range(..=time)
             .next_back()
-            .map(|(_, point)| &point.kline)
+            .map(|(_, kline)| kline)
     }
 
     fn bar_index_at_or_before_time(&self, time: UnixMs) -> Option<usize> {
-        matches!(&self.data, PlotData::TimeBased(_))
+        matches!(&self.data, KlinePlotData::TimeBased(_))
             .then(|| {
                 self.time_index
                     .partition_point(|candidate| *candidate <= time)
@@ -696,18 +1069,22 @@ impl KlineSeries {
             .and_then(|index| index.checked_sub(1))
     }
 
-    pub fn point_at(&self, index: usize) -> Option<KlineSeriesPoint<'_>> {
+    pub fn point_at<'a>(
+        &'a self,
+        index: usize,
+        ticker_store: &'a TickerStore,
+    ) -> Option<KlineSeriesPoint<'a>> {
         match &self.data {
-            PlotData::TimeBased(series) => self
-                .time_index
-                .get(index)
-                .and_then(|time| series.datapoints.get(time))
-                .map(|point| KlineSeriesPoint {
-                    index,
-                    kline: &point.kline,
-                    footprint: &point.footprint,
-                }),
-            PlotData::TickBased(series) => {
+            KlinePlotData::TimeBased(series) => self.time_index.get(index).and_then(|time| {
+                self.time_bars(ticker_store)
+                    .get(time)
+                    .map(|kline| KlineSeriesPoint {
+                        index,
+                        kline,
+                        footprint: series.footprints.get(time).unwrap_or(&EMPTY_FOOTPRINT),
+                    })
+            }),
+            KlinePlotData::TickBased(series) => {
                 series.datapoints.get(index).map(|point| KlineSeriesPoint {
                     index,
                     kline: &point.kline,
@@ -721,6 +1098,7 @@ impl KlineSeries {
         &self,
         point_range: Range<usize>,
         time_range: Option<(UnixMs, UnixMs)>,
+        ticker_store: &TickerStore,
         mut f: F,
     ) where
         F: FnMut(KlineSeriesPoint<'_>),
@@ -731,21 +1109,21 @@ impl KlineSeries {
         }
 
         match &self.data {
-            PlotData::TimeBased(series) => {
+            KlinePlotData::TimeBased(series) => {
                 let Some((start_time, end_time)) = time_range else {
                     return;
                 };
-                for (index, (_, point)) in
-                    (point_range.start..end).zip(series.datapoints.range(start_time..=end_time))
+                for (index, (time, kline)) in (point_range.start..end)
+                    .zip(self.time_bars(ticker_store).range(start_time..=end_time))
                 {
                     f(KlineSeriesPoint {
                         index,
-                        kline: &point.kline,
-                        footprint: &point.footprint,
+                        kline,
+                        footprint: series.footprints.get(time).unwrap_or(&EMPTY_FOOTPRINT),
                     });
                 }
             }
-            PlotData::TickBased(series) => {
+            KlinePlotData::TickBased(series) => {
                 for (offset, point) in series.datapoints[point_range.start..end].iter().enumerate()
                 {
                     f(KlineSeriesPoint {
@@ -758,20 +1136,30 @@ impl KlineSeries {
         }
     }
 
-    pub fn first_point(&self) -> Option<KlineSeriesPoint<'_>> {
-        self.points().next()
+    pub fn first_point<'a>(
+        &'a self,
+        ticker_store: &'a TickerStore,
+    ) -> Option<KlineSeriesPoint<'a>> {
+        self.points(ticker_store).next()
     }
 
-    pub fn latest_point(&self) -> Option<KlineSeriesPoint<'_>> {
-        self.points().next_back()
+    pub fn latest_point<'a>(
+        &'a self,
+        ticker_store: &'a TickerStore,
+    ) -> Option<KlineSeriesPoint<'a>> {
+        self.points(ticker_store).next_back()
     }
 
-    pub fn committed_points(&self) -> impl Iterator<Item = KlineSeriesPoint<'_>> {
-        self.points().take(self.point_count().saturating_sub(1))
+    pub fn committed_points<'a>(
+        &'a self,
+        ticker_store: &'a TickerStore,
+    ) -> impl Iterator<Item = KlineSeriesPoint<'a>> {
+        self.points(ticker_store)
+            .take(self.point_count().saturating_sub(1))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.point_count() == 0
     }
 
     pub fn max_cluster_qty_in_point_range(
@@ -793,7 +1181,7 @@ impl KlineSeries {
         }
 
         match &self.data {
-            PlotData::TimeBased(series) => {
+            KlinePlotData::TimeBased(series) => {
                 let Some(first_time) = self.time_index.get(start).copied() else {
                     return Qty::ZERO;
                 };
@@ -802,7 +1190,7 @@ impl KlineSeries {
                 };
                 series.max_qty_ts_range(cluster_kind, first_time, last_time, highest, lowest)
             }
-            PlotData::TickBased(series) => {
+            KlinePlotData::TickBased(series) => {
                 let reverse_start = point_count - end;
                 let reverse_end = point_count - start;
                 series.max_qty_idx_range(
@@ -820,7 +1208,12 @@ impl KlineSeries {
         self.trade_sequence_id
     }
 
-    pub fn set_aggregation_basis(&mut self, basis: Basis, preserve_raw_trades: bool) {
+    pub fn set_aggregation_basis(
+        &mut self,
+        basis: Basis,
+        preserve_raw_trades: bool,
+        ticker_store: &TickerStore,
+    ) {
         let preserve_raw_trades = preserve_raw_trades && self.basis().is_time() == basis.is_time();
         let raw_trades = if preserve_raw_trades {
             self.raw_trades.clone()
@@ -837,12 +1230,15 @@ impl KlineSeries {
         self.time_index.clear();
         self.clear_profile_caches();
         self.trade_time_range = calculate_trade_time_range(&self.raw_trades);
-        self.open_interest = None;
-        self.rebuild_footprint_pocs();
+        self.rebuild_footprint_pocs(ticker_store);
     }
 
-    pub fn has_directional_volume(&self, trade_data_enabled: bool) -> bool {
-        self.points().any(|point| {
+    pub fn has_directional_volume(
+        &self,
+        trade_data_enabled: bool,
+        ticker_store: &TickerStore,
+    ) -> bool {
+        self.points(ticker_store).any(|point| {
             point.kline.volume.is_directional()
                 || (trade_data_enabled && point.footprint.trade_summary().is_some())
         })
@@ -853,17 +1249,22 @@ impl KlineSeries {
         index: usize,
         time: UnixMs,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> ChartFrame {
         let point = match self.basis() {
             Basis::Time(_) => match &self.data {
-                PlotData::TimeBased(series) => series
-                    .datapoints
-                    .get(&time)
-                    .map(|point| (&point.kline, &point.footprint)),
-                PlotData::TickBased(_) => None,
+                KlinePlotData::TimeBased(series) => {
+                    self.time_bars(ticker_store).get(&time).map(|kline| {
+                        (
+                            kline,
+                            series.footprints.get(&time).unwrap_or(&EMPTY_FOOTPRINT),
+                        )
+                    })
+                }
+                KlinePlotData::TickBased(_) => None,
             },
             Basis::Tick(_) => self
-                .point_at(index)
+                .point_at(index, ticker_store)
                 .map(|point| (point.kline, point.footprint)),
         };
         let footprint = point.as_ref().map(|(_, footprint)| *footprint);
@@ -915,6 +1316,7 @@ impl KlineSeries {
         time: UnixMs,
         open_interest: Option<f64>,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> IndicatorFrame {
         IndicatorFrame {
             index,
@@ -923,7 +1325,7 @@ impl KlineSeries {
             instrument: InstrumentContext {
                 min_tick: Some(self.ticker_info.min_ticksize.as_f64()),
             },
-            chart: self.indicator_chart_frame(index, time, trade_data_enabled),
+            chart: self.indicator_chart_frame(index, time, trade_data_enabled, ticker_store),
             open_interest,
             series_inputs: Vec::new().into(),
         }
@@ -968,16 +1370,18 @@ impl KlineSeries {
     }
 
     pub fn time_at_index(&self, index: usize) -> Option<UnixMs> {
-        match self.basis() {
-            Basis::Time(_) => self.time_index.get(index).copied(),
-            Basis::Tick(_) => self.point_at(index).map(|point| point.kline.time),
+        match &self.data {
+            KlinePlotData::TimeBased(_) => self.time_index.get(index).copied(),
+            KlinePlotData::TickBased(series) => {
+                series.datapoints.get(index).map(|point| point.kline.time)
+            }
         }
     }
 
     fn index_snapshot(&self, klines: &[Kline]) -> KlineIndexSnapshot {
         let count = self.point_count();
-        let first = self.first_point().map(|point| point.kline.time);
-        let last = self.latest_point().map(|point| point.kline.time);
+        let first = self.first_time();
+        let last = self.latest_time();
         let pure_prefix = first.is_some_and(|first| {
             klines.iter().any(|kline| kline.time < first)
                 && klines
@@ -993,7 +1397,7 @@ impl KlineSeries {
         let all_existing =
             !pure_prefix && !pure_tail && klines.iter().all(|kline| self.contains_time(kline.time));
         let previous_times = (count > 0 && !pure_prefix && !pure_tail && !all_existing)
-            .then(|| self.points().map(|point| point.kline.time).collect());
+            .then(|| self.time_index.clone());
 
         KlineIndexSnapshot {
             count,
@@ -1022,8 +1426,9 @@ impl KlineSeries {
         };
         let mut previous_index = 0;
         let current_indices = self
-            .points()
-            .map(|point| point.kline.time)
+            .time_index
+            .iter()
+            .copied()
             .map(|time| {
                 while previous_index < previous_times.len() && previous_times[previous_index] < time
                 {
@@ -1042,23 +1447,31 @@ impl KlineSeries {
 
     fn contains_time(&self, time: UnixMs) -> bool {
         match &self.data {
-            PlotData::TimeBased(series) => series.datapoints.contains_key(&time),
-            PlotData::TickBased(_) => false,
+            KlinePlotData::TimeBased(_) => self.time_index.binary_search(&time).is_ok(),
+            KlinePlotData::TickBased(_) => false,
         }
     }
 
-    pub fn insert_klines(&mut self, klines: &[Kline], basis: Basis) -> Option<KlineUpdate> {
+    pub fn insert_klines(
+        &mut self,
+        klines: &[Kline],
+        basis: Basis,
+        ticker_store: &TickerStore,
+    ) -> Option<KlineUpdate> {
         if klines.is_empty() {
             return None;
         }
         if self.basis() != basis {
-            self.set_aggregation_basis(basis, false);
+            self.set_aggregation_basis(basis, false, ticker_store);
         }
         let index_snapshot = self.index_snapshot(klines);
 
-        let report = match &mut self.data {
-            PlotData::TimeBased(series) => series.insert_klines_report(klines),
-            PlotData::TickBased(_) => {
+        let report = match &self.data {
+            KlinePlotData::TimeBased(_) => {
+                let bars = self.time_bars(ticker_store);
+                TimeKlineSeries::diff_bars_report(&self.time_index, bars, klines)
+            }
+            KlinePlotData::TickBased(_) => {
                 return Some(KlineUpdate {
                     scope: IndicatorUpdateScope::Full,
                     index_change: KlineIndexChange::None,
@@ -1068,16 +1481,16 @@ impl KlineSeries {
 
         self.insert_time_index_entries(&report.inserted_timestamps);
 
-        self.backfill_new_buckets(&report.inserted_timestamps);
+        self.backfill_new_buckets(&report.inserted_timestamps, ticker_store);
 
         let scope = match report.ordered_change {
             crate::aggr::time::OrderedChange::Tail { from } => {
                 let start = self.time_index(from).unwrap_or(0);
-                self.update_footprint_pocs(start..self.point_count());
+                self.update_footprint_pocs(start..self.point_count(), ticker_store);
                 IndicatorUpdateScope::From(start.saturating_sub(1))
             }
             crate::aggr::time::OrderedChange::Rebuild => {
-                self.rebuild_footprint_pocs();
+                self.rebuild_footprint_pocs(ticker_store);
                 IndicatorUpdateScope::Full
             }
         };
@@ -1116,62 +1529,53 @@ impl KlineSeries {
         &self,
         earliest: UnixMs,
         latest: UnixMs,
+        ticker_store: &TickerStore,
     ) -> Option<(UnixMs, UnixMs)> {
         match &self.data {
-            PlotData::TimeBased(series) => series.missing_kline_range(earliest, latest),
-            PlotData::TickBased(_) => None,
+            KlinePlotData::TimeBased(series) => {
+                series.missing_kline_range(self.time_bars(ticker_store), earliest, latest)
+            }
+            KlinePlotData::TickBased(_) => None,
         }
     }
 
-    pub fn update_latest_kline(&mut self, kline: &Kline, basis: Basis) -> Option<KlineUpdate> {
+    pub fn update_latest_kline(
+        &mut self,
+        kline: &Kline,
+        basis: Basis,
+        ticker_store: &TickerStore,
+    ) -> Option<KlineUpdate> {
         if self.basis() != basis {
-            self.set_aggregation_basis(basis, false);
+            self.set_aggregation_basis(basis, false, ticker_store);
         }
         let index_snapshot = self.index_snapshot(std::slice::from_ref(kline));
-        let previous_kline = self.latest_point().map(|point| *point.kline);
-        let previous_latest = previous_kline.map(|kline| kline.time);
+        let previous_kline = self.latest_point(ticker_store).map(|point| *point.kline);
+        let previous_latest = self.latest_time();
         let previous_len = self.point_count();
-        let mut inserted_new_bucket = false;
+        let inserted_new_bucket = !self.contains_time(kline.time);
 
-        let scope = match (&mut self.data, previous_latest) {
-            (PlotData::TimeBased(series), None) => {
-                let report = series.insert_klines_report(std::slice::from_ref(kline));
-                inserted_new_bucket = report
-                    .as_ref()
-                    .is_some_and(|report| report.inserted_timestamps.contains(&kline.time));
-                Some(IndicatorUpdateScope::From(0))
-            }
-            (PlotData::TimeBased(series), Some(latest)) if kline.time >= latest => {
-                let report = series.insert_klines_report(std::slice::from_ref(kline));
-                inserted_new_bucket = report
-                    .as_ref()
-                    .is_some_and(|report| report.inserted_timestamps.contains(&kline.time));
+        let scope = match (&self.data, previous_latest) {
+            (KlinePlotData::TimeBased(_), None) => Some(IndicatorUpdateScope::From(0)),
+            (KlinePlotData::TimeBased(_), Some(latest)) if kline.time >= latest => {
                 Some(IndicatorUpdateScope::From(if kline.time > latest {
                     previous_len
                 } else {
                     previous_len.saturating_sub(1)
                 }))
             }
-            (PlotData::TimeBased(series), Some(_)) => {
-                let report = series.insert_klines_report(std::slice::from_ref(kline));
-                inserted_new_bucket = report
-                    .as_ref()
-                    .is_some_and(|report| report.inserted_timestamps.contains(&kline.time));
-                Some(IndicatorUpdateScope::Full)
-            }
-            (PlotData::TickBased(_), _) => None,
+            (KlinePlotData::TimeBased(_), Some(_)) => Some(IndicatorUpdateScope::Full),
+            (KlinePlotData::TickBased(_), _) => None,
         }?;
 
         if inserted_new_bucket {
             self.insert_time_index_entries(std::slice::from_ref(&kline.time));
-        }
-
-        if inserted_new_bucket {
-            self.backfill_new_buckets(std::slice::from_ref(&kline.time));
+            self.backfill_new_buckets(std::slice::from_ref(&kline.time), ticker_store);
         }
 
         match previous_kline {
-            Some(previous) if kline.time < previous.time => self.rebuild_footprint_pocs(),
+            Some(previous) if kline.time < previous.time => {
+                self.rebuild_footprint_pocs(ticker_store)
+            }
             Some(previous) if kline.time == previous.time => {
                 let step = self.tick_size();
                 let previous_low = previous.low.round_to_step(step);
@@ -1179,12 +1583,15 @@ impl KlineSeries {
                 let low = kline.low.round_to_step(step);
                 let high = kline.high.round_to_step(step);
                 if low > previous_low || high < previous_high {
-                    self.rebuild_footprint_pocs();
+                    self.rebuild_footprint_pocs(ticker_store);
                 } else if (low, high) != (previous_low, previous_high) {
-                    self.update_footprint_pocs(previous_len.saturating_sub(1)..self.point_count());
+                    self.update_footprint_pocs(
+                        previous_len.saturating_sub(1)..self.point_count(),
+                        ticker_store,
+                    );
                 }
             }
-            _ => self.update_footprint_pocs(previous_len..self.point_count()),
+            _ => self.update_footprint_pocs(previous_len..self.point_count(), ticker_store),
         }
 
         Some(KlineUpdate {
@@ -1198,7 +1605,7 @@ impl KlineSeries {
     }
 
     pub fn insert_tick_trades(&mut self, trades: &[Trade]) -> IndicatorUpdateScope {
-        if !matches!(self.data, PlotData::TickBased(_)) {
+        if !matches!(self.data, KlinePlotData::TickBased(_)) {
             return IndicatorUpdateScope::From(self.point_count());
         }
         if trades.is_empty() {
@@ -1208,18 +1615,23 @@ impl KlineSeries {
         self.append_raw_trades(trades);
         self.fold_big_trades_cache();
         self.recurring_profile_caches.clear();
-        let PlotData::TickBased(tick_aggr) = &mut self.data else {
+        let KlinePlotData::TickBased(tick_aggr) = &mut self.data else {
             unreachable!("tick basis checked above");
         };
         let first_updated = tick_aggr
             .insert_trades(trades)
             .unwrap_or(self.point_count());
-        self.update_footprint_pocs(first_updated..self.point_count());
+        let empty_store = TickerStore::default();
+        self.update_footprint_pocs(first_updated..self.point_count(), &empty_store);
         IndicatorUpdateScope::From(first_updated)
     }
 
-    pub fn insert_time_trades(&mut self, trades: &[Trade]) -> IndicatorUpdateScope {
-        if !matches!(self.data, PlotData::TimeBased(_)) {
+    pub fn insert_time_trades(
+        &mut self,
+        trades: &[Trade],
+        ticker_store: &TickerStore,
+    ) -> IndicatorUpdateScope {
+        if !matches!(self.data, KlinePlotData::TimeBased(_)) {
             return IndicatorUpdateScope::From(self.point_count());
         }
         if trades.is_empty() {
@@ -1228,15 +1640,16 @@ impl KlineSeries {
         merge_trade_time_range(&mut self.trade_time_range, trades);
         self.append_raw_trades(trades);
         self.fold_big_trades_cache();
-        let PlotData::TimeBased(series) = &mut self.data else {
+        let bars = self.time_bars(ticker_store);
+        let KlinePlotData::TimeBased(series) = &mut self.data else {
             unreachable!("time basis checked above");
         };
         if let Some(cache) = &mut self.visible_profile_cache {
-            cache.insert_trades(series, trades);
+            cache.insert_trades(series, bars, trades);
         }
-        let report = series.insert_trades_existing_buckets_report(trades);
+        let report = series.insert_trades_existing_buckets_report(bars, trades);
         if let Some(report) = &report {
-            self.update_changed_footprint_pocs(&report.previous_poc_prices);
+            self.update_changed_footprint_pocs(&report.previous_poc_prices, ticker_store);
         }
         self.update_recurring_profile_caches(trades);
         IndicatorUpdateScope::From(
@@ -1246,15 +1659,15 @@ impl KlineSeries {
         )
     }
 
-    pub fn set_tick_size(&mut self, tick_size: PriceStep) {
+    pub fn set_tick_size(&mut self, tick_size: PriceStep, ticker_store: &TickerStore) {
         if self.tick_size() == tick_size {
             return;
         }
         match &mut self.data {
-            PlotData::TimeBased(series) => series.change_tick_size(tick_size),
-            PlotData::TickBased(series) => series.change_tick_size(tick_size),
+            KlinePlotData::TimeBased(series) => series.change_tick_size(tick_size),
+            KlinePlotData::TickBased(series) => series.change_tick_size(tick_size),
         }
-        self.rebuild_footprint_pocs();
+        self.rebuild_footprint_pocs(ticker_store);
         self.visible_profile_cache = None;
     }
 
@@ -1277,12 +1690,17 @@ impl KlineSeries {
         }
     }
 
-    pub fn footprint_poc_lines(&self, earliest: UnixMs, latest: UnixMs) -> Vec<FootprintPocLine> {
+    pub fn footprint_poc_lines(
+        &self,
+        earliest: UnixMs,
+        latest: UnixMs,
+        ticker_store: &TickerStore,
+    ) -> Vec<FootprintPocLine> {
         if earliest > latest {
             return Vec::new();
         }
         let tick_basis = matches!(self.basis(), Basis::Tick(_));
-        self.points()
+        self.points(ticker_store)
             .filter_map(|point| {
                 let start = if tick_basis {
                     UnixMs::new(point.index as u64)
@@ -1306,14 +1724,10 @@ impl KlineSeries {
 
     fn footprint_mut(&mut self, index: usize) -> &mut KlineTrades {
         match &mut self.data {
-            PlotData::TimeBased(series) => {
-                &mut series
-                    .datapoints
-                    .get_mut(&self.time_index[index])
-                    .expect("time index refers to an existing candle")
-                    .footprint
+            KlinePlotData::TimeBased(series) => {
+                series.footprints.entry(self.time_index[index]).or_default()
             }
-            PlotData::TickBased(series) => &mut series.datapoints[index].footprint,
+            KlinePlotData::TickBased(series) => &mut series.datapoints[index].footprint,
         }
     }
 
@@ -1329,7 +1743,11 @@ impl KlineSeries {
         self.naked_pocs.insert(price, index);
     }
 
-    fn update_changed_footprint_pocs(&mut self, previous_prices: &BTreeMap<UnixMs, Option<Price>>) {
+    fn update_changed_footprint_pocs(
+        &mut self,
+        previous_prices: &BTreeMap<UnixMs, Option<Price>>,
+        ticker_store: &TickerStore,
+    ) {
         let Some((&first, _)) = previous_prices.first_key_value() else {
             return;
         };
@@ -1344,12 +1762,16 @@ impl KlineSeries {
                 unaffected.remove(price, &index);
             }
         }
-        self.update_footprint_pocs(start..end);
+        self.update_footprint_pocs(start..end, ticker_store);
         unaffected.extend(std::mem::take(&mut self.naked_pocs));
         self.naked_pocs = unaffected;
     }
 
-    fn update_footprint_pocs(&mut self, activation_range: Range<usize>) {
+    fn update_footprint_pocs(
+        &mut self,
+        activation_range: Range<usize>,
+        ticker_store: &TickerStore,
+    ) {
         let count = self.point_count();
         if activation_range.start >= count {
             return;
@@ -1359,7 +1781,10 @@ impl KlineSeries {
             self.register_footprint_poc(previous);
         }
         for index in activation_range.start..count {
-            let bar = *self.point_at(index).expect("POC candle exists").kline;
+            let Some(point) = self.point_at(index, ticker_store) else {
+                continue;
+            };
+            let bar = *point.kline;
             let at = match self.basis() {
                 Basis::Time(_) => PocFillAt::Time(bar.time),
                 Basis::Tick(_) => PocFillAt::TickBar(index),
@@ -1381,21 +1806,21 @@ impl KlineSeries {
         }
     }
 
-    fn rebuild_footprint_pocs(&mut self) {
+    fn rebuild_footprint_pocs(&mut self, ticker_store: &TickerStore) {
         self.naked_pocs.clear();
         match &mut self.data {
-            PlotData::TimeBased(series) => {
-                for point in series.datapoints.values_mut() {
-                    point.set_poc_status(NPoc::None);
+            KlinePlotData::TimeBased(series) => {
+                for fp in series.footprints.values_mut() {
+                    fp.set_poc_status(NPoc::None);
                 }
             }
-            PlotData::TickBased(series) => {
+            KlinePlotData::TickBased(series) => {
                 for point in &mut series.datapoints {
                     point.set_poc_status(NPoc::None);
                 }
             }
         }
-        self.update_footprint_pocs(0..self.point_count());
+        self.update_footprint_pocs(0..self.point_count(), ticker_store);
     }
 
     fn clear_profile_caches(&mut self) {
@@ -1443,7 +1868,7 @@ impl KlineSeries {
     fn append_raw_trades(&mut self, trades: &[Trade]) {
         let start = self.raw_trades.len();
         self.raw_trades.extend_from_slice(trades);
-        if matches!(self.data, PlotData::TickBased(_)) {
+        if matches!(self.data, KlinePlotData::TickBased(_)) {
             return;
         }
         for index in start..self.raw_trades.len() {
@@ -1457,11 +1882,12 @@ impl KlineSeries {
         }
     }
 
-    fn backfill_new_buckets(&mut self, newborn: &[UnixMs]) {
+    fn backfill_new_buckets(&mut self, newborn: &[UnixMs], ticker_store: &TickerStore) {
         let Some((&earliest, &latest)) = newborn.iter().min().zip(newborn.iter().max()) else {
             return;
         };
-        let PlotData::TimeBased(series) = &mut self.data else {
+        let bars = self.time_bars(ticker_store);
+        let KlinePlotData::TimeBased(series) = &mut self.data else {
             return;
         };
         let interval = series.interval;
@@ -1471,7 +1897,7 @@ impl KlineSeries {
             let end = trades.partition_point(|trade| trade.time.floor_to(interval) <= latest);
             trades[start..end].iter()
         });
-        series.backfill_new_buckets(trades, newborn);
+        series.backfill_new_buckets(bars, trades, newborn);
         if let Some(cache) = &mut self.visible_profile_cache {
             cache.insert_buckets(series, newborn);
         }
@@ -1546,12 +1972,15 @@ impl KlineSeries {
         &self,
         visible_earliest: UnixMs,
         visible_latest: UnixMs,
+        ticker_store: &TickerStore,
     ) -> Option<(UnixMs, UnixMs)> {
         match &self.data {
-            PlotData::TimeBased(series) => {
-                series.suggest_trade_fetch_range(visible_earliest, visible_latest)
-            }
-            PlotData::TickBased(_) => None,
+            KlinePlotData::TimeBased(series) => series.suggest_trade_fetch_range(
+                self.time_bars(ticker_store),
+                visible_earliest,
+                visible_latest,
+            ),
+            KlinePlotData::TickBased(_) => None,
         }
     }
 
@@ -1565,7 +1994,7 @@ impl KlineSeries {
             self.visible_profile_cache = None;
             return;
         }
-        if let PlotData::TimeBased(series) = &self.data {
+        if let KlinePlotData::TimeBased(series) = &self.data {
             let cached = &mut self.visible_profile_cache;
             if cached
                 .as_ref()
@@ -1609,21 +2038,30 @@ impl KlineSeries {
     ) -> Option<ProfileDistribution> {
         let mut profile = ProfileAccumulator::new(tick_size);
 
-        let tick_basis = matches!(self.basis(), Basis::Tick(_));
-        for point in self.points() {
-            let in_range = if tick_basis {
-                let index = point.index as u64;
-                index >= earliest.as_u64() && index <= latest.as_u64()
-            } else {
-                point.kline.time >= earliest && point.kline.time <= latest
-            };
-            if in_range {
-                for (&price, group) in &point.footprint.trades {
-                    profile.add_volume(
-                        price.floor_to_step(tick_size),
-                        group.buy_qty,
-                        group.sell_qty,
-                    );
+        match &self.data {
+            KlinePlotData::TimeBased(series) => {
+                for (_, footprint) in series.footprints.range(earliest..=latest) {
+                    for (&price, group) in &footprint.trades {
+                        profile.add_volume(
+                            price.floor_to_step(tick_size),
+                            group.buy_qty,
+                            group.sell_qty,
+                        );
+                    }
+                }
+            }
+            KlinePlotData::TickBased(series) => {
+                for (index, point) in series.datapoints.iter().enumerate() {
+                    let index = index as u64;
+                    if index >= earliest.as_u64() && index <= latest.as_u64() {
+                        for (&price, group) in &point.footprint.trades {
+                            profile.add_volume(
+                                price.floor_to_step(tick_size),
+                                group.buy_qty,
+                                group.sell_qty,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1643,20 +2081,6 @@ impl KlineSeries {
             .and_then(|cache| cache.projections.get(&tick_size))
             .map(|projection| projection.visible_profiles(earliest, latest))
             .unwrap_or_default()
-    }
-
-    pub fn insert_open_interest(&mut self, series: &OpenInterestSeries) {
-        self.open_interest
-            .get_or_insert_with(OpenInterestSeries::default)
-            .merge(series);
-    }
-
-    pub fn open_interest_range(&self) -> Option<(UnixMs, UnixMs)> {
-        self.open_interest.as_ref()?.covered_range()
-    }
-
-    pub fn open_interest(&self) -> Option<&OpenInterestSeries> {
-        self.open_interest.as_ref()
     }
 
     fn first_bar_at_or_after(&self, time: UnixMs) -> usize {
@@ -1709,13 +2133,13 @@ fn empty_plot_data_with_trades(
     basis: Basis,
     tick_size: PriceStep,
     raw_trades: &[Trade],
-) -> PlotData<KlineDataPoint> {
+) -> KlinePlotData {
     match basis {
         Basis::Time(interval) => {
-            PlotData::TimeBased(TimeSeries::<KlineDataPoint>::new(interval, tick_size, &[]))
+            KlinePlotData::TimeBased(TimeKlineSeries::new(interval, tick_size))
         }
         Basis::Tick(interval) => {
-            PlotData::TickBased(TickAggr::new(interval, tick_size, raw_trades))
+            KlinePlotData::TickBased(TickAggr::new(interval, tick_size, raw_trades))
         }
     }
 }
@@ -1763,6 +2187,7 @@ impl KlineWindows<'_> {
         &self,
         min_x_unit: i64,
         max_x_unit: i64,
+        ticker_store: &TickerStore,
         mut f: impl FnMut(usize, usize, &KlineSeries, i64, KlineSeriesPoint<'_>),
     ) {
         for (series_index, series) in self.series.iter().enumerate() {
@@ -1784,7 +2209,7 @@ impl KlineWindows<'_> {
                 XAxis::Tick { .. } => None,
             };
             let global_range = units.global_range(start..end);
-            series.for_each_point_in_range(global_range, time_range, |point| {
+            series.for_each_point_in_range(global_range, time_range, ticker_store, |point| {
                 let Some(local_index) = point.index.checked_sub(units.start_index()) else {
                     return;
                 };

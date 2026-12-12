@@ -1,5 +1,6 @@
 use super::IndicatorHistoryRequirement;
 use super::series::KlineSeries;
+use crate::TickerStore;
 use crate::chart::Basis;
 use exchange::adapter::Exchange;
 use exchange::{TickerInfo, Timeframe, UnixMs};
@@ -47,7 +48,9 @@ pub struct FetchPlanInput<'a> {
     pub horizontal_offset: f32,
     pub base_ticker: TickerInfo,
     pub series: &'a [KlineSeries],
+    pub ticker_store: &'a TickerStore,
     pub open_interest_required: bool,
+    pub oi_covered_range: Option<(UnixMs, UnixMs)>,
     pub trade_data_required: bool,
     pub trade_fetch_enabled: bool,
     pub visible_points: u64,
@@ -107,7 +110,7 @@ impl FetchPlanInput<'_> {
 
             let mut base_boundary_fetch_pending = false;
             for series in self.series {
-                let Some(series_min) = series.first_point().map(|point| point.kline.time) else {
+                let Some(series_min) = series.first_time() else {
                     continue;
                 };
 
@@ -134,10 +137,8 @@ impl FetchPlanInput<'_> {
                     .series
                     .iter()
                     .find(|series| series.ticker_info == self.base_ticker)
-                && let Some(series_earliest) =
-                    base_series.first_point().map(|point| point.kline.time)
-                && let Some(series_latest) =
-                    base_series.latest_point().map(|point| point.kline.time)
+                && let Some(series_earliest) = base_series.first_time()
+                && let Some(series_latest) = base_series.latest_time()
             {
                 let visible_span = window_max.as_u64().saturating_sub(window_min.as_u64());
                 let prefetch_earliest = window_min.saturating_sub(visible_span);
@@ -145,7 +146,7 @@ impl FetchPlanInput<'_> {
                 let check_latest = window_max.saturating_add(dt).min(series_latest);
 
                 if let Some((missing_earliest, missing_latest)) =
-                    base_series.missing_kline_range(check_earliest, check_latest)
+                    base_series.missing_kline_range(check_earliest, check_latest, self.ticker_store)
                 {
                     batches.push(FetchBatch {
                         range: FetchRange::Kline(
@@ -165,8 +166,7 @@ impl FetchPlanInput<'_> {
                 else {
                     return batches;
                 };
-                let Some(kline_latest) = base_series.latest_point().map(|point| point.kline.time)
-                else {
+                let Some(kline_latest) = base_series.latest_time() else {
                     return batches;
                 };
                 let visible_window = visible_window(
@@ -181,7 +181,7 @@ impl FetchPlanInput<'_> {
                     .unwrap_or(base_span);
                 let prefetch_earliest = visible_earliest.saturating_sub(visible_span);
 
-                match base_series.open_interest_range() {
+                match self.oi_covered_range {
                     Some((oi_earliest, oi_latest)) => {
                         if visible_earliest < oi_earliest {
                             batches.push(FetchBatch {
@@ -256,9 +256,11 @@ impl FetchPlanInput<'_> {
             return None;
         }
 
-        if let Some((earliest, latest)) =
-            target_series.suggest_trade_fetch_range(visible_earliest, visible_latest)
-        {
+        if let Some((earliest, latest)) = target_series.suggest_trade_fetch_range(
+            visible_earliest,
+            visible_latest,
+            self.ticker_store,
+        ) {
             return Some(FetchRange::Trades(earliest, latest));
         }
 
@@ -274,7 +276,7 @@ pub fn visible_window(
 ) -> Option<(UnixMs, UnixMs)> {
     let max_seen = series
         .iter()
-        .filter_map(|series| series.latest_point().map(|point| point.kline.time))
+        .filter_map(|series| series.latest_time())
         .max()?;
 
     let dt = timeframe.to_milliseconds().max(1);

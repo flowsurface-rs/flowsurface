@@ -251,6 +251,7 @@ impl From<KlineWidgetDrawingEvent> for KlineWidgetEvent {
 
 pub struct KlineWidget<'a> {
     series: &'a [KlineSeries],
+    ticker_store: &'a data::TickerStore,
     indicator_host: &'a IndicatorHost,
     composition: &'a ChartComposition,
     indicator_instances: &'a IndicatorInstanceStore,
@@ -279,6 +280,7 @@ pub struct KlineWidget<'a> {
 impl<'a> KlineWidget<'a> {
     pub fn new(
         series: &'a [KlineSeries],
+        ticker_store: &'a data::TickerStore,
         indicator_host: &'a IndicatorHost,
         basis: Basis,
         composition: &'a ChartComposition,
@@ -288,6 +290,7 @@ impl<'a> KlineWidget<'a> {
     ) -> Self {
         Self {
             series,
+            ticker_store,
             indicator_host,
             composition,
             indicator_instances,
@@ -415,6 +418,7 @@ impl<'a> KlineWidget<'a> {
             indicators: self.indicators(),
             footprints: footprint::FootprintRenderer {
                 series: self.series,
+                ticker_store: self.ticker_store,
                 candlestick: &self.candlestick,
                 footprint: &self.footprint,
             },
@@ -455,6 +459,7 @@ impl<'a> KlineWidget<'a> {
     fn coordinates(&self) -> ChartCoordinates<'_> {
         ChartCoordinates {
             series: self.series,
+            ticker_store: self.ticker_store,
             composition: self.composition,
             basis: self.basis,
             timezone: self.timezone,
@@ -1425,6 +1430,7 @@ impl<'a> KlineWidget<'a> {
                 windows: bar_units.as_ref(),
                 axis: x_axis,
             },
+            ticker_store: self.ticker_store,
             indicators: self.indicators(),
             coordinates: self.coordinates(),
             min_x_unit: autoscale_min_x_unit,

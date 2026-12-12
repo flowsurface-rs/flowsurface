@@ -64,7 +64,11 @@ impl Ladder {
         self.grouped_asks().is_empty() && self.grouped_bids().is_empty() && self.trades.is_empty()
     }
 
-    pub fn view<'a>(&'a self, _timezone: data::UserTimezone) -> Element<'a, Message> {
+    pub fn view<'a>(
+        &'a self,
+        _timezone: data::UserTimezone,
+        _ticker_store: &'a data::TickerStore,
+    ) -> Element<'a, Message> {
         if self.is_empty() {
             return center(text("Waiting for data...").size(crate::style::text_size::TITLE)).into();
         }
@@ -81,6 +85,7 @@ impl Ladder {
 
 pub struct Ladder {
     ticker_info: TickerInfo,
+    last_depth_seq: u64,
     pub config: Config,
     cache: canvas::Cache,
     last_tick: Instant,
@@ -99,6 +104,7 @@ impl Ladder {
             trades: TradeStore::new(),
             config: config.unwrap_or_default(),
             ticker_info,
+            last_depth_seq: 0,
             cache: canvas::Cache::default(),
             last_tick: Instant::now(),
             step,
@@ -107,6 +113,15 @@ impl Ladder {
             orderbook: [GroupedDepth::new(), GroupedDepth::new()],
             raw_price_spread: None,
             pending_tick_size: None,
+        }
+    }
+
+    pub fn sync_from_store(&mut self, ticker_store: &data::TickerStore) {
+        if let Some(snap) = ticker_store.depth(self.ticker_info)
+            && snap.seq != self.last_depth_seq
+        {
+            self.last_depth_seq = snap.seq;
+            self.insert_depth(&snap.depth, snap.updated_at);
         }
     }
 

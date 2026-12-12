@@ -77,6 +77,7 @@ impl StudyState {
         basis: Basis,
         data: &mut KlineData,
         fetch: &mut FetchCoordinator,
+        ticker_store: &data::TickerStore,
     ) {
         let plan = self.profile_plan(basis, data);
         if plan.kline_source_timeframe.is_none() {
@@ -84,7 +85,7 @@ impl StudyState {
             self.profiles.clear_kline_source();
         }
         self.profiles
-            .configure_recurring_profiles(&plan, basis, data);
+            .configure_recurring_profiles(&plan, basis, data, ticker_store);
         data.configure_recurring_profile_intervals(&plan.recurring_trade_profiles);
         let big_trades_threshold = self.active_big_trades_threshold();
         data.configure_big_trades_threshold(big_trades_threshold);
@@ -97,7 +98,13 @@ impl StudyState {
         ProfilePlan::new(basis, self.active(), data)
     }
 
-    pub(super) fn rebuild(&mut self, basis: Basis, data: &KlineData, now: UnixMs) -> bool {
+    pub(super) fn rebuild(
+        &mut self,
+        basis: Basis,
+        data: &KlineData,
+        now: UnixMs,
+        ticker_store: &data::TickerStore,
+    ) -> bool {
         let plan = self.profile_plan(basis, data);
         let Some(study) = plan.tpo_study else {
             return self.profiles.clear_tpo_source();
@@ -118,6 +125,7 @@ impl StudyState {
                     price_step,
                     source_timeframe,
                     now,
+                    ticker_store,
                 )
             }
             StudyDataSource::Trades => {
@@ -153,11 +161,12 @@ impl StudyState {
         now: UnixMs,
         fetch: &mut FetchCoordinator,
         batches: &mut Vec<FetchBatch>,
+        ticker_store: &data::TickerStore,
     ) -> Vec<(FetchRange, Vec<TickerInfo>)> {
         let profile_plan = self.profile_plan(basis, data);
         let base_ticker = data.base_ticker();
         self.profiles
-            .configure_recurring_profiles(&profile_plan, basis, data);
+            .configure_recurring_profiles(&profile_plan, basis, data, ticker_store);
         if let Some(source_timeframe) = profile_plan.kline_source_timeframe {
             let windows = self
                 .profiles
@@ -177,6 +186,7 @@ impl StudyState {
                     .is_some_and(|study| study.source() == StudyDataSource::Kline),
                 data.base_series()
                     .filter(|_| basis == Basis::Time(source_timeframe)),
+                ticker_store,
             );
 
             if source_changed {

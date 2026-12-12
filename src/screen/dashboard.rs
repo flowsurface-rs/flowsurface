@@ -21,7 +21,7 @@ use data::{
     stream::PersistStreamKind,
 };
 use exchange::{
-    Kline, PushFrequency, StreamPairKind, TickerInfo, Trade, UnixMs,
+    Kline, PushFrequency, StreamPairKind, TickerInfo, Timeframe, Trade, UnixMs,
     adapter::{
         AdapterHandles, MAX_KLINE_STREAMS_PER_STREAM, MAX_TRADE_TICKERS_PER_STREAM, StreamConfig,
         StreamKind, StreamTicksize, UniqueStreams,
@@ -49,6 +49,7 @@ pub enum Message {
         stream: StreamKind,
         data: FetchedData,
     },
+    StoreUpdate(fetcher::StoreUpdate),
     ResolveStreams(uuid::Uuid, Vec<PersistStreamKind>),
     RequestPalette,
 }
@@ -159,6 +160,7 @@ impl Dashboard {
         message: Message,
         main_window: &Window,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
         chart_resources: &SharedChartResources,
     ) -> (Task<Message>, Option<Event>) {
         match message {
@@ -243,7 +245,7 @@ impl Dashboard {
                         if let Some(snapshot) = snapshot {
                             self.iter_all_panes_mut(main_window.id)
                                 .for_each(|(_, _, state)| {
-                                    let _ = state.apply_settings_snapshot(&snapshot);
+                                    let _ = state.apply_settings_snapshot(&snapshot, ticker_store);
                                 });
                         }
                     } else if let Some(state) = self.get_mut_pane(main_window.id, window, pane) {
@@ -288,6 +290,7 @@ impl Dashboard {
                     if let Some((ticker_info, content_kind)) = linked_content {
                         let task = self.init_pane(
                             data_sources,
+                            ticker_store,
                             main_window.id,
                             window,
                             pane,
@@ -314,7 +317,13 @@ impl Dashboard {
                 }
                 pane::Message::SyncKlineSettings(pane) => {
                     return (
-                        self.sync_kline_settings(main_window.id, window, pane, data_sources),
+                        self.sync_kline_settings(
+                            main_window.id,
+                            window,
+                            pane,
+                            data_sources,
+                            ticker_store,
+                        ),
                         None,
                     );
                 }
@@ -322,7 +331,9 @@ impl Dashboard {
                     let mut chart_settings = self.chart_settings;
                     let effect = self
                         .get_mut_pane(main_window.id, window, pane)
-                        .map(|state| state.update(event, &mut chart_settings, chart_resources));
+                        .map(|state| {
+                            state.update(event, &mut chart_settings, chart_resources, ticker_store)
+                        });
                     self.chart_settings = chart_settings;
                     return self.dispatch_pane_effect(
                         effect.flatten(),
@@ -330,6 +341,7 @@ impl Dashboard {
                         window,
                         pane,
                         data_sources,
+                        ticker_store,
                     );
                 }
             },
@@ -342,9 +354,18 @@ impl Dashboard {
                 stream,
             } => {
                 return (
-                    self.distribute_fetched_data(main_window.id, pane_id, data, stream),
+                    self.distribute_fetched_data(
+                        main_window.id,
+                        pane_id,
+                        data,
+                        stream,
+                        ticker_store,
+                    ),
                     None,
                 );
+            }
+            Message::StoreUpdate(_) => {
+                return (Task::none(), None);
             }
             Message::ResolveStreams(pane_id, streams) => {
                 return (
@@ -568,6 +589,7 @@ impl Dashboard {
         pixel_ratio: PixelRatio,
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
+        ticker_store: &'a data::TickerStore,
     ) -> Element<'a, Message> {
         let pane_grid: Element<_> = PaneGrid::new(&self.panes, |id, pane, maximized| {
             let is_focused = self.focus == Some((main_window.id, id));
@@ -583,6 +605,7 @@ impl Dashboard {
                 tickers_table,
                 theme,
                 chart_resources,
+                ticker_store,
             )
         })
         .min_size(240)
@@ -605,6 +628,7 @@ impl Dashboard {
         pixel_ratio: PixelRatio,
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
+        ticker_store: &'a data::TickerStore,
     ) -> Element<'a, Message> {
         if let Some((state, _)) = self.popout.get(&window) {
             let content = container(
@@ -622,6 +646,7 @@ impl Dashboard {
                         tickers_table,
                         theme,
                         chart_resources,
+                        ticker_store,
                     )
                 })
                 .on_click(pane::Message::PaneClicked),
@@ -697,6 +722,7 @@ impl Dashboard {
     fn init_pane(
         &mut self,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
         main_window: window::Id,
         window: window::Id,
         selected_pane: pane_grid::Pane,
@@ -724,12 +750,14 @@ impl Dashboard {
             let streams = state.set_content_and_streams(vec![ticker_info], content_kind);
 
             if let Some(snapshot) = &synced {
-                let _ = state.content.apply_settings_snapshot(snapshot);
+                let _ = state
+                    .content
+                    .apply_settings_snapshot(snapshot, ticker_store);
             }
 
-            let task = match state.invalidate(Instant::now()) {
+            let task = match state.invalidate(Instant::now(), ticker_store) {
                 Some(pane::Action::Chart(pane::ChartAction::RequestFetch(requests))) => state
-                    .request_fetch(data_sources, requests)
+                    .request_fetch(data_sources, ticker_store, requests)
                     .map(Message::from),
                 _ => Task::none(),
             };
@@ -744,6 +772,7 @@ impl Dashboard {
     pub fn init_focused_pane(
         &mut self,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
         main_window: window::Id,
         ticker_info: TickerInfo,
         content_kind: ContentKind,
@@ -776,6 +805,7 @@ impl Dashboard {
 
         self.init_pane(
             data_sources,
+            ticker_store,
             main_window,
             window,
             selected_pane,
@@ -787,6 +817,7 @@ impl Dashboard {
     pub fn switch_tickers_in_group(
         &mut self,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
         main_window: window::Id,
         ticker_info: TickerInfo,
     ) -> Task<Message> {
@@ -821,6 +852,7 @@ impl Dashboard {
                 .map(|(window, pane, content_kind)| {
                     self.init_pane(
                         data_sources,
+                        ticker_store,
                         main_window,
                         *window,
                         *pane,
@@ -834,7 +866,13 @@ impl Dashboard {
         } else if let Some((window, pane)) = self.focus {
             if let Some(state) = self.get_mut_pane(main_window, window, pane) {
                 let content_kind = state.content.kind();
-                self.init_focused_pane(data_sources, main_window, ticker_info, content_kind)
+                self.init_focused_pane(
+                    data_sources,
+                    ticker_store,
+                    main_window,
+                    ticker_info,
+                    content_kind,
+                )
             } else {
                 Task::done(Message::Notification(Toast::warn(
                     "Couldn't get focused pane's content".to_string(),
@@ -853,6 +891,7 @@ impl Dashboard {
         pane_id: uuid::Uuid,
         data: FetchedData,
         stream_type: StreamKind,
+        ticker_store: &data::TickerStore,
     ) -> Task<Message> {
         match data {
             FetchedData::Trades {
@@ -871,6 +910,7 @@ impl Dashboard {
                             &batch,
                             true,
                             req_id,
+                            ticker_store,
                         ) {
                             return self.handle_error(Some(pane_id), &reason, main_window);
                         }
@@ -895,6 +935,7 @@ impl Dashboard {
                         &filtered_batch,
                         is_batches_done,
                         req_id,
+                        ticker_store,
                     ) {
                         return self.handle_error(Some(pane_id), &reason, main_window);
                     }
@@ -905,6 +946,7 @@ impl Dashboard {
                 req_id,
                 is_batches_done,
                 has_data,
+                source: _,
             } => {
                 if let Some(pane_state) = self.get_mut_pane_state_by_uuid(main_window, pane_id)
                     && let StreamKind::Kline {
@@ -919,14 +961,24 @@ impl Dashboard {
                         &data,
                         is_batches_done,
                         has_data,
+                        ticker_store,
                     );
                 }
             }
-            FetchedData::OpenInterest { series, req_id } => {
+            FetchedData::OpenInterest {
+                series,
+                req_id,
+                source: _,
+            } => {
                 if let Some(pane_state) = self.get_mut_pane_state_by_uuid(main_window, pane_id)
                     && let StreamKind::Kline { ticker_info, .. } = stream_type
                 {
-                    pane_state.insert_hist_open_interest(req_id, ticker_info, &series);
+                    pane_state.insert_hist_open_interest(
+                        req_id,
+                        ticker_info,
+                        &series,
+                        ticker_store,
+                    );
                 }
             }
         }
@@ -942,6 +994,7 @@ impl Dashboard {
         trades: &[Trade],
         is_batches_done: bool,
         req_id: Option<uuid::Uuid>,
+        ticker_store: &data::TickerStore,
     ) -> Result<(), DashboardError> {
         let Some(pane_state) = self.get_mut_pane_state_by_uuid(main_window, pane_id) else {
             return if req_id.is_some() {
@@ -955,30 +1008,110 @@ impl Dashboard {
 
         pane_state
             .content
-            .insert_historical_trades(ticker_info, trades, is_batches_done, req_id)
+            .insert_historical_trades(ticker_info, trades, is_batches_done, req_id, ticker_store)
             .map_err(|reason| DashboardError::Unknown(reason.to_string()))
     }
 
-    pub fn ingest_live_kline(
+    pub fn active_tickers(&self, main_window: window::Id) -> Vec<TickerInfo> {
+        let mut tickers = Vec::new();
+        for (_, _, pane_state) in self.iter_all_panes(main_window) {
+            for stream in pane_state.streams.ready_iter().into_iter().flatten() {
+                let ticker = stream.ticker_info();
+                if !tickers.contains(&ticker) {
+                    tickers.push(ticker);
+                }
+            }
+        }
+        tickers
+    }
+
+    pub fn on_store_changed(
         &mut self,
-        stream: &StreamKind,
-        kline: &Kline,
+        change: data::store::StoreChange,
+        ticker_store: &data::TickerStore,
+        main_window: window::Id,
+    ) -> Task<Message> {
+        let wants_trades = change.domains.contains(data::store::DomainMask::TRADES);
+        let wants_depth = change.domains.contains(data::store::DomainMask::DEPTH);
+        if wants_trades || wants_depth {
+            self.iter_all_panes_mut(main_window).for_each(
+                |(_, _, pane_state)| match &mut pane_state.content {
+                    pane::Content::Ladder(Some(panel)) => {
+                        panel.sync_from_store(ticker_store);
+                    }
+                    pane::Content::ShaderHeatmap(pane::HeatmapContent::Active(chart)) => {
+                        chart.sync_from_store(ticker_store);
+                    }
+                    _ => {}
+                },
+            );
+        }
+        Task::none()
+    }
+
+    pub fn ingest_live_kline_1m(
+        &mut self,
+        ticker_info: TickerInfo,
+        live_kline: &Kline,
+        ticker_store: &mut data::TickerStore,
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
+        let mut resampled_by_tf: rustc_hash::FxHashMap<Timeframe, Option<Kline>> =
+            rustc_hash::FxHashMap::default();
 
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, pane_state)| {
-                if pane_state.matches_stream(stream) {
-                    pane_state.content.ingest_live_kline(stream, kline);
+                let matching_timeframes: Vec<Timeframe> = pane_state
+                    .streams
+                    .ready_iter()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|stream| match *stream {
+                        StreamKind::Kline {
+                            ticker_info: t,
+                            timeframe,
+                        } if t == ticker_info => Some(timeframe),
+                        _ => None,
+                    })
+                    .collect();
+
+                for timeframe in matching_timeframes {
                     found_match = true;
+                    let kline = if timeframe == Timeframe::M1 {
+                        Some(*live_kline)
+                    } else {
+                        *resampled_by_tf.entry(timeframe).or_insert_with(|| {
+                            let resampled = ticker_store.resampled_live_kline(
+                                ticker_info,
+                                timeframe,
+                                live_kline.time,
+                            );
+                            if let Some(bar) = resampled {
+                                ticker_store.upsert_live_kline(ticker_info, timeframe, bar);
+                            }
+                            resampled
+                        })
+                    };
+
+                    if let Some(kline) = kline {
+                        let target_stream = StreamKind::Kline {
+                            ticker_info,
+                            timeframe,
+                        };
+                        pane_state
+                            .content
+                            .ingest_live_kline(&target_stream, &kline, ticker_store);
+                    }
                 }
             });
 
         if found_match {
             Task::none()
         } else {
-            log::debug!("{stream:?} stream had no matching panes - dropping");
+            log::debug!(
+                "Live 1m kline stream for {ticker_info:?} had no matching panes - dropping"
+            );
             self.refresh_streams(main_window)
         }
     }
@@ -988,6 +1121,7 @@ impl Dashboard {
         stream: &StreamKind,
         update_t: UnixMs,
         depth: std::sync::Arc<Depth>,
+        ticker_store: &data::TickerStore,
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
@@ -997,7 +1131,7 @@ impl Dashboard {
                 if pane_state.matches_stream(stream) {
                     pane_state
                         .content
-                        .ingest_live_depth(stream, &depth, update_t);
+                        .ingest_live_depth(stream, &depth, update_t, ticker_store);
                     found_match = true;
                 }
             });
@@ -1014,6 +1148,7 @@ impl Dashboard {
         stream: &StreamKind,
         buffer: &[Trade],
         update_t: UnixMs,
+        ticker_store: &data::TickerStore,
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
@@ -1023,7 +1158,7 @@ impl Dashboard {
                 if pane_state.matches_stream(stream) {
                     pane_state
                         .content
-                        .ingest_live_trades(stream, buffer, update_t);
+                        .ingest_live_trades(stream, buffer, update_t, ticker_store);
                     found_match = true;
                 }
             });
@@ -1035,10 +1170,14 @@ impl Dashboard {
         }
     }
 
-    pub fn invalidate_all_panes(&mut self, main_window: window::Id) {
+    pub fn invalidate_all_panes(
+        &mut self,
+        main_window: window::Id,
+        ticker_store: &data::TickerStore,
+    ) {
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, state)| {
-                let _ = state.invalidate(Instant::now());
+                let _ = state.invalidate(Instant::now(), ticker_store);
             });
     }
 
@@ -1051,17 +1190,22 @@ impl Dashboard {
         &mut self,
         now: Instant,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
         main_window: window::Id,
     ) -> Task<Message> {
         let mut tasks = vec![];
 
         let mut tick_state =
             |window: window::Id, pane_id: pane_grid::Pane, state: &mut pane::State| {
-                let (action, indicator_task) = state.tick(now, pane_id);
+                let (action, indicator_task) = state.tick(now, pane_id, ticker_store);
                 match action {
                     Some(pane::Action::Chart(action)) => match action {
                         pane::ChartAction::RequestFetch(reqs) => {
-                            tasks.push(state.request_fetch(data_sources, reqs).map(Message::from));
+                            tasks.push(
+                                state
+                                    .request_fetch(data_sources, ticker_store, reqs)
+                                    .map(Message::from),
+                            );
                         }
                         pane::ChartAction::RequestPalette => {
                             tasks.push(Task::done(Message::RequestPalette));
@@ -1199,8 +1343,16 @@ impl Dashboard {
                 }
 
                 if !specs.kline.is_empty() {
-                    let kline_subs = specs
-                        .kline
+                    let mut kline_streams: Vec<(TickerInfo, Timeframe)> =
+                        Vec::with_capacity(specs.kline.len());
+                    for &(ticker, _) in &specs.kline {
+                        let entry = (ticker, Timeframe::M1);
+                        if !kline_streams.contains(&entry) {
+                            kline_streams.push(entry);
+                        }
+                    }
+
+                    let kline_subs = kline_streams
                         .chunks(MAX_KLINE_STREAMS_PER_STREAM)
                         .map(|streams| {
                             let config = StreamConfig::new(
@@ -1241,13 +1393,21 @@ impl Dashboard {
         pane: pane_grid::Pane,
         snapshot: &data::PaneSettingsSnapshot,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
     ) -> Task<Message> {
         let Some(state) = self.get_mut_pane(main_window, window, pane) else {
             return Task::none();
         };
 
-        match state.apply_settings_snapshot(snapshot) {
-            Some(requests) => self.request_fetch(main_window, window, pane, requests, data_sources),
+        match state.apply_settings_snapshot(snapshot, ticker_store) {
+            Some(requests) => self.request_fetch(
+                main_window,
+                window,
+                pane,
+                requests,
+                data_sources,
+                ticker_store,
+            ),
             None => self.refresh_streams(main_window),
         }
     }
@@ -1259,13 +1419,14 @@ impl Dashboard {
         pane: pane_grid::Pane,
         requests: Vec<FetchSpec>,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
     ) -> Task<Message> {
         let Some(state) = self.get_mut_pane(main_window, window, pane) else {
             return Task::none();
         };
 
         state
-            .request_fetch(data_sources, requests)
+            .request_fetch(data_sources, ticker_store, requests)
             .map(Message::from)
             .chain(self.refresh_streams(main_window))
     }
@@ -1299,15 +1460,23 @@ impl Dashboard {
         window: window::Id,
         pane: pane_grid::Pane,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
     ) -> (Task<Message>, Option<Event>) {
         match effect {
             Some(pane::Effect::RefreshStreams) => (self.refresh_streams(main_window), None),
             Some(pane::Effect::RequestFetch(requests)) => (
-                self.request_fetch(main_window, window, pane, requests, data_sources),
+                self.request_fetch(
+                    main_window,
+                    window,
+                    pane,
+                    requests,
+                    data_sources,
+                    ticker_store,
+                ),
                 None,
             ),
             Some(pane::Effect::SwitchTickersInGroup(ticker_info)) => (
-                self.switch_tickers_in_group(data_sources, main_window, ticker_info),
+                self.switch_tickers_in_group(data_sources, ticker_store, main_window, ticker_info),
                 None,
             ),
             Some(pane::Effect::FocusWidget(id)) => (iced::widget::operation::focus(id), None),
@@ -1338,6 +1507,7 @@ impl Dashboard {
         source_window: window::Id,
         source_pane: pane_grid::Pane,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
     ) -> Task<Message> {
         let Some(source) = self.get_pane(main_window, source_window, source_pane) else {
             return Task::none();
@@ -1355,7 +1525,14 @@ impl Dashboard {
             .collect::<Vec<_>>();
 
         Task::batch(targets.into_iter().map(|(window, pane)| {
-            self.apply_settings_snapshot_to_pane(main_window, window, pane, &snapshot, data_sources)
+            self.apply_settings_snapshot_to_pane(
+                main_window,
+                window,
+                pane,
+                &snapshot,
+                data_sources,
+                ticker_store,
+            )
         }))
     }
 
@@ -1381,6 +1558,7 @@ impl From<fetcher::FetchUpdate> for Message {
                 stream,
                 data,
             },
+            fetcher::FetchUpdate::Store(update) => Message::StoreUpdate(update),
             fetcher::FetchUpdate::Error {
                 pane_id,
                 error,

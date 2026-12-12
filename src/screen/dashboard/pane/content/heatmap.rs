@@ -88,6 +88,7 @@ pub struct HeatmapShader {
     step: PriceStep,
     pub basis: Basis,
     pub ticker_info: TickerInfo,
+    last_depth_seq: u64,
     pub config: data::chart::heatmap::Config,
     trades: TimeSeries<HeatmapDataPoint>,
     depth_history: HistoricalDepth,
@@ -144,6 +145,7 @@ impl HeatmapShader {
             step,
             basis,
             ticker_info,
+            last_depth_seq: 0,
             trades,
             base_price: None,
             clock: view::ExchangeClock::Uninit,
@@ -315,11 +317,12 @@ impl HeatmapShader {
         }
     }
 
-    pub fn view(
-        &self,
+    pub fn view<'a>(
+        &'a self,
         timezone: data::UserTimezone,
         pixel_ratio: crate::window::PixelRatio,
-    ) -> iced::Element<'_, Message> {
+        _ticker_store: &'a data::TickerStore,
+    ) -> iced::Element<'a, Message> {
         if self.base_price.is_none() {
             return iced::widget::center(
                 iced::widget::text("Waiting for data...").size(crate::style::text_size::TITLE),
@@ -453,6 +456,16 @@ impl HeatmapShader {
 
         self.canvas_invalidation.apply(&self.canvas_caches);
         None
+    }
+
+    pub fn sync_from_store(&mut self, ticker_store: &data::TickerStore) {
+        if let Some(snap) = ticker_store.depth(self.ticker_info)
+            && snap.seq != self.last_depth_seq
+        {
+            self.last_depth_seq = snap.seq;
+            self.insert_depth(&snap.depth, snap.updated_at);
+        }
+
     }
 
     pub fn insert_depth(&mut self, depth: &Depth, update_t: UnixMs) {

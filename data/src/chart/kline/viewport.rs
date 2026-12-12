@@ -199,11 +199,7 @@ impl XAxis {
     pub fn for_series(basis: Basis, series: &[KlineSeries]) -> Option<Self> {
         match basis {
             Basis::Time(timeframe) => {
-                let anchor = series
-                    .iter()
-                    .filter_map(KlineSeries::latest_point)
-                    .map(|point| point.kline.time)
-                    .max()?;
+                let anchor = series.iter().filter_map(KlineSeries::latest_time).max()?;
                 Some(Self::Time { timeframe, anchor })
             }
             Basis::Tick(_) => series
@@ -220,8 +216,8 @@ impl XAxis {
             Self::Time { .. } => series
                 .iter()
                 .filter_map(|series| {
-                    let first = series.first_point()?.kline.time;
-                    let last = series.latest_point()?.kline.time;
+                    let first = series.first_time()?;
+                    let last = series.latest_time()?;
                     Some((self.unit_from_time(first), self.unit_from_time(last)))
                 })
                 .reduce(|(min, max), (first, last)| (min.min(first), max.max(last))),

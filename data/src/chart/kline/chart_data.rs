@@ -7,6 +7,7 @@ use super::{
     KlineStudy, KlineUpdate, LineStrokeStyle, MIN_LINE_WIDTH, SeriesColor, StudyDataSource,
     ThemeAccent,
 };
+use crate::TickerStore;
 use crate::chart::Basis;
 use exchange::{Kline, TickMultiplier, TickerInfo, Timeframe, Trade, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
@@ -261,21 +262,26 @@ impl KlineData {
         }
     }
 
-    pub fn reset_for_basis(&mut self, basis: Basis, preserve_raw_trades: bool) {
+    pub fn reset_for_basis(
+        &mut self,
+        basis: Basis,
+        preserve_raw_trades: bool,
+        ticker_store: &TickerStore,
+    ) {
         for series in &mut self.series {
-            series.set_aggregation_basis(basis, preserve_raw_trades);
+            series.set_aggregation_basis(basis, preserve_raw_trades, ticker_store);
         }
     }
 
-    pub fn configure_series_for_basis(&mut self, basis: Basis) {
+    pub fn configure_series_for_basis(&mut self, basis: Basis, ticker_store: &TickerStore) {
         for series in &mut self.series {
             let tick_size = self
                 .tick_multiplier
                 .multiply_with_min_tick_step(series.ticker_info);
             if series.basis() != basis {
-                series.set_aggregation_basis(basis, true);
+                series.set_aggregation_basis(basis, true, ticker_store);
             }
-            series.set_tick_size(tick_size);
+            series.set_tick_size(tick_size, ticker_store);
         }
     }
 
@@ -298,12 +304,7 @@ impl KlineData {
         };
         self.indicator_host.can_append_from(ids, start)
             && self.base_series().is_none_or(|series| {
-                series
-                    .committed_points()
-                    .filter(|point| point.index >= start)
-                    .take(2)
-                    .count()
-                    <= 1
+                series.point_count().saturating_sub(1).saturating_sub(start) <= 1
             })
     }
 
@@ -311,37 +312,71 @@ impl KlineData {
         &mut self,
         indicator_ids: &[IndicatorInstanceId],
         start: usize,
+        basis: Basis,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> Arc<[IndicatorFrame]> {
-        let frames = self.evaluate_closed_append_from(start, indicator_ids, trade_data_enabled);
-        self.preview_indicator_open_for(indicator_ids, trade_data_enabled);
+        let frames = self.evaluate_closed_append_from(
+            start,
+            indicator_ids,
+            basis,
+            trade_data_enabled,
+            ticker_store,
+        );
+        self.preview_indicator_open_for(indicator_ids, basis, trade_data_enabled, ticker_store);
         frames.into()
     }
 
-    pub fn committed_indicator_frames(&self, trade_data_enabled: bool) -> Arc<[IndicatorFrame]> {
+    pub fn committed_indicator_frames(
+        &self,
+        basis: Basis,
+        trade_data_enabled: bool,
+        ticker_store: &TickerStore,
+    ) -> Arc<[IndicatorFrame]> {
         let Some(base_series) = self.base_series() else {
             return Arc::from([]);
         };
         let frames = base_series
-            .committed_points()
-            .map(|point| self.indicator_frame(point.index, point.kline.time, trade_data_enabled))
+            .committed_points(ticker_store)
+            .map(|point| {
+                self.indicator_frame(
+                    point.index,
+                    point.kline.time,
+                    basis,
+                    trade_data_enabled,
+                    ticker_store,
+                )
+            })
             .collect::<Vec<_>>();
         frames.into()
     }
 
-    pub fn latest_indicator_frame(&self, trade_data_enabled: bool) -> Option<IndicatorFrame> {
+    pub fn latest_indicator_frame(
+        &self,
+        basis: Basis,
+        trade_data_enabled: bool,
+        ticker_store: &TickerStore,
+    ) -> Option<IndicatorFrame> {
         let base_series = self.base_series()?;
-        let point = base_series.latest_point()?;
-        Some(self.indicator_frame(point.index, point.kline.time, trade_data_enabled))
+        let point = base_series.latest_point(ticker_store)?;
+        Some(self.indicator_frame(
+            point.index,
+            point.kline.time,
+            basis,
+            trade_data_enabled,
+            ticker_store,
+        ))
     }
 
     pub fn indicator_input_coverage_for_frames(
         &self,
         committed_frames: &[IndicatorFrame],
+        basis: Basis,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> IndicatorInputCoverage {
         let mut frames = committed_frames.to_vec();
-        if let Some(latest) = self.latest_indicator_frame(trade_data_enabled) {
+        if let Some(latest) = self.latest_indicator_frame(basis, trade_data_enabled, ticker_store) {
             if let Some(existing) = frames.iter_mut().find(|frame| frame.index == latest.index) {
                 *existing = latest;
             } else {
@@ -354,9 +389,12 @@ impl KlineData {
     pub fn preview_indicator_open_for(
         &mut self,
         ids: &[IndicatorInstanceId],
+        basis: Basis,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> bool {
-        let Some(frame) = self.latest_indicator_frame(trade_data_enabled) else {
+        let Some(frame) = self.latest_indicator_frame(basis, trade_data_enabled, ticker_store)
+        else {
             return false;
         };
         self.indicator_host.preview_open_selected(ids, &frame);
@@ -367,19 +405,27 @@ impl KlineData {
         &mut self,
         time: Option<exchange::UnixMs>,
         indicator_ids: &[IndicatorInstanceId],
+        basis: Basis,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> Option<IndicatorFrame> {
         let time = time?;
         let base_series = self.base_series()?;
 
         let committed_len = base_series.point_count().saturating_sub(1);
         let point = base_series
-            .points()
+            .points(ticker_store)
             .take(committed_len)
             .next_back()
             .filter(|point| point.kline.time == time)?;
 
-        let frame = self.indicator_frame(point.index, point.kline.time, trade_data_enabled);
+        let frame = self.indicator_frame(
+            point.index,
+            point.kline.time,
+            basis,
+            trade_data_enabled,
+            ticker_store,
+        );
 
         self.indicator_host
             .evaluate_closed_selected(indicator_ids, &frame);
@@ -390,13 +436,15 @@ impl KlineData {
         &mut self,
         start: usize,
         indicator_ids: &[IndicatorInstanceId],
+        basis: Basis,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> Vec<IndicatorFrame> {
         let points = self
             .base_series()
             .map(|series| {
                 series
-                    .committed_points()
+                    .committed_points(ticker_store)
                     .skip(start)
                     .map(|point| (point.index, point.kline.time))
                     .collect::<Vec<_>>()
@@ -404,7 +452,7 @@ impl KlineData {
             .unwrap_or_default();
         let mut frames = Vec::with_capacity(points.len());
         for (index, time) in points {
-            let frame = self.indicator_frame(index, time, trade_data_enabled);
+            let frame = self.indicator_frame(index, time, basis, trade_data_enabled, ticker_store);
             self.indicator_host
                 .evaluate_closed_selected(indicator_ids, &frame);
             frames.push(frame);
@@ -416,16 +464,21 @@ impl KlineData {
         &self,
         index: usize,
         time: exchange::UnixMs,
+        basis: Basis,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> IndicatorFrame {
         let base_series = self
             .base_series()
             .expect("indicator frame requires a base series");
         // Open interest is an as-of input; plot offsets are presentation metadata.
-        let open_interest = base_series
-            .open_interest()
-            .and_then(|series| series.latest_at_or_before(time));
-        base_series.indicator_frame(index, time, open_interest, trade_data_enabled)
+        let open_interest = match basis {
+            Basis::Time(timeframe) => {
+                ticker_store.oi_latest_at_or_before(base_series.ticker_info, timeframe, time)
+            }
+            Basis::Tick(_) => None,
+        };
+        base_series.indicator_frame(index, time, open_interest, trade_data_enabled, ticker_store)
     }
 
     fn closed_trade_correction_start(
@@ -438,20 +491,17 @@ impl KlineData {
             .map(|trade| trade.time.floor_to(timeframe))
             .min()?;
         let base_series = self.base_series()?;
-        let latest_closed_time = base_series
-            .points()
-            .rev()
-            .nth(1)
-            .map(|point| point.kline.time)?;
+        let committed_len = base_series.point_count().saturating_sub(1);
+        let latest_closed_time = base_series.time_at_index(committed_len.checked_sub(1)?)?;
         if earliest_trade_bar > latest_closed_time {
             return None;
         }
 
         Some(
             base_series
-                .committed_points()
-                .find(|point| point.kline.time >= earliest_trade_bar)
-                .map_or(0, |point| point.index),
+                .time_index_range(earliest_trade_bar, latest_closed_time)
+                .start
+                .min(committed_len),
         )
     }
 
@@ -467,15 +517,23 @@ impl KlineData {
     fn committed_indicator_frames_from(
         &self,
         start: usize,
+        basis: Basis,
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> Vec<IndicatorFrame> {
         self.base_series()
             .map(|series| {
                 series
-                    .committed_points()
+                    .committed_points(ticker_store)
                     .skip(start)
                     .map(|point| {
-                        self.indicator_frame(point.index, point.kline.time, trade_data_enabled)
+                        self.indicator_frame(
+                            point.index,
+                            point.kline.time,
+                            basis,
+                            trade_data_enabled,
+                            ticker_store,
+                        )
                     })
                     .collect()
             })
@@ -487,13 +545,14 @@ impl KlineData {
         ticker_info: TickerInfo,
         klines: &[Kline],
         basis: Basis,
+        ticker_store: &TickerStore,
     ) -> Option<KlineUpdate> {
         let idx = self.series_index.get(&ticker_info).copied()?;
 
         if klines.is_empty() {
             return None;
         }
-        self.series[idx].insert_klines(klines, basis)
+        self.series[idx].insert_klines(klines, basis, ticker_store)
     }
 
     pub fn update_live_kline(
@@ -503,15 +562,14 @@ impl KlineData {
         basis: Basis,
         indicator_ids: &[IndicatorInstanceId],
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> Option<LiveIndicatorUpdate> {
         let idx = self.series_index.get(ticker_info).copied()?;
-        let previous_time = self.series[idx]
-            .latest_point()
-            .map(|point| point.kline.time);
+        let previous_time = self.series[idx].latest_time();
         let next_time = kline.time;
         let is_base = *ticker_info == self.base_ticker;
         let starts_new_bar = previous_time.is_some_and(|time| next_time > time);
-        let update = self.series[idx].update_latest_kline(kline, basis)?;
+        let update = self.series[idx].update_latest_kline(kline, basis, ticker_store)?;
         let rebuild_scope = (is_base
             && update.scope.is_full()
             && previous_time.is_some_and(|time| next_time < time))
@@ -520,9 +578,11 @@ impl KlineData {
             let committed_frame = self.evaluate_closed_previous_frame(
                 previous_time,
                 indicator_ids,
+                basis,
                 trade_data_enabled,
+                ticker_store,
             );
-            self.preview_indicator_open_for(indicator_ids, trade_data_enabled);
+            self.preview_indicator_open_for(indicator_ids, basis, trade_data_enabled, ticker_store);
             committed_frame.into_iter().collect()
         } else {
             Vec::new()
@@ -543,6 +603,7 @@ impl KlineData {
         basis: Basis,
         indicator_ids: &[IndicatorInstanceId],
         trade_data_enabled: bool,
+        ticker_store: &TickerStore,
     ) -> Option<LiveIndicatorUpdate> {
         if trades.is_empty() {
             return None;
@@ -565,7 +626,7 @@ impl KlineData {
         };
         let scope = match basis {
             Basis::Tick(_) => self.series[index].insert_tick_trades(trades),
-            Basis::Time(_) => self.series[index].insert_time_trades(trades),
+            Basis::Time(_) => self.series[index].insert_time_trades(trades, ticker_store),
         };
         let committed_len = if matches!(basis, Basis::Tick(_)) && is_base {
             self.base_series()
@@ -576,20 +637,29 @@ impl KlineData {
         };
         let deferred_append = committed_len.saturating_sub(previous_committed_len) > 1;
         let newly_committed_frames = if deferred_append {
-            self.committed_indicator_frames_from(previous_committed_len, trade_data_enabled)
+            self.committed_indicator_frames_from(
+                previous_committed_len,
+                basis,
+                trade_data_enabled,
+                ticker_store,
+            )
         } else if committed_len > previous_committed_len {
             let frames = self.evaluate_closed_append_from(
                 previous_committed_len,
                 indicator_ids,
+                basis,
                 trade_data_enabled,
+                ticker_store,
             );
-            self.preview_indicator_open_for(indicator_ids, trade_data_enabled);
+            self.preview_indicator_open_for(indicator_ids, basis, trade_data_enabled, ticker_store);
             frames
         } else {
             Vec::new()
         };
         let coverage_frames = correction_start
-            .map(|start| self.committed_indicator_frames_from(start, trade_data_enabled))
+            .map(|start| {
+                self.committed_indicator_frames_from(start, basis, trade_data_enabled, ticker_store)
+            })
             .unwrap_or(newly_committed_frames);
         Some(LiveIndicatorUpdate {
             committed_bar: committed_len > previous_committed_len,
@@ -612,6 +682,7 @@ impl KlineData {
         trades: &[Trade],
         is_batches_done: bool,
         basis: Basis,
+        ticker_store: &TickerStore,
     ) -> bool {
         let Basis::Time(_) = basis else {
             return false;
@@ -627,7 +698,7 @@ impl KlineData {
         };
 
         if !trades.is_empty() {
-            series.insert_time_trades(trades);
+            series.insert_time_trades(trades, ticker_store);
         }
         !trades.is_empty() || is_batches_done
     }
@@ -641,9 +712,9 @@ impl KlineData {
         if ticker_info != self.base_ticker {
             return HistoricalInputUpdate::Rejected;
         }
-        let Some(idx) = self.series_index.get(&ticker_info).copied() else {
+        if !self.series_index.contains_key(&ticker_info) {
             return HistoricalInputUpdate::Rejected;
-        };
+        }
 
         let has_open_interest_consumer = self
             .indicator_host
@@ -656,7 +727,6 @@ impl KlineData {
         if !has_open_interest_consumer {
             return HistoricalInputUpdate::Ignored;
         }
-        self.series[idx].insert_open_interest(series);
         HistoricalInputUpdate::Applied
     }
 

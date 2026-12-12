@@ -112,7 +112,7 @@ impl<'a> LegendView<'a> {
 
             let value_chars = if show_values && index == 0 {
                 series
-                    .latest_point()
+                    .latest_point(self.coordinates.ticker_store)
                     .map(|point| {
                         let bar = point.kline;
                         let precision = series.ticker_info.min_ticksize;
@@ -767,13 +767,21 @@ impl<'a> LegendView<'a> {
             .readouts_visible()
             .then(|| {
                 scene.interaction.cursor.and_then(|cursor| {
-                    base_series.bar_at_or_before_unit(scene.x.axis, cursor.x_unit)
+                    base_series.bar_at_or_before_unit(
+                        scene.x.axis,
+                        cursor.x_unit,
+                        self.coordinates.ticker_store,
+                    )
                 })
             })
             .flatten()
             .or_else(|| {
                 persistent_values_visible
-                    .then(|| base_series.latest_point().map(|point| point.kline))
+                    .then(|| {
+                        base_series
+                            .latest_point(self.coordinates.ticker_store)
+                            .map(|point| point.kline)
+                    })
                     .flatten()
             })
         else {
@@ -957,9 +965,15 @@ impl<'a> LegendView<'a> {
             if let Some(series) = self.coordinates.series.get(index) {
                 let effective_bar = if show_values {
                     if let Some(target_x_unit) = target_x_unit {
-                        series.bar_at_or_before_unit(scene.x.axis, target_x_unit)
+                        series.bar_at_or_before_unit(
+                            scene.x.axis,
+                            target_x_unit,
+                            self.coordinates.ticker_store,
+                        )
                     } else if self.legend_visibility.legend_values_always_visible() {
-                        series.latest_point().map(|point| point.kline)
+                        series
+                            .latest_point(self.coordinates.ticker_store)
+                            .map(|point| point.kline)
                     } else {
                         None
                     }
@@ -1003,7 +1017,11 @@ impl<'a> LegendView<'a> {
                     }
                 } else if let Some(bar) = effective_bar {
                     let pct_text = series
-                        .bar_at_or_before_unit(scene.x.axis, scene.x.min_unit)
+                        .bar_at_or_before_unit(
+                            scene.x.axis,
+                            scene.x.min_unit,
+                            self.coordinates.ticker_store,
+                        )
                         .and_then(|anchor_bar| {
                             let anchor = anchor_bar.close.to_f32_lossy();
                             (anchor.abs() > f32::EPSILON)

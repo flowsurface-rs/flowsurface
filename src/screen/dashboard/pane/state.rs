@@ -324,9 +324,10 @@ impl State {
         req_id: Option<uuid::Uuid>,
         ticker_info: TickerInfo,
         series: &OpenInterestSeries,
+        ticker_store: &data::TickerStore,
     ) {
         self.content
-            .insert_historical_open_interest(req_id, ticker_info, series);
+            .insert_historical_open_interest(req_id, ticker_info, series, ticker_store);
     }
 
     pub fn insert_hist_klines(
@@ -337,6 +338,7 @@ impl State {
         klines: &[Kline],
         is_batches_done: bool,
         has_data: bool,
+        ticker_store: &data::TickerStore,
     ) {
         self.content.insert_historical_klines(
             self.streams
@@ -350,6 +352,7 @@ impl State {
             klines,
             is_batches_done,
             has_data,
+            ticker_store,
         );
     }
 
@@ -374,6 +377,7 @@ impl State {
         tickers_table: &'a TickersTable,
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
+        ticker_store: &'a data::TickerStore,
     ) -> pane_grid::Content<'a, Message, Theme, Renderer> {
         let mut top_left_buttons = if Content::Starter == self.content {
             row![]
@@ -544,7 +548,7 @@ impl State {
             }
             Content::TimeAndSales(panel) => {
                 if let Some(panel) = panel {
-                    panel.view(timezone).map(move |message| {
+                    panel.view(timezone, ticker_store).map(move |message| {
                         Message::PaneEvent(id, Event::TimeAndSalesInteraction(message))
                     })
                 } else {
@@ -576,7 +580,7 @@ impl State {
 
                     top_left_buttons = top_left_buttons.push(modifiers);
 
-                    panel.view(timezone).map(move |message| {
+                    panel.view(timezone, ticker_store).map(move |message| {
                         Message::PaneEvent(id, Event::LadderInteraction(message))
                     })
                 } else {
@@ -607,7 +611,13 @@ impl State {
                     top_left_buttons = top_left_buttons.push(modifiers);
 
                     chart
-                        .view(timezone, pixel_ratio, theme, self.inspector.is_some())
+                        .view(
+                            timezone,
+                            pixel_ratio,
+                            theme,
+                            self.inspector.is_some(),
+                            ticker_store,
+                        )
                         .map(move |message| {
                             Message::PaneEvent(id, Event::KlineInteraction(message))
                         })
@@ -617,10 +627,11 @@ impl State {
             }
             Content::ShaderHeatmap(heatmap) => {
                 if let HeatmapContent::Active(chart) = heatmap {
-                    let base =
-                        HeatmapShader::view(chart, timezone, pixel_ratio).map(move |message| {
+                    let base = HeatmapShader::view(chart, timezone, pixel_ratio, ticker_store).map(
+                        move |message| {
                             Message::PaneEvent(id, Event::HeatmapShaderInteraction(message))
-                        });
+                        },
+                    );
 
                     let ticker_info = self.stream_pair();
                     let exchange = ticker_info.as_ref().map(|info| info.ticker.exchange);
@@ -718,8 +729,9 @@ impl State {
         msg: Event,
         chart_settings: &mut ChartSettings,
         chart_resources: &SharedChartResources,
+        ticker_store: &data::TickerStore,
     ) -> Option<Effect> {
-        let effect = self.update_event(msg, chart_settings, chart_resources);
+        let effect = self.update_event(msg, chart_settings, chart_resources, ticker_store);
         self.reconcile_inspector();
         effect
     }
@@ -729,6 +741,7 @@ impl State {
         msg: Event,
         chart_settings: &mut ChartSettings,
         chart_resources: &SharedChartResources,
+        ticker_store: &data::TickerStore,
     ) -> Option<Effect> {
         match msg {
             Event::PresetEditor(message) => {
@@ -741,7 +754,11 @@ impl State {
                 let action = self
                     .preset_editor
                     .update(message, chart_resources.presets(), chart);
-                return self.apply_preset_editor_action(action, chart_resources.presets());
+                return self.apply_preset_editor_action(
+                    action,
+                    chart_resources.presets(),
+                    ticker_store,
+                );
             }
             Event::ShowModal(requested_modal) => {
                 return self.show_modal_with_focus(requested_modal);
@@ -774,10 +791,12 @@ impl State {
                     return None;
                 }
                 let action = match &mut self.content {
-                    Content::Kline { chart: Some(c), .. } => c.update(message, chart_settings),
+                    Content::Kline { chart: Some(c), .. } => {
+                        c.update(message, chart_settings, ticker_store)
+                    }
                     _ => None,
                 };
-                return self.finish_kline_action(action);
+                return self.finish_kline_action(action, ticker_store);
             }
             Event::Settings(message) => return self.update_settings(message),
             Event::LadderInteraction(message) => {
@@ -822,10 +841,10 @@ impl State {
                                             );
                                         }
                                         Content::Kline { chart: Some(c), .. } => {
-                                            let _ =
-                                                c.apply_command(ChartCommand::SetTickMultiplier {
-                                                    multiplier: tm,
-                                                });
+                                            let _ = c.apply_command(
+                                                ChartCommand::SetTickMultiplier { multiplier: tm },
+                                                ticker_store,
+                                            );
                                         }
                                         _ => {}
                                     }
@@ -891,8 +910,10 @@ impl State {
                                         effect = Some(Effect::RefreshStreams);
                                     }
                                     Content::Kline { chart: Some(c), .. } => {
-                                        let action =
-                                            c.apply_command(ChartCommand::SetBasis(new_basis));
+                                        let action = c.apply_command(
+                                            ChartCommand::SetBasis(new_basis),
+                                            ticker_store,
+                                        );
                                         let stream_plan_changed = self.sync_kline_streams();
 
                                         if let Some(super::ChartAction::RequestFetch(fetch)) =
@@ -943,8 +964,10 @@ impl State {
                                     return None;
                                 }
 
-                                let _ =
-                                    c.apply_command(ChartCommand::AddTicker { ticker_info: ti });
+                                let _ = c.apply_command(
+                                    ChartCommand::AddTicker { ticker_info: ti },
+                                    ticker_store,
+                                );
                                 if self.sync_kline_streams() {
                                     return Some(Effect::RefreshStreams);
                                 }
@@ -955,8 +978,10 @@ impl State {
                                 return self.change_timesales_ticker(sel);
                             }
                             if let Content::Kline { chart: Some(c), .. } = &mut self.content {
-                                let _ =
-                                    c.apply_command(ChartCommand::RemoveTicker { ticker_info: ti });
+                                let _ = c.apply_command(
+                                    ChartCommand::RemoveTicker { ticker_info: ti },
+                                    ticker_store,
+                                );
                                 if self.sync_kline_streams() {
                                     return Some(Effect::RefreshStreams);
                                 }
@@ -1402,17 +1427,23 @@ impl State {
         &mut self,
         action: Option<PresetEditorAction>,
         presets: &PresetLibrary,
+        ticker_store: &data::TickerStore,
     ) -> Option<Effect> {
         match action? {
             PresetEditorAction::FocusWidget(id) => Some(Effect::FocusWidget(id)),
             PresetEditorAction::Command(command) => Some(Effect::SharedChartResources(Box::new(
                 ChartResourcesMessage::Presets(command),
             ))),
-            PresetEditorAction::Apply(id) => self.apply_chart_preset(id, presets),
+            PresetEditorAction::Apply(id) => self.apply_chart_preset(id, presets, ticker_store),
         }
     }
 
-    fn apply_chart_preset(&mut self, id: uuid::Uuid, presets: &PresetLibrary) -> Option<Effect> {
+    fn apply_chart_preset(
+        &mut self,
+        id: uuid::Uuid,
+        presets: &PresetLibrary,
+        ticker_store: &data::TickerStore,
+    ) -> Option<Effect> {
         let Some(preset) = presets.get(Some(id)) else {
             self.notifications
                 .push(Toast::error("This preset no longer exists."));
@@ -1425,12 +1456,12 @@ impl State {
         else {
             return None;
         };
-        let result = chart.apply_preset(id, &preset.settings);
+        let result = chart.apply_preset(id, &preset.settings, ticker_store);
 
         match result {
             Ok(action) => {
                 self.reconcile_inspector();
-                self.finish_kline_action(action)
+                self.finish_kline_action(action, ticker_store)
             }
             Err(error) => {
                 self.notifications.push(Toast::error(error));
@@ -1455,7 +1486,11 @@ impl State {
         self.preset_editor.command_completed();
     }
 
-    fn finish_kline_action(&mut self, action: Option<KlineAction>) -> Option<Effect> {
+    fn finish_kline_action(
+        &mut self,
+        action: Option<KlineAction>,
+        ticker_store: &data::TickerStore,
+    ) -> Option<Effect> {
         let effect = match action {
             Some(KlineAction::RequestFetch(fetch)) => Some(Effect::RequestFetch(fetch)),
             Some(KlineAction::OpenNetworkSettings) => Some(Effect::OpenNetworkSettings),
@@ -1469,7 +1504,8 @@ impl State {
                     chart: Some(chart), ..
                 } = &mut self.content
                 {
-                    let _ = chart.apply_command(ChartCommand::RemoveTicker { ticker_info });
+                    let _ = chart
+                        .apply_command(ChartCommand::RemoveTicker { ticker_info }, ticker_store);
                 }
                 Some(Effect::RefreshStreams)
             }
@@ -1520,8 +1556,10 @@ impl State {
         focus_widget_id.map(Effect::FocusWidget)
     }
 
-    pub fn invalidate(&mut self, now: Instant) -> Option<Action> {
-        self.content.invalidate(now).map(Action::Chart)
+    pub fn invalidate(&mut self, now: Instant, ticker_store: &data::TickerStore) -> Option<Action> {
+        self.content
+            .invalidate(now, ticker_store)
+            .map(Action::Chart)
     }
 
     pub fn park_for_inactive_layout(&mut self) {
@@ -1532,17 +1570,18 @@ impl State {
         &mut self,
         now: Instant,
         pane: pane_grid::Pane,
+        ticker_store: &data::TickerStore,
     ) -> (Option<Action>, iced::Task<Message>) {
-        let action = self.tick_action(now);
+        let action = self.tick_action(now, ticker_store);
         let task = self
             .content
-            .background_task()
+            .background_task(ticker_store)
             .map(|task| task.map(move |event| Message::PaneEvent(pane, event)))
             .unwrap_or_else(iced::Task::none);
         (action, task)
     }
 
-    fn tick_action(&mut self, now: Instant) -> Option<Action> {
+    fn tick_action(&mut self, now: Instant, ticker_store: &data::TickerStore) -> Option<Action> {
         if let Some(streams) = self.streams.due_streams_to_resolve(now) {
             return Some(Action::ResolveStreams(streams));
         }
@@ -1551,7 +1590,7 @@ impl State {
             return Some(Action::ResolveContent);
         }
 
-        self.content.tick(now).map(Action::Chart)
+        self.content.tick(now, ticker_store).map(Action::Chart)
     }
 
     pub fn unique_id(&self) -> uuid::Uuid {
@@ -1561,6 +1600,7 @@ impl State {
     pub fn request_fetch(
         &mut self,
         data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
         requests: Vec<FetchSpec>,
     ) -> iced::Task<fetcher::FetchUpdate> {
         let pane_id = self.unique_id();
@@ -1572,6 +1612,7 @@ impl State {
 
         fetcher::request_fetch_many(
             data_sources,
+            ticker_store,
             pane_id,
             &ready_streams,
             requests
@@ -1593,6 +1634,7 @@ impl State {
     pub fn apply_settings_snapshot(
         &mut self,
         snapshot: &PaneSettingsSnapshot,
+        ticker_store: &data::TickerStore,
     ) -> Option<Vec<FetchSpec>> {
         if !self.content.can_apply_settings_snapshot(snapshot) {
             return None;
@@ -1606,7 +1648,7 @@ impl State {
             }
         }
 
-        let requests = self.content.apply_settings_snapshot(snapshot);
+        let requests = self.content.apply_settings_snapshot(snapshot, ticker_store);
         self.reconcile_inspector();
         self.sync_kline_streams();
 
