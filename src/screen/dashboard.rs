@@ -206,6 +206,7 @@ impl Dashboard {
                 pane::Message::ClosePane(pane) => {
                     if let Some((_, sibling)) = self.panes.close(pane) {
                         self.set_focus(window, sibling);
+                        return (self.refresh_streams(main_window.id), None);
                     }
                 }
                 pane::Message::MaximizePane(pane) => {
@@ -929,6 +930,19 @@ impl Dashboard {
         tickers
     }
 
+    pub fn sync_live_depth(
+        &mut self,
+        stream: &StreamKind,
+        depth: data::store::DepthView<'_>,
+        main_window: window::Id,
+    ) {
+        for (_, _, pane_state) in self.iter_all_panes_mut(main_window) {
+            if pane_state.matches_stream(stream) {
+                pane_state.content.sync_depth_from_store(depth);
+            }
+        }
+    }
+
     pub fn buffer_live_trades(
         &mut self,
         stream: &StreamKind,
@@ -1287,7 +1301,7 @@ impl Dashboard {
         }))
     }
 
-    fn refresh_streams(&mut self, main_window: window::Id) -> Task<Message> {
+    pub(crate) fn refresh_streams(&mut self, main_window: window::Id) -> Task<Message> {
         let all_pane_streams = self
             .iter_all_panes(main_window)
             .flat_map(|(_, _, pane_state)| pane_state.streams.ready_iter().into_iter().flatten());

@@ -134,20 +134,24 @@ impl FetchPlanInput<'_> {
                 }
             }
 
-            if !base_boundary_fetch_pending
-                && let Some(base_series) = self
-                    .series
-                    .iter()
-                    .find(|series| series.ticker_info == self.base_ticker)
-                && let Some(series_earliest) = base_series.first_time()
-                && let Some(series_latest) = base_series.latest_time()
-            {
-                let visible_span = window_max.as_u64().saturating_sub(window_min.as_u64());
-                let prefetch_earliest = window_min.saturating_sub(visible_span);
-                let check_start = warmup_start
-                    .min(prefetch_earliest)
-                    .max(series_earliest)
-                    .floor_to(timeframe);
+            let visible_span = window_max.as_u64().saturating_sub(window_min.as_u64());
+            let prefetch_earliest = window_min.saturating_sub(visible_span);
+            for series in self.series {
+                let ticker = series.ticker_info;
+                if ticker == self.base_ticker && base_boundary_fetch_pending {
+                    continue;
+                }
+                let (Some(earliest), Some(series_latest)) =
+                    (series.first_time(), series.latest_time())
+                else {
+                    continue;
+                };
+                let start = if ticker == self.base_ticker {
+                    warmup_start.min(prefetch_earliest)
+                } else {
+                    prefetch_earliest
+                };
+                let check_start = start.max(earliest).floor_to(timeframe);
                 let check_end = window_max
                     .floor_to(timeframe)
                     .offset_by_timeframe(timeframe, 1)
@@ -155,14 +159,14 @@ impl FetchPlanInput<'_> {
                     .min(now_aligned);
 
                 for (from, to) in self.ticker_store.missing_kline_ranges(
-                    self.base_ticker,
+                    ticker,
                     timeframe,
                     check_start,
                     check_end,
                 ) {
                     batches.push(FetchBatch {
                         range: FetchRange::Kline(from, to),
-                        tickers: vec![self.base_ticker],
+                        tickers: vec![ticker],
                     });
                 }
             }

@@ -194,6 +194,7 @@ pub struct FetchCoordinator {
 
 impl FetchCoordinator {
     const RETRY_AFTER_MS: u64 = 30_000;
+    const KLINE_SETTLE_MS: u64 = 5_000;
 
     pub fn dispatch(
         &mut self,
@@ -510,7 +511,8 @@ impl FetchCoordinator {
         tasks: &mut Vec<Task<FetchEvent>>,
     ) {
         let from = raw_from.floor_to(timeframe);
-        let to = raw_to.floor_to(timeframe).min(now.floor_to(timeframe));
+        let settled = now.saturating_sub(Self::KLINE_SETTLE_MS);
+        let to = raw_to.floor_to(timeframe).min(settled.floor_to(timeframe));
         if from < to {
             let missing = store.missing_kline_ranges(ticker, timeframe, from, to);
 
@@ -527,8 +529,7 @@ impl FetchCoordinator {
             }
         }
 
-        let now_1m = now.floor_to(Timeframe::M1);
-        let tail = self.missing_live_1m_tail(store, ticker, timeframe, to, now_1m);
+        let tail = self.missing_live_1m_tail(store, ticker, timeframe, raw_to, now, settled);
         self.dispatch_m1_tail(sources, ticker, tail, now, tasks);
     }
 
@@ -538,18 +539,21 @@ impl FetchCoordinator {
         ticker: TickerInfo,
         timeframe: Timeframe,
         to: UnixMs,
-        now_1m: UnixMs,
+        now: UnixMs,
+        settled: UnixMs,
     ) -> Vec<(UnixMs, UnixMs)> {
         if timeframe == Timeframe::M1 {
             return Vec::new();
         }
 
-        let bucket_start = now_1m.floor_to(timeframe);
-        if to < bucket_start || bucket_start >= now_1m {
+        let current_bucket = now.floor_to(timeframe);
+        let bucket_start = settled.floor_to(timeframe);
+        let settled_1m = settled.floor_to(Timeframe::M1);
+        if to.floor_to(timeframe) < current_bucket || bucket_start >= settled_1m {
             return Vec::new();
         }
 
-        store.missing_kline_ranges(ticker, Timeframe::M1, bucket_start, now_1m)
+        store.missing_kline_ranges(ticker, Timeframe::M1, bucket_start, settled_1m)
     }
 
     fn dispatch_m1_tail(

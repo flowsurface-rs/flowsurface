@@ -234,27 +234,6 @@ impl DirectOiSeries {
     }
 }
 
-fn resample_bucket(bucket: UnixMs, bars_1m: impl Iterator<Item = Kline>) -> Option<Kline> {
-    let mut acc: Option<Kline> = None;
-    for bar in bars_1m {
-        match &mut acc {
-            Some(current) => {
-                current.high = current.high.max(bar.high);
-                current.low = current.low.min(bar.low);
-                current.close = bar.close;
-                current.volume = add_volume(current.volume, bar.volume);
-            }
-            None => {
-                acc = Some(Kline {
-                    time: bucket,
-                    ..bar
-                });
-            }
-        }
-    }
-    acc
-}
-
 fn missing_bucket_ranges(
     times: impl Iterator<Item = UnixMs>,
     timeframe: Timeframe,
@@ -356,40 +335,34 @@ impl TickerStore {
             return Some(direct);
         };
         let trailing = synthesize_trailing(tf_series, m1, timeframe);
-        if let Some(tf) = tf_series {
-            let revision = tf.rev.max(m1.rev);
-            let historical = if trailing.len() > 1 {
-                tf.rev.max(m1.historical)
-            } else {
-                tf.rev
-            };
-            let (history, latest) = if trailing.len() == 1 {
-                (tf.all_bars_slice(), trailing[0])
-            } else {
-                let history: Arc<[Kline]> = tf
-                    .bars
-                    .values()
-                    .map(|bar| bar.kline)
-                    .chain(trailing[..trailing.len() - 1].iter().copied())
-                    .collect();
-                (history, *trailing.last().expect("trailing non-empty"))
-            };
-            Some(Candles {
-                generation: tf.generation,
-                revision,
-                historical,
-                history,
-                latest,
-            })
-        } else {
-            Some(Candles {
+        let (&latest, provisional) = trailing.split_last()?;
+        let Some(tf) = tf_series else {
+            return Some(Candles {
                 generation: m1.generation,
                 revision: m1.rev,
                 historical: m1.historical,
-                history: Arc::from([]),
-                latest: trailing[0],
-            })
-        }
+                history: Arc::from(provisional),
+                latest,
+            });
+        };
+        let (history, historical) = if provisional.is_empty() {
+            (tf.all_bars_slice(), tf.rev)
+        } else {
+            let history = tf
+                .bars
+                .values()
+                .map(|bar| bar.kline)
+                .chain(provisional.iter().copied())
+                .collect();
+            (history, tf.rev.max(m1.historical))
+        };
+        Some(Candles {
+            generation: tf.generation,
+            revision: tf.rev.max(m1.rev),
+            historical,
+            history,
+            latest,
+        })
     }
 
     pub(crate) fn open_interest(
@@ -532,43 +505,25 @@ fn synthesize_trailing(
     m1: &DirectKlineSeries,
     timeframe: Timeframe,
 ) -> Vec<Kline> {
-    let mut out = Vec::new();
-    if let Some(last_closed) = tf_series.and_then(|tf| tf.bars.keys().next_back().copied()) {
-        let tail_start = last_closed.offset_by_timeframe(timeframe, 1);
-        let mut current_bucket: Option<UnixMs> = None;
-        let mut acc: Option<Kline> = None;
-
-        for (&time, stored) in m1.bars.range(tail_start..) {
-            let bucket = time.floor_to(timeframe);
-            if current_bucket == Some(bucket) {
-                if let Some(current) = &mut acc {
-                    current.high = current.high.max(stored.kline.high);
-                    current.low = current.low.min(stored.kline.low);
-                    current.close = stored.kline.close;
-                    current.volume = add_volume(current.volume, stored.kline.volume);
-                }
-            } else {
-                if let Some(finished) = acc.take() {
-                    out.push(finished);
-                }
-                current_bucket = Some(bucket);
-                acc = Some(Kline {
-                    time: bucket,
-                    ..stored.kline
-                });
-            }
-        }
-        if let Some(finished) = acc {
-            out.push(finished);
-        }
-    } else if let Some(&m1_last) = m1.bars.keys().next_back() {
-        let bucket = m1_last.floor_to(timeframe);
-        let bucket_end = bucket.offset_by_timeframe(timeframe, 1);
-        if let Some(resampled) = resample_bucket(
-            bucket,
-            m1.bars.range(bucket..bucket_end).map(|(_, s)| s.kline),
-        ) {
-            out.push(resampled);
+    let tail_start = tf_series
+        .and_then(|tf| tf.bars.last_key_value())
+        .map_or(UnixMs::ZERO, |(last, _)| {
+            last.offset_by_timeframe(timeframe, 1)
+        });
+    let mut out: Vec<Kline> = Vec::new();
+    for (&time, stored) in m1.bars.range(tail_start..) {
+        let bucket = time.floor_to(timeframe);
+        let bar = stored.kline;
+        if let Some(current) = out.last_mut().filter(|k| k.time == bucket) {
+            current.high = current.high.max(bar.high);
+            current.low = current.low.min(bar.low);
+            current.close = bar.close;
+            current.volume = add_volume(current.volume, bar.volume);
+        } else {
+            out.push(Kline {
+                time: bucket,
+                ..bar
+            });
         }
     }
     out

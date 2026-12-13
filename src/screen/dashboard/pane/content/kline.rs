@@ -1171,72 +1171,55 @@ impl KlineChart {
         }
     }
 
-    pub fn collect_active_fetch_keys(&self, keys: &mut rustc_hash::FxHashSet<FetchKey>) {
+    fn for_each_fetch_key(&self, mut visit: impl FnMut(FetchKey)) {
+        let ticker = self.data.base_ticker();
         if let Basis::Time(timeframe) = self.basis {
             for series in self.data.series() {
-                keys.insert(FetchKey::Kline {
-                    ticker: series.ticker_info,
-                    timeframe,
-                });
+                let ticker = series.ticker_info;
+                visit(FetchKey::Kline { ticker, timeframe });
                 if timeframe != exchange::Timeframe::M1 {
-                    keys.insert(FetchKey::Kline {
-                        ticker: series.ticker_info,
+                    visit(FetchKey::Kline {
+                        ticker,
                         timeframe: exchange::Timeframe::M1,
                     });
                 }
-                keys.insert(FetchKey::OpenInterest {
-                    ticker: series.ticker_info,
-                    timeframe,
+            }
+            let requirements = self.data_requirements();
+            if requirements.open_interest {
+                visit(FetchKey::OpenInterest { ticker, timeframe });
+            }
+            if requirements.trades && crate::connector::fetcher::is_trade_fetch_enabled() {
+                visit(FetchKey::Trades { ticker });
+            }
+        }
+        if let Some(timeframe) = self.studies.profile_kline_timeframe(self.basis, &self.data) {
+            visit(FetchKey::Kline { ticker, timeframe });
+            if !self.basis.is_time() && timeframe != exchange::Timeframe::M1 {
+                visit(FetchKey::Kline {
+                    ticker,
+                    timeframe: exchange::Timeframe::M1,
                 });
             }
         }
-        if let Some(profile_tf) = self.studies.profile_kline_timeframe(self.basis, &self.data) {
-            keys.insert(FetchKey::Kline {
-                ticker: self.data.base_ticker(),
-                timeframe: profile_tf,
-            });
-        }
-        for series in self.data.series() {
-            keys.insert(FetchKey::Trades {
-                ticker: series.ticker_info,
-            });
-        }
+    }
+
+    pub fn collect_active_fetch_keys(&self, keys: &mut rustc_hash::FxHashSet<FetchKey>) {
+        self.for_each_fetch_key(|key| {
+            keys.insert(key);
+        });
     }
 
     fn pending_fetch_lines(&self, fetch_coordinator: &FetchCoordinator) -> Vec<String> {
         let mut has_klines = false;
         let mut has_oi = false;
-        let mut trade_count: Option<usize> = None;
-
-        if let Basis::Time(timeframe) = self.basis {
-            for series in self.data.series() {
-                if fetch_coordinator.is_pending(FetchKey::Kline {
-                    ticker: series.ticker_info,
-                    timeframe,
-                }) {
-                    has_klines = true;
-                }
-                if fetch_coordinator.is_pending(FetchKey::OpenInterest {
-                    ticker: series.ticker_info,
-                    timeframe,
-                }) {
-                    has_oi = true;
-                }
+        let mut trade_count = None;
+        self.for_each_fetch_key(|key| match key {
+            FetchKey::Kline { .. } => has_klines |= fetch_coordinator.is_pending(key),
+            FetchKey::OpenInterest { .. } => has_oi = fetch_coordinator.is_pending(key),
+            FetchKey::Trades { ticker } => {
+                trade_count = fetch_coordinator.pending_trade_count(ticker)
             }
-        }
-        if let Some(profile_tf) = self.studies.profile_kline_timeframe(self.basis, &self.data)
-            && fetch_coordinator.is_pending(FetchKey::Kline {
-                ticker: self.data.base_ticker(),
-                timeframe: profile_tf,
-            })
-        {
-            has_klines = true;
-        }
-        for series in self.data.series() {
-            if let Some(count) = fetch_coordinator.pending_trade_count(series.ticker_info) {
-                trade_count = Some(trade_count.unwrap_or_default().saturating_add(count));
-            }
-        }
+        });
 
         let mut lines = Vec::with_capacity(3);
         if has_klines {
@@ -1291,15 +1274,10 @@ impl KlineChart {
             earliest.floor_to(timeframe),
             latest.floor_to(timeframe).offset_by_timeframe(timeframe, 1),
         );
-        let mut interests: Vec<_> = self
-            .data
-            .series()
-            .iter()
-            .map(|series| TradeInterest {
-                ticker: series.ticker_info,
-                range: padded,
-            })
-            .collect();
+        let mut interests = vec![TradeInterest {
+            ticker: self.data.base_ticker(),
+            range: padded,
+        }];
 
         if let Some((start, end)) = visible_window(series, offset, timeframe, points) {
             let visible = (

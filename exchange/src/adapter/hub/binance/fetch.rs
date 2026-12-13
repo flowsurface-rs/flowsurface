@@ -636,17 +636,13 @@ async fn get_hist_trades_with_client(
 
         log::info!("Downloading from {}", url);
 
-        let resp = client.get(&url).send().await.map_err(AdapterError::from)?;
-
-        if !resp.status().is_success() {
-            return Err(AdapterError::InvalidRequest(format!(
-                "Failed to fetch from {}: {}",
-                url,
-                resp.status()
-            )));
-        }
-
-        let body = resp.bytes().await.map_err(AdapterError::from)?;
+        let body = client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
 
         std::fs::write(&base_zip_path, &body).map_err(|e| {
             AdapterError::ParseError(format!("Failed to write zip file: {e}, {base_zip_path:?}"))
@@ -751,7 +747,14 @@ pub(super) async fn fetch_trades(
         .date_naive();
 
     let mut trades =
-        get_hist_trades_with_client(hub.client(), ticker_info, date, data_path).await?;
+        match get_hist_trades_with_client(hub.client(), ticker_info, date, data_path).await {
+            Ok(trades) => trades,
+            // Yesterday's archive may not be published yet after UTC midnight.
+            Err(AdapterError::FetchError(_)) if day_end.as_u64() == today => {
+                return fetch_intraday_trades(hub, ticker_info, from, to.min(day_end)).await;
+            }
+            Err(error) => return Err(error),
+        };
     if trades
         .iter()
         .any(|trade| trade.time.as_u64() < day_start || trade.time >= day_end)

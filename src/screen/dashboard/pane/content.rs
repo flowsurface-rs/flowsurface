@@ -349,6 +349,7 @@ impl Content {
     }
 
     fn sync_and_drain(&mut self, ticker_store: &data::TickerStore, now: Instant) {
+        self.sync_depth_from_store(ticker_store.depth_view());
         match self {
             Content::Kline {
                 chart: Some(chart), ..
@@ -356,14 +357,22 @@ impl Content {
                 chart.refresh_market(ticker_store, now);
             }
             Content::Ladder(Some(panel)) => {
-                panel.sync_depth_from_store(ticker_store.depth_view());
                 panel.drain_trades();
             }
             Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                chart.sync_depth_from_store(ticker_store.depth_view());
                 chart.drain_trades();
             }
             Content::TimeAndSales(Some(panel)) => panel.drain_trades(),
+            _ => {}
+        }
+    }
+
+    pub fn sync_depth_from_store(&mut self, depth: data::store::DepthView<'_>) {
+        match self {
+            Self::Ladder(Some(panel)) => panel.sync_depth_from_store(depth),
+            Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                chart.sync_depth_from_store(depth)
+            }
             _ => {}
         }
     }

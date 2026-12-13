@@ -214,16 +214,6 @@ impl StoredTrades {
             .map_or(&[][..], |block| block.live_observed.as_slice())
     }
 
-    fn collect_range(&self, ticker: TickerInfo, from: UnixMs, to: UnixMs, out: &mut Vec<Trade>) {
-        if let Some(history) = self.minutes.get(&ticker) {
-            for (_, block) in history.range(from.floor_to(Timeframe::M1)..to) {
-                let lo = block.rows.partition_point(|row| row.time < from);
-                let hi = block.rows.partition_point(|row| row.time < to);
-                out.extend_from_slice(&block.rows[lo..hi]);
-            }
-        }
-    }
-
     fn sync_minute_bytes(&mut self, ticker: TickerInfo, minute: UnixMs, unused: bool) {
         let Some(block) = self
             .minutes
@@ -713,30 +703,23 @@ impl TickerStore {
         }
     }
 
-    pub(crate) fn retained_trades(&self, ticker: TickerInfo) -> impl Iterator<Item = &Trade> {
-        self.trades
-            .minutes
-            .get(&ticker)
-            .into_iter()
-            .flat_map(|history| history.values())
-            .flat_map(|minute| minute.rows.iter())
-    }
-
-    pub fn time_chart_trades(&self, ticker: TickerInfo) -> Vec<Trade> {
-        self.retained_trades(ticker).copied().collect()
-    }
-
-    pub fn time_chart_trades_in_range(
+    pub(crate) fn trades_in_range(
         &self,
         ticker: TickerInfo,
         from: UnixMs,
         to: UnixMs,
-    ) -> Vec<Trade> {
-        let mut trades = Vec::new();
-        if from < to {
-            self.trades.collect_range(ticker, from, to, &mut trades);
-        }
-        trades
+    ) -> impl Iterator<Item = &Trade> {
+        self.trades
+            .minutes
+            .get(&ticker)
+            .filter(|_| from < to)
+            .into_iter()
+            .flat_map(move |history| history.range(from.floor_to(Timeframe::M1)..to))
+            .flat_map(move |(_, block)| {
+                let lo = block.rows.partition_point(|row| row.time < from);
+                let hi = block.rows.partition_point(|row| row.time < to);
+                &block.rows[lo..hi]
+            })
     }
 
     pub fn insert_trade_history(

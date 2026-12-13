@@ -408,7 +408,9 @@ impl KlineData {
             }
             series.set_tick_size(self.tick_multiplier.multiply_with_min_tick_step(ticker));
             let update = match basis {
-                Basis::Time(_) => series.refresh_time(store, requirements.trades),
+                Basis::Time(_) => {
+                    series.refresh_time(store, ticker == self.base_ticker && requirements.trades)
+                }
                 Basis::Tick(_) => series.refresh_ticks(store),
             };
             if ticker == self.base_ticker {

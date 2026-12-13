@@ -127,11 +127,6 @@ impl BigTradesCache {
         &self.entries[start..end]
     }
 
-    pub(crate) fn fold(&mut self, trades: &[Trade], ticker_info: &TickerInfo, basis: Basis) {
-        let start = self.consumed.min(trades.len());
-        self.append(&trades[start..], ticker_info, basis);
-    }
-
     pub(crate) fn append(&mut self, trades: &[Trade], ticker_info: &TickerInfo, basis: Basis) {
         let start = self.consumed;
         let previous_len = self.entries.len();

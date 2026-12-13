@@ -259,9 +259,16 @@ impl Flowsurface {
                     exchange::Event::DepthReceived(stream, update_t, depth) => {
                         if let Some(subscription) =
                             data::store::DepthSubscription::from_stream(&stream)
+                            && self
+                                .ticker_store
+                                .insert_depth(subscription, depth, update_t)
+                                .is_some()
                         {
-                            self.ticker_store
-                                .insert_depth(subscription, depth, update_t);
+                            dashboard.sync_live_depth(
+                                &stream,
+                                self.ticker_store.depth_view(),
+                                main_window_id,
+                            );
                         }
                         return Task::none();
                     }
@@ -403,6 +410,9 @@ impl Flowsurface {
                 let layout_id = id.unwrap_or(active_layout_id);
 
                 if let dashboard::Message::DispatchFetches(demands) = msg {
+                    if layout_id != active_layout_id {
+                        return Task::none();
+                    }
                     return self
                         .fetch_coordinator
                         .dispatch(&self.data_sources, &self.ticker_store, demands)
@@ -418,11 +428,6 @@ impl Flowsurface {
                 ) else {
                     return Task::none();
                 };
-
-                if let Some(dashboard) = self.layout_manager.active_dashboard_mut() {
-                    self.fetch_coordinator
-                        .reconcile(&dashboard.active_fetch_keys(main_window.id));
-                }
 
                 let additional_task = match event {
                     Some(dashboard::Event::OpenUrlRequested(url)) => {
@@ -1001,9 +1006,11 @@ impl Flowsurface {
 
                 if window_id != main_window {
                     self.window_scale_factors.remove(window_id);
-                    self.active_dashboard_mut().popout.remove(&window_id);
+                    let dashboard = self.active_dashboard_mut();
+                    dashboard.popout.remove(&window_id);
+                    let refresh = dashboard.refresh_streams(main_window);
                     self.refresh_store_policy();
-                    return window::close(window_id);
+                    return window::close(window_id).chain(self.map_dashboard_task(refresh, None));
                 }
 
                 let dashboard = self.active_dashboard_mut();
@@ -1094,15 +1101,17 @@ impl Flowsurface {
 
     fn refresh_store_policy(&mut self) {
         let main_window = self.main_window.id;
-        let (tickers, trade_tickers) =
-            self.layout_manager
-                .active_dashboard_mut()
-                .map_or_else(Default::default, |dashboard| {
-                    (
-                        dashboard.active_tickers(main_window),
-                        dashboard.active_trade_tickers(main_window),
-                    )
-                });
+        let (tickers, trade_tickers, active_keys) = self
+            .layout_manager
+            .active_dashboard_mut()
+            .map_or_else(Default::default, |dashboard| {
+                (
+                    dashboard.active_tickers(main_window),
+                    dashboard.active_trade_tickers(main_window),
+                    dashboard.active_fetch_keys(main_window),
+                )
+            });
+        self.fetch_coordinator.reconcile(&active_keys);
         self.ticker_store.set_pinned(tickers);
         self.ticker_store.set_active_trade_streams(trade_tickers);
         self.refresh_trade_retention();
