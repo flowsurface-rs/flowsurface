@@ -11,7 +11,7 @@ use crate::chart::kline::studies::volume_profile::{
 };
 use crate::chart::kline::{LineStrokeStyle, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
-use crate::store::Candles;
+use crate::store::{CandleChange, Candles, TradeChange};
 use exchange::{
     Kline, TickerInfo, Timeframe, Trade, UnixMs,
     unit::{Price, PriceStep, qty::Qty},
@@ -103,6 +103,19 @@ impl RecurringProfileProjection {
             .entry(start)
             .or_insert_with(|| ProfileAccumulator::new(self.tick_size))
             .add_volume(price, buy_qty, sell_qty);
+    }
+
+    fn append(&mut self, trades: &[Trade]) {
+        let interval = self.interval;
+        for session in
+            trades.chunk_by(|a, b| a.time.floor_to(interval) == b.time.floor_to(interval))
+        {
+            let start = session[0].time.floor_to(interval);
+            for trade in session {
+                self.add_trade(trade);
+            }
+            self.poc_lines.process_profile(&mut self.profiles, start);
+        }
     }
 
     fn rebuild(&mut self, trades: &[Trade]) {
@@ -309,11 +322,28 @@ impl DoubleEndedIterator for KlineSeriesPoints<'_> {
 }
 impl ExactSizeIterator for KlineSeriesPoints<'_> {}
 
-#[derive(Default)]
-pub(super) struct TimeChanges {
-    pub candles: bool,
-    pub trades: bool,
-    pub reindexed: bool,
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum TradeUpdate {
+    #[default]
+    Unchanged,
+    Live,
+    Historical,
+    TickFrom(usize),
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct SeriesChanges {
+    pub candles: CandleChange,
+    pub trades: TradeUpdate,
+}
+
+impl SeriesChanges {
+    pub fn historical(self) -> bool {
+        matches!(
+            self.candles,
+            CandleChange::Corrected | CandleChange::Reindexed
+        ) || self.trades == TradeUpdate::Historical
+    }
 }
 
 struct TimeKlineSeries {
@@ -332,6 +362,39 @@ impl TimeKlineSeries {
             footprints: BTreeMap::new(),
             candles: None,
             applied_trade_revision: None,
+        }
+    }
+
+    fn append_footprints(
+        &mut self,
+        trades: &[Trade],
+        visible: &mut Option<VisibleTradeProfileCache>,
+    ) {
+        let Some(bars) = &self.candles else { return };
+        for batch in
+            trades.chunk_by(|a, b| a.time.floor_to(self.interval) == b.time.floor_to(self.interval))
+        {
+            let time = batch[0].time.floor_to(self.interval);
+            if bars
+                .get(bars.before(time))
+                .is_none_or(|bar| bar.time != time)
+            {
+                continue;
+            }
+            let fp = self.footprints.entry(time).or_default();
+            let mut cache = visible
+                .as_mut()
+                .filter(|c| (c.earliest..=c.latest).contains(&time));
+            if let Some(c) = &mut cache {
+                c.apply_footprint(fp, -1);
+            }
+            for trade in batch {
+                fp.add_trade_to_nearest_bin(trade, self.tick_size);
+            }
+            fp.calculate_poc();
+            if let Some(c) = cache {
+                c.apply_footprint(fp, 1);
+            }
         }
     }
 
@@ -934,30 +997,39 @@ impl KlineSeries {
         (visual_index < self.point_count()).then_some(visual_index)
     }
 
-    pub(super) fn refresh_time(&mut self, store: &TickerStore, enabled: bool) -> TimeChanges {
+    pub(super) fn refresh_time(&mut self, store: &TickerStore, enabled: bool) -> SeriesChanges {
         let KlinePlotData::TimeBased(series) = &mut self.data else {
-            return TimeChanges::default();
+            return SeriesChanges::default();
         };
         let ticker = self.ticker_info;
         let interval = series.interval;
         let current = store.candles(ticker, interval);
-        let changed = series.candles.as_ref().map(|c| (c.generation, c.revision))
-            != current.as_ref().map(|c| (c.generation, c.revision));
+        let candles = Candles::change(current.as_ref(), series.candles.as_ref());
         let revision = enabled.then(|| store.trade_revision(ticker));
-        let trades_changed = revision != series.applied_trade_revision;
-        if !changed && !trades_changed {
-            return TimeChanges::default();
+        let delta = if revision == series.applied_trade_revision {
+            TradeChange::Unchanged
+        } else if enabled {
+            store.trade_change(ticker, series.applied_trade_revision)
+        } else {
+            TradeChange::Rebuild
+        };
+        if candles == CandleChange::Unchanged && matches!(delta, TradeChange::Unchanged) {
+            return SeriesChanges::default();
         }
-
-        let aligned = series
-            .candles
-            .as_ref()
-            .is_none_or(|old| current.as_ref().is_some_and(|c| c.aligned_with(old)));
-        let rebucket = !aligned
-            || series.candles.as_ref().map(Candles::len) != current.as_ref().map(Candles::len);
+        let old = series.candles.as_ref().map(|c| c.latest);
+        let start = series.candles.as_ref().map_or(0, |c| c.len() - 1);
+        let narrowed = old
+            .zip(current.as_ref().and_then(|bars| bars.get(start)))
+            .is_some_and(|(a, b)| b.low > a.low || b.high < a.high);
+        let late = matches!(&delta, TradeChange::Appended(rows)
+            if rows.first().zip(old).is_some_and(|(trade, bar)| trade.time < bar.time));
+        let corrected_and_extended = candles == CandleChange::Corrected
+            && current.as_ref().is_some_and(|bars| bars.len() > start + 1);
+        let rebuild = matches!(delta, TradeChange::Rebuild)
+            || late
+            || (enabled && (candles == CandleChange::Reindexed || corrected_and_extended));
         series.candles = current;
-
-        let rebuild = trades_changed || (enabled && rebucket);
+        series.applied_trade_revision = revision;
         if rebuild {
             let trades = if !enabled {
                 Vec::new()
@@ -973,21 +1045,50 @@ impl KlineSeries {
                 store.time_chart_trades(ticker)
             };
             series.rebuild_footprints(&trades);
-            series.applied_trade_revision = revision;
+
             self.trade_sequence_id = uuid::Uuid::new_v4();
             self.visible_profile_cache = None;
             self.rebuild_trade_study_caches(&trades, ticker, interval);
+        } else if enabled {
+            let appended = match &delta {
+                TradeChange::Appended(rows) => rows.as_slice(),
+                _ => &[],
+            };
+            if let CandleChange::Appended(_) = candles {
+                let bars = series.candles.as_ref().unwrap();
+                let from = bars.get(start + 1).unwrap().time;
+                let to = bars.latest.time.offset_by_timeframe(interval, 1);
+                let split = appended.partition_point(|trade| trade.time < from);
+                let new_bars = store.time_chart_trades_in_range(ticker, from, to);
+                series.append_footprints(&appended[..split], &mut self.visible_profile_cache);
+                series.append_footprints(&new_bars, &mut self.visible_profile_cache);
+            } else {
+                series.append_footprints(appended, &mut self.visible_profile_cache);
+            }
+            for cache in self.recurring_profile_caches.values_mut() {
+                cache.append(appended);
+            }
+            if let Some(cache) = &mut self.big_trades_cache {
+                cache.append(appended, &ticker, Basis::Time(interval));
+            }
         }
 
-        if enabled {
-            self.rebuild_footprint_pocs();
-        } else {
+        if !enabled {
             self.naked_pocs.clear();
+        } else if rebuild || narrowed || candles == CandleChange::Corrected {
+            self.rebuild_footprint_pocs();
+        } else if candles != CandleChange::Unchanged {
+            self.update_footprint_pocs(start..self.point_count());
         }
-        TimeChanges {
-            candles: changed,
-            trades: rebuild,
-            reindexed: !aligned,
+        SeriesChanges {
+            candles,
+            trades: if rebuild {
+                TradeUpdate::Historical
+            } else if matches!(delta, TradeChange::Appended(_)) {
+                TradeUpdate::Live
+            } else {
+                TradeUpdate::Unchanged
+            },
         }
     }
 
@@ -1000,20 +1101,30 @@ impl KlineSeries {
             return None;
         }
 
-        // Tick drawing anchors survive exactly when the old log is a prefix.
-        let mut rows = store.retained_trades(self.ticker_info);
         let old_len = tick.trade_log.len();
-        let append = tick.trade_log.iter().all(|old| {
-            rows.next().is_some_and(|new| {
-                old.time == new.time
-                    && old.price == new.price
-                    && old.qty == new.qty
-                    && old.is_sell == new.is_sell
-            })
-        });
-
+        let append = match store.trade_change(self.ticker_info, tick.applied_trade_revision) {
+            TradeChange::Unchanged => return None,
+            TradeChange::Appended(rows) => {
+                tick.trade_log.extend(rows);
+                true
+            }
+            TradeChange::Rebuild => {
+                let mut rows = store.retained_trades(self.ticker_info);
+                let prefix = tick.trade_log.iter().all(|old| {
+                    rows.next().is_some_and(|new| {
+                        old.time == new.time
+                            && old.price == new.price
+                            && old.qty == new.qty
+                            && old.is_sell == new.is_sell
+                    })
+                });
+                if prefix {
+                    tick.trade_log.extend(rows.copied());
+                }
+                prefix
+            }
+        };
         let start = if append {
-            tick.trade_log.extend(rows.copied());
             tick.aggr
                 .insert_trades(&tick.trade_log[old_len..])
                 .unwrap_or(tick.aggr.datapoints.len())
@@ -1033,7 +1144,11 @@ impl KlineSeries {
         tick.applied_trade_revision = Some(revision);
 
         for cache in self.recurring_profile_caches.values_mut() {
-            cache.rebuild(&tick.trade_log);
+            if append {
+                cache.append(&tick.trade_log[old_len..]);
+            } else {
+                cache.rebuild(&tick.trade_log);
+            }
         }
         self.visible_profile_cache = None;
         self.fold_big_trades_cache();

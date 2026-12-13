@@ -787,9 +787,13 @@ impl IndicatorState {
             );
         }
         let reason = IndicatorRebuildReason::HistoricalDataChanged;
-        if changes.base_candles || changes.tick_start.is_some() {
+        use data::store::CandleChange;
+        if matches!(
+            changes.base.candles,
+            CandleChange::Corrected | CandleChange::Reindexed
+        ) {
             self.mark_rebuild_pending(reason);
-        } else if changes.base_trades {
+        } else if changes.base.trades == data::chart::kline::series::TradeUpdate::Historical {
             let roots = self
                 .selected_indicators()
                 .into_iter()
@@ -797,14 +801,14 @@ impl IndicatorState {
                 .collect::<Vec<_>>();
             self.mark_with_dependents(data, &roots, reason);
         }
-        let frames = data.advance_indicators(
-            changes.committed_from,
-            basis,
-            &self.incremental_ids(),
-            trades,
-        );
+        let committed_from = match changes.base.candles {
+            CandleChange::Appended(start) => Some(start),
+            _ => None,
+        };
+        let frames =
+            data.advance_indicators(committed_from, basis, &self.incremental_ids(), trades);
         self.input_coverage.update_frames(&frames);
-        self.preview_dirty = changes.committed_from.is_none();
+        self.preview_dirty = committed_from.is_none();
     }
 
     pub(super) fn mark_with_dependents(

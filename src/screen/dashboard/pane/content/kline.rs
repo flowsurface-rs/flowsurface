@@ -693,16 +693,19 @@ impl KlineChart {
         let studies_changed =
             self.studies
                 .reconcile_kline_profiles(self.basis, &self.data, ticker_store);
+        use data::chart::kline::series::{SeriesChanges, TradeUpdate};
         let invalidate_now = mode != Refresh::Market
-            || changes.base_candles
-            || changes.base_trades
-            || changes.comparisons
-            || changes.oi
-            || studies_changed;
-        if !invalidate_now && changes.tick_start.is_none() {
+            || changes.base.historical()
+            || changes.comparisons.historical()
+            || changes.oi;
+        if !invalidate_now
+            && !studies_changed
+            && changes.base == SeriesChanges::default()
+            && changes.comparisons == SeriesChanges::default()
+        {
             return;
         }
-        if let Some(start) = changes.tick_start
+        if let TradeUpdate::TickFrom(start) = changes.base.trades
             && let Some(series) = self.data.base_series()
         {
             self.studies
@@ -710,9 +713,8 @@ impl KlineChart {
         }
         self.indicators
             .refresh_inputs(&mut self.data, self.basis, requirements.trades, changes);
-        self.refresh_indicator_presentation();
         if invalidate_now {
-            self.render_invalidation.invalidate();
+            self.prepare_market_redraw();
         } else {
             self.render_invalidation.request_data_redraw();
         }
@@ -731,16 +733,11 @@ impl KlineChart {
             .studies
             .rebuild(self.basis, &self.data, UnixMs::now(), ticker_store)
         {
-            self.render_invalidation.invalidate();
+            self.render_invalidation.request_data_redraw();
         }
-
-        let action = self
-            .request_fetch_action(ticker_store)
-            .map(ChartAction::RequestFetch);
-        self.preview_clean_indicators();
         self.redraw_data_if_due(ts);
-        self.prepare_visible_trade_profile();
-        action
+        self.request_fetch_action(ticker_store)
+            .map(ChartAction::RequestFetch)
     }
 
     pub fn rebuild_indicators(
@@ -1012,16 +1009,13 @@ impl KlineChart {
             .history_requirement(active_indicators, self.basis, reference_time)
     }
 
-    fn preview_clean_indicators(&mut self) -> bool {
-        let trade_data_enabled = self.trade_data_enabled();
-        let changed = self
-            .indicators
-            .preview_clean(&mut self.data, self.basis, trade_data_enabled);
-        if changed {
-            self.refresh_indicator_presentation();
-            self.render_invalidation.invalidate();
-        }
-        changed
+    fn prepare_market_redraw(&mut self) {
+        self.render_invalidation.invalidate_data();
+        let enabled = self.trade_data_enabled();
+        self.indicators
+            .preview_clean(&mut self.data, self.basis, enabled);
+        self.refresh_indicator_presentation();
+        self.prepare_visible_trade_profile();
     }
 
     fn reconcile_indicator_layout(&mut self, rebuild_all: bool, ticker_store: &data::TickerStore) {
@@ -1145,10 +1139,8 @@ impl KlineChart {
     }
 
     fn redraw_data_if_due(&mut self, now: Instant) {
-        let revision = self.render_invalidation.revision();
-        self.render_invalidation.flush_data_redraw_if_due(now);
-        if self.render_invalidation.revision() != revision {
-            self.prepare_visible_trade_profile();
+        if self.render_invalidation.data_redraw_due(now) {
+            self.prepare_market_redraw();
         }
     }
 
@@ -2157,7 +2149,7 @@ impl From<KlineWidgetEvent> for Message {
 
 struct RenderInvalidation {
     revision: u64,
-    last_invalidated_at: Instant,
+    last_data_redraw_at: Instant,
     data_redraw_pending: bool,
 }
 
@@ -2165,7 +2157,7 @@ impl RenderInvalidation {
     fn new() -> Self {
         Self {
             revision: 0,
-            last_invalidated_at: Instant::now(),
+            last_data_redraw_at: Instant::now(),
             data_redraw_pending: false,
         }
     }
@@ -2176,21 +2168,22 @@ impl RenderInvalidation {
 
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        self.last_invalidated_at = Instant::now();
-        self.data_redraw_pending = false;
     }
 
     fn request_data_redraw(&mut self) {
         self.data_redraw_pending = true;
     }
 
-    fn flush_data_redraw_if_due(&mut self, now: Instant) {
-        if self.data_redraw_pending
-            && now.saturating_duration_since(self.last_invalidated_at)
+    fn data_redraw_due(&self, now: Instant) -> bool {
+        self.data_redraw_pending
+            && now.saturating_duration_since(self.last_data_redraw_at)
                 >= MIN_FULL_CACHE_REFRESH_INTERVAL
-        {
-            self.invalidate();
-        }
+    }
+
+    fn invalidate_data(&mut self) {
+        self.last_data_redraw_at = Instant::now();
+        self.data_redraw_pending = false;
+        self.invalidate();
     }
 }
 

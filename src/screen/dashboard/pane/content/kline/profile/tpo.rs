@@ -31,7 +31,7 @@ fn build_compatible(previous: &TpoBuildKey, next: &TpoBuildKey) -> bool {
 fn identity_forces_full(previous: &TpoSourceIdentity, next: &TpoSourceIdentity) -> bool {
     match (previous, next) {
         (TpoSourceIdentity::Kline(_), TpoSourceIdentity::Kline(_)) => false,
-        (TpoSourceIdentity::Trades(previous), TpoSourceIdentity::Trades(next)) => previous != next,
+        (TpoSourceIdentity::Trades(_), TpoSourceIdentity::Trades(_)) => false,
         (
             TpoSourceIdentity::Tick {
                 sequence_id: previous_id,
@@ -186,6 +186,7 @@ impl TpoState {
 
     pub(super) fn rebuild_trades(
         &mut self,
+        store: Option<&data::TickerStore>,
         study: Option<KlineStudy>,
         trades: &[Trade],
         trade_sequence_id: Option<uuid::Uuid>,
@@ -231,11 +232,30 @@ impl TpoState {
             self.trade_cache = None;
         }
         self.trade_cache_sequence_id = trade_sequence_id;
-        let cache_synced = self
-            .trade_cache
-            .as_mut()
-            .is_some_and(|cache| cache.sync(trades));
+        let cache_synced = if let Some(store) = store {
+            let previous = self.build_key.as_ref().and_then(|key| match key.identity {
+                TpoSourceIdentity::Trades(rev) if key.ticker == ticker => Some(rev),
+                _ => None,
+            });
+            match store.trade_change(ticker, previous) {
+                data::store::TradeChange::Rebuild => false,
+                data::store::TradeChange::Unchanged => self.trade_cache.is_some(),
+                data::store::TradeChange::Appended(rows) => {
+                    self.mark_live_trades_dirty(&rows);
+                    self.trade_cache.as_mut().is_some_and(|cache| {
+                        cache.append(&rows);
+                        true
+                    })
+                }
+            }
+        } else {
+            self.trade_cache
+                .as_mut()
+                .is_some_and(|cache| cache.sync(trades))
+        };
         if !cache_synced {
+            let retained = store.map(|s| s.time_chart_trades(ticker));
+            let trades = retained.as_deref().unwrap_or(trades);
             let cache = match TradeTpoCache::new(trades, settings, self.edits.clone()) {
                 Ok(cache) => cache,
                 Err(error) => return self.apply_result(key, Err(error), now),
@@ -270,11 +290,6 @@ impl TpoState {
 
     fn prepare_rebuild(&mut self, key: &TpoBuildKey, now: UnixMs) -> bool {
         self.mark_active_profile_dirty(now, key.source_timeframe);
-        // Build compatibility decides the rebuild scope; the source
-        // identity is publication state. A new candle revision alone
-        // keeps a proved dirty-session rebuild incremental, while a
-        // changed time-chart trade revision stays a full rebuild and an
-        // appended tick log keeps its sequence identity.
         let changed = match self.build_key.as_ref() {
             None => true,
             Some(previous) => {

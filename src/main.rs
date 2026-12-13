@@ -43,6 +43,7 @@ use iced::{
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn main() {
     logger::install_panic_hook();
@@ -95,6 +96,7 @@ struct Flowsurface {
     data_sources: Arc<DataSources>,
     ticker_store: data::TickerStore,
     fetch_coordinator: connector::fetcher::FetchCoordinator,
+    last_trade_maintenance: Option<Instant>,
     audio_stream: AudioStream,
     settings: modal::settings::Settings,
     theme: ThemeState,
@@ -113,7 +115,7 @@ enum Message {
         layout_id: Option<uuid::Uuid>,
         event: dashboard::Message,
     },
-    Tick(std::time::Instant),
+    Tick(Instant),
     WindowEvent(window::Event),
     ExitRequested(HashMap<window::Id, WindowSpec>),
     SaveStateRequested(HashMap<window::Id, WindowSpec>),
@@ -175,6 +177,7 @@ impl Flowsurface {
             data_sources,
             ticker_store: data::TickerStore::default(),
             fetch_coordinator: connector::fetcher::FetchCoordinator::default(),
+            last_trade_maintenance: None,
             settings,
             theme: ThemeState::new(saved_state.theme),
             notifications: Notifications::new(),
@@ -322,7 +325,6 @@ impl Flowsurface {
                     return Task::none();
                 }
 
-                let mut refresh_budget = false;
                 let mut keep = None;
                 match event {
                     connector::fetcher::FetchEvent::TradeBatch {
@@ -335,7 +337,7 @@ impl Flowsurface {
                         self.refresh_trade_retention();
                         self.ticker_store
                             .insert_trade_history(ticker, from, to, batch);
-                        refresh_budget = true;
+                        self.ticker_store.enforce_budget(None);
                     }
                     connector::fetcher::FetchEvent::OpenInterest {
                         ticker,
@@ -353,7 +355,6 @@ impl Flowsurface {
                             self.ticker_store
                                 .missing_oi_ranges(ticker, timeframe, from, to),
                         );
-                        refresh_budget = true;
                     }
                     connector::fetcher::FetchEvent::KlineBatch {
                         ticker,
@@ -380,7 +381,7 @@ impl Flowsurface {
                     }
                     _ => {}
                 }
-                if refresh_budget || keep.is_some() {
+                if keep.is_some() {
                     self.refresh_trade_retention();
                     self.ticker_store.enforce_budget(keep);
                 }
@@ -401,23 +402,7 @@ impl Flowsurface {
                     },
                 );
 
-                if self.refresh_trade_retention() {
-                    self.ticker_store.enforce_budget(None);
-                }
-                let gaps =
-                    self.layout_manager
-                        .active_dashboard_mut()
-                        .map_or_else(Vec::new, |dashboard| {
-                            dashboard.trade_fetch_demands(
-                                &self.ticker_store,
-                                main_window_id,
-                                connector::fetcher::is_trade_fetch_enabled(),
-                            )
-                        });
-                let trades = self
-                    .fetch_coordinator
-                    .dispatch_trade_interests(&self.data_sources, &self.ticker_store, gaps)
-                    .map(Message::FetchEvent);
+                let trades = self.maintain_trades(now);
                 return Task::batch([trades, self.map_dashboard_task(task, None)]);
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
@@ -1089,6 +1074,34 @@ impl Flowsurface {
                 window::collect_window_specs(active_windows, Message::ExitRequested)
             }
         }
+    }
+
+    fn maintain_trades(&mut self, now: Instant) -> Task<Message> {
+        const INTERVAL: Duration = Duration::from_millis(250);
+        if self
+            .last_trade_maintenance
+            .is_some_and(|last| now.saturating_duration_since(last) < INTERVAL)
+        {
+            return Task::none();
+        }
+        self.last_trade_maintenance = Some(now);
+
+        if self.refresh_trade_retention() {
+            self.ticker_store.enforce_budget(None);
+        }
+        let gaps = self
+            .layout_manager
+            .active_dashboard_mut()
+            .map_or_else(Vec::new, |dashboard| {
+                dashboard.trade_fetch_demands(
+                    &self.ticker_store,
+                    self.main_window.id,
+                    connector::fetcher::is_trade_fetch_enabled(),
+                )
+            });
+        self.fetch_coordinator
+            .dispatch_trade_interests(&self.data_sources, &self.ticker_store, gaps)
+            .map(Message::FetchEvent)
     }
 
     fn refresh_trade_retention(&mut self) -> bool {

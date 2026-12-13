@@ -149,15 +149,7 @@ impl StudyState {
             }
             StudyDataSource::Trades => {
                 let series = data.base_series();
-                let shared;
-                let trades = if basis.is_time() {
-                    shared = ticker_store.time_chart_trades(data.base_ticker());
-                    &shared
-                } else {
-                    series
-                        .map(|series| series.tick_trade_log())
-                        .unwrap_or_default()
-                };
+                let trades = series.map(|s| s.tick_trade_log()).unwrap_or_default();
                 let trade_sequence_id = series.map(|series| series.trade_sequence_id());
                 let (trade_revision, tick_identity) = self.tpo_source_inputs(basis, data);
 
@@ -170,6 +162,7 @@ impl StudyState {
                 };
 
                 self.profiles.rebuild_tpo_from_trades(
+                    basis.is_time().then_some(ticker_store),
                     Some(study),
                     trades,
                     trade_sequence_id,

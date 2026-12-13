@@ -44,7 +44,26 @@ struct StoredDepth {
 
 /// Identity of the retained rows for one ticker.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TradeRevision(u64);
+pub struct TradeRevision {
+    generation: u64,
+    tail: Option<(UnixMs, usize)>,
+}
+
+pub enum TradeChange {
+    Unchanged,
+    Appended(Vec<Trade>),
+    Rebuild,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum CandleChange {
+    #[default]
+    Unchanged,
+    Open,
+    Appended(usize),
+    Corrected,
+    Reindexed,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StoredKline {
@@ -235,13 +254,27 @@ impl StoredTrades {
         self.changes.get(&ticker).copied().unwrap_or_default()
     }
 
-    fn record_change(&mut self, ticker: TickerInfo, changed: bool) {
-        if !changed {
-            return;
-        }
+    fn reset_revision(&mut self, ticker: TickerInfo) {
         self.next_revision += 1;
-        self.changes
-            .insert(ticker, TradeRevision(self.next_revision));
+        let tail = self
+            .minutes
+            .get(&ticker)
+            .and_then(|minutes| minutes.values().rev().find_map(|m| m.rows.last_key_value()))
+            .map(|(&t, g)| (t, g.len()));
+        self.changes.insert(
+            ticker,
+            TradeRevision {
+                generation: self.next_revision,
+                tail,
+            },
+        );
+    }
+
+    fn confirmed(&self, ticker: TickerInfo, time: UnixMs) -> bool {
+        let spans = self.attempted_spans(ticker, time.floor_to(Timeframe::M1));
+        spans
+            .get(spans.partition_point(|&(_, end)| end <= time))
+            .is_some_and(|&(start, _)| start <= time)
     }
 
     fn bytes(&self) -> usize {
@@ -298,9 +331,13 @@ impl StoredTrades {
     }
 
     fn append_trades(&mut self, ticker: TickerInfo, trades: impl IntoIterator<Item = Trade>) {
-        let mut appended_any = false;
+        let mut revision = self.revision(ticker);
+        let mut reset = false;
         for trade in trades {
-            appended_any = true;
+            if self.confirmed(ticker, trade.time) {
+                continue;
+            }
+            reset |= revision.tail.is_some_and(|(t, _)| trade.time < t);
             let minute = trade.time.floor_to(Timeframe::M1);
             let unused = !self.is_protected(ticker, minute);
             let block = self.minute_mut(ticker, minute, unused);
@@ -313,6 +350,7 @@ impl StoredTrades {
                 })
                 .or_default();
             group.push(trade);
+            revision.tail = Some((trade.time, group.len()));
 
             let added_bytes = trade_group_bytes(group) - bytes_before;
             block.bytes += added_bytes;
@@ -321,35 +359,68 @@ impl StoredTrades {
                 self.unused_bytes += added_bytes;
             }
         }
-        self.record_change(ticker, appended_any);
+        if reset {
+            self.reset_revision(ticker);
+        } else {
+            self.changes.insert(ticker, revision);
+        }
     }
 
     fn insert_history(&mut self, ticker: TickerInfo, from: UnixMs, to: UnixMs, rows: Vec<Trade>) {
-        let accepted: Vec<_> = rows
-            .into_iter()
-            .filter(|trade| {
-                from <= trade.time && trade.time < to && {
-                    let minute = trade.time.floor_to(Timeframe::M1);
-                    if !self.admits_minute(ticker, minute) {
-                        return false;
-                    }
-                    let attempted = self.attempted_spans(ticker, minute);
-                    let index = attempted.partition_point(|&(_, stop)| stop <= trade.time);
-                    attempted
-                        .get(index)
-                        .is_none_or(|&(start, _)| trade.time < start)
-                }
-            })
-            .collect();
-
-        self.append_trades(ticker, accepted);
-
+        let mut incoming = BTreeMap::<UnixMs, Vec<Trade>>::new();
+        for row in rows {
+            if (from..to).contains(&row.time) {
+                incoming.entry(row.time).or_default().push(row);
+            }
+        }
+        let mut revision = self.revision(ticker);
+        let mut reset = false;
         let mut cursor = from;
         while cursor < to {
             let minute = cursor.floor_to(Timeframe::M1);
             let end = minute.saturating_add(60_000).min(to);
+            let mut groups = incoming.split_off(&end);
+            std::mem::swap(&mut groups, &mut incoming);
             if self.admits_minute(ticker, minute) {
                 let unused = !self.is_protected(ticker, minute);
+                if let Some(block) = self.minutes.get(&ticker).and_then(|m| m.get(&minute)) {
+                    for (&time, _) in block.rows.range(cursor..end) {
+                        groups.entry(time).or_default();
+                    }
+                }
+                for (time, group) in groups {
+                    if self.confirmed(ticker, time) {
+                        continue;
+                    }
+                    let block = self.minute_mut(ticker, minute, unused);
+                    if block.rows.get(&time).is_some_and(|old| {
+                        old.len() == group.len()
+                            && old.iter().zip(&group).all(|(a, b)| {
+                                a.price == b.price && a.qty == b.qty && a.is_sell == b.is_sell
+                            })
+                    }) {
+                        continue;
+                    }
+                    reset |= revision.tail.is_some_and(|(last, _)| time <= last);
+                    revision.tail = Some((time, group.len()));
+                    let removed = block
+                        .rows
+                        .remove(&time)
+                        .as_ref()
+                        .map_or(0, trade_group_bytes);
+                    let added = if group.is_empty() {
+                        0
+                    } else {
+                        let size = trade_group_bytes(&group);
+                        block.rows.insert(time, group);
+                        size
+                    };
+                    block.bytes = block.bytes - removed + added;
+                    self.bytes = self.bytes - removed + added;
+                    if unused {
+                        self.unused_bytes = self.unused_bytes - removed + added;
+                    }
+                }
                 let block = self.minute_mut(ticker, minute, unused);
                 let attempted = &mut block.attempted;
                 if !attempted
@@ -378,6 +449,11 @@ impl StoredTrades {
                 }
             }
             cursor = end;
+        }
+        if reset {
+            self.reset_revision(ticker);
+        } else {
+            self.changes.insert(ticker, revision);
         }
     }
 
@@ -413,7 +489,7 @@ impl StoredTrades {
             self.unused_bytes -= removed.bytes;
         }
         for ticker in changed {
-            self.record_change(ticker, true);
+            self.reset_revision(ticker);
         }
     }
 }
@@ -482,6 +558,7 @@ impl TickerStore {
             latest,
             generation: series.generation,
             revision: series.rev,
+            historical: series.historical,
         })
     }
 
@@ -626,6 +703,30 @@ impl TickerStore {
             self.oi_seq = self.oi_seq.wrapping_add(1).max(1);
             oi.rev = self.oi_seq;
         }
+    }
+
+    pub fn trade_change(&self, ticker: TickerInfo, previous: Option<TradeRevision>) -> TradeChange {
+        let current = self.trade_revision(ticker);
+        let Some(old) = previous.filter(|old| old.generation == current.generation) else {
+            return TradeChange::Rebuild;
+        };
+        if old == current {
+            return TradeChange::Unchanged;
+        }
+        let (from, offset) = old.tail.unwrap_or((UnixMs::new(0), 0));
+        let mut rows = Vec::new();
+        if let Some(minutes) = self.trades.minutes.get(&ticker) {
+            for (_, minute) in minutes.range(from.floor_to(Timeframe::M1)..) {
+                for (&time, group) in minute.rows.range(from..) {
+                    rows.extend_from_slice(if time == from {
+                        &group[offset..]
+                    } else {
+                        group
+                    });
+                }
+            }
+        }
+        TradeChange::Appended(rows)
     }
 
     pub fn trade_revision(&self, ticker: TickerInfo) -> TradeRevision {
@@ -1100,10 +1201,39 @@ impl CoveredRanges {
 pub struct Candles {
     pub generation: u64,
     pub revision: u64,
+    historical: u64,
     history: Arc<[Kline]>,
     pub latest: Kline,
 }
 impl Candles {
+    pub fn change(current: Option<&Self>, previous: Option<&Self>) -> CandleChange {
+        use CandleChange::*;
+        let (Some(new), Some(old)) = (current, previous) else {
+            return if current.is_none() && previous.is_none() {
+                Unchanged
+            } else {
+                Reindexed
+            };
+        };
+        if new.generation != old.generation {
+            return Reindexed;
+        }
+        if new.revision == old.revision {
+            return Unchanged;
+        }
+        if Arc::ptr_eq(&new.history, &old.history) {
+            return Open;
+        }
+        if new.historical > old.revision {
+            return if new.aligned_with(old) {
+                Corrected
+            } else {
+                Reindexed
+            };
+        }
+        Appended(old.history.len())
+    }
+
     pub fn range(&self, from: UnixMs, to: UnixMs) -> impl Iterator<Item = Kline> + '_ {
         (self.before(from)..self.before(to)).filter_map(|index| self.get(index).copied())
     }
@@ -1154,6 +1284,7 @@ struct DirectKlineSeries {
     bars: BTreeMap<UnixMs, StoredKline>,
     history: std::sync::OnceLock<Arc<[Kline]>>,
     generation: u64,
+    historical: u64,
     rev: u64,
 }
 
@@ -1163,6 +1294,7 @@ impl DirectKlineSeries {
             bars: BTreeMap::new(),
             history: Default::default(),
             generation,
+            historical: 0,
             rev: 0,
         }
     }
@@ -1219,6 +1351,9 @@ impl DirectKlineSeries {
             self.history.take();
         }
         self.rev = self.rev.wrapping_add(1);
+        if self.bars.keys().next_back() != Some(&kline.time) {
+            self.historical = self.rev;
+        }
         true
     }
 }

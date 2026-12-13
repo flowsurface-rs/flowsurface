@@ -1,11 +1,12 @@
 use super::indicators::{IndicatorHost, IndicatorInputCoverage};
-use super::series::KlineSeries;
+use super::series::{KlineSeries, SeriesChanges, TradeUpdate};
 use super::{
     IndicatorInstanceId, IndicatorInstanceStore, KlineStudy, LineStrokeStyle, MIN_LINE_WIDTH,
     SeriesColor, StudyDataSource, ThemeAccent,
 };
 use crate::TickerStore;
 use crate::chart::Basis;
+use crate::store::CandleChange;
 use exchange::{TickMultiplier, TickerInfo, Timeframe, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
@@ -13,12 +14,9 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct ChartChanges {
-    pub base_candles: bool,
-    pub base_trades: bool,
-    pub comparisons: bool,
+    pub base: SeriesChanges,
+    pub comparisons: SeriesChanges,
     pub oi: bool,
-    pub tick_start: Option<usize>,
-    pub committed_from: Option<usize>,
 }
 
 /// Worker results remain usable while the captured committed frames are a prefix of the current input.
@@ -410,32 +408,30 @@ impl KlineData {
             }
             series.set_tick_size(self.tick_multiplier.multiply_with_min_tick_step(ticker));
             let count = series.point_count();
-            let aligned = match basis {
-                Basis::Time(_) => {
-                    let update = series.refresh_time(store, requirements.trades);
-                    if ticker == self.base_ticker {
-                        changes.base_candles = update.candles;
-                        changes.base_trades = update.trades;
-                    } else {
-                        changes.comparisons |= update.candles || update.trades;
-                    }
-                    !update.reindexed
-                }
+            let update = match basis {
+                Basis::Time(_) => series.refresh_time(store, requirements.trades),
                 Basis::Tick(_) => {
                     let Some(start) = series.refresh_ticks(store) else {
                         continue;
                     };
-                    if ticker == self.base_ticker {
-                        changes.tick_start = Some(start);
+                    let candles = if start == 0 {
+                        CandleChange::Reindexed
+                    } else if series.point_count() > count {
+                        CandleChange::Appended(count.saturating_sub(1))
+                    } else {
+                        CandleChange::Open
+                    };
+                    SeriesChanges {
+                        candles,
+                        trades: TradeUpdate::TickFrom(start),
                     }
-                    start > 0 || count == 0
                 }
             };
             if ticker == self.base_ticker {
-                clear |= !aligned;
-                if aligned && count > 0 && series.point_count() > count {
-                    changes.committed_from = Some(count - 1);
-                }
+                clear |= update.candles == CandleChange::Reindexed;
+                changes.base = update;
+            } else if !changes.comparisons.historical() && update != SeriesChanges::default() {
+                changes.comparisons = update;
             }
         }
         if clear {

@@ -514,7 +514,10 @@ impl TradeTpoCache {
         if trades.len() < self.trade_count {
             return false;
         }
-        let new_trades = &trades[self.trade_count..];
+        self.append(&trades[self.trade_count..]);
+        true
+    }
+    pub fn append(&mut self, new_trades: &[Trade]) {
         if let Some((first, last)) = new_trades.iter().map(|trade| trade.time).fold(
             None,
             |range: Option<(UnixMs, UnixMs)>, time| {
@@ -534,8 +537,7 @@ impl TradeTpoCache {
                 .1
                 .add_trade(trade, self.letter_period);
         }
-        self.trade_count = trades.len();
-        true
+        self.trade_count += new_trades.len();
     }
 
     pub fn build_profile(

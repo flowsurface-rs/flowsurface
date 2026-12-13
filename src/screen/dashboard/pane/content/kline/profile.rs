@@ -348,6 +348,7 @@ impl ProfileState {
 
     pub(super) fn rebuild_tpo_from_trades(
         &mut self,
+        store: Option<&data::TickerStore>,
         study: Option<KlineStudy>,
         trades: &[Trade],
         trade_sequence_id: Option<uuid::Uuid>,
@@ -360,6 +361,7 @@ impl ProfileState {
     ) -> bool {
         let identity = Self::trade_identity(trade_revision, tick_identity);
         self.tpo.rebuild_trades(
+            store,
             study,
             trades,
             trade_sequence_id,
