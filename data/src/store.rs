@@ -4,14 +4,14 @@ mod tick_cursor;
 mod trades;
 
 pub use depth::{DepthSubscription, DepthView};
-pub use klines::{CandleChange, CandleSource, Candles, StoredKline};
+pub use klines::{CandleChange, Candles};
 pub use tick_cursor::{TickSessionChange, TickSessionCursor, TradeAnchor};
 pub use trades::{TradeChange, TradeInterest, TradeRevision};
 
 use depth::StoredDepth;
 use exchange::{PushFrequency, TickerInfo, Timeframe, adapter::StreamTicksize};
-use klines::DirectKlineSeries;
 pub(crate) use klines::DirectOiSeries;
+use klines::{DirectKlineSeries, StoredKline};
 use rustc_hash::{FxHashMap, FxHashSet};
 use trades::{MAX_UNUSED_TRADE_BYTES, StoredTrades};
 
@@ -22,11 +22,11 @@ const EMERGENCY_UNUSED_HEADROOM: usize = 16 << 20;
 pub struct TickerStore {
     entries: FxHashMap<TickerInfo, TickerEntry>,
     pinned: FxHashSet<TickerInfo>,
-    active_higher_tfs: FxHashMap<TickerInfo, FxHashSet<Timeframe>>,
     active_trade_streams: FxHashSet<TickerInfo>,
     access_seq: u64,
     depth_seq: u64,
     oi_seq: u64,
+    kline_rev: u64,
     next_series_generation: u64,
     trades: StoredTrades,
 }
@@ -47,34 +47,14 @@ impl TickerStore {
         self.next_series_generation
     }
 
+    fn next_kline_rev(&mut self) -> u64 {
+        self.kline_rev = self.kline_rev.wrapping_add(1).max(1);
+        self.kline_rev
+    }
+
     pub fn set_pinned(&mut self, tickers: impl IntoIterator<Item = TickerInfo>) {
         self.pinned.clear();
         self.pinned.extend(tickers);
-    }
-
-    pub fn set_active_higher_timeframes(
-        &mut self,
-        higher_tfs: FxHashMap<TickerInfo, FxHashSet<Timeframe>>,
-    ) -> Vec<TickerInfo> {
-        let mut newly_activated = Vec::new();
-        for (&ticker, tfs) in &higher_tfs {
-            let prev = self.active_higher_tfs.get(&ticker);
-            if tfs
-                .iter()
-                .any(|tf| prev.is_none_or(|existing| !existing.contains(tf)))
-            {
-                newly_activated.push(ticker);
-            }
-        }
-        self.active_higher_tfs = higher_tfs;
-        newly_activated
-    }
-
-    pub fn active_higher_timeframes(
-        &self,
-        ticker_info: TickerInfo,
-    ) -> Option<&FxHashSet<Timeframe>> {
-        self.active_higher_tfs.get(&ticker_info)
     }
 
     pub fn set_active_trade_streams(&mut self, tickers: FxHashSet<TickerInfo>) {
@@ -158,6 +138,9 @@ impl TickerEntry {
             .map(|s| {
                 s.bars.len() * std::mem::size_of::<StoredKline>()
                     + s.history
+                        .get()
+                        .map_or(0, |h| std::mem::size_of_val(h.as_ref()))
+                    + s.all_bars
                         .get()
                         .map_or(0, |h| std::mem::size_of_val(h.as_ref()))
             })

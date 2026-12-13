@@ -977,8 +977,10 @@ impl KlineSeries {
         };
         let ticker = self.ticker_info;
         let interval = series.interval;
-        let current = store.candles(ticker, interval);
-        let candles = Candles::change(current.as_ref(), series.candles.as_ref());
+        let old = series.candles.as_ref().map(|c| c.latest);
+        let start = series.candles.as_ref().map_or(0, |c| c.len() - 1);
+        let candles = store.refresh_candles(ticker, interval, &mut series.candles);
+
         let (revision, delta) = if enabled {
             let (revision, delta) =
                 store.trade_changes_since(ticker, series.applied_trade_revision);
@@ -988,23 +990,22 @@ impl KlineSeries {
         } else {
             (None, TradeChange::Unchanged)
         };
+
         if candles == CandleChange::Unchanged && matches!(delta, TradeChange::Unchanged) {
             return SeriesChanges::default();
         }
-        let old = series.candles.as_ref().map(|c| c.latest);
-        let start = series.candles.as_ref().map_or(0, |c| c.len() - 1);
+
         let narrowed = old
-            .zip(current.as_ref().and_then(|bars| bars.get(start)))
+            .zip(series.candles.as_ref().and_then(|bars| bars.get(start)))
             .is_some_and(|(a, b)| b.low > a.low || b.high < a.high);
         let late = matches!(&delta, TradeChange::Appended(rows)
             if rows.first().zip(old).is_some_and(|(trade, bar)| trade.time < bar.time));
-        let corrected_and_extended = candles == CandleChange::Corrected
-            && current.as_ref().is_some_and(|bars| bars.len() > start + 1);
         let rebuild = matches!(delta, TradeChange::Rebuild)
             || late
-            || (enabled && (candles == CandleChange::Reindexed || corrected_and_extended));
-        series.candles = current;
+            || (enabled && candles == CandleChange::Reindexed);
+
         series.applied_trade_revision = revision;
+
         if rebuild {
             let trades = if !enabled {
                 Vec::new()
@@ -1029,9 +1030,10 @@ impl KlineSeries {
                 TradeChange::Appended(rows) => rows.as_slice(),
                 _ => &[],
             };
-            if let CandleChange::Appended(_) = candles {
-                let bars = series.candles.as_ref().unwrap();
-                let from = bars.get(start + 1).unwrap().time;
+            if let Some(bars) = &series.candles
+                && let Some(first_new) = bars.get(start + 1)
+            {
+                let from = first_new.time;
                 let to = bars.latest.time.offset_by_timeframe(interval, 1);
                 let split = appended.partition_point(|trade| trade.time < from);
                 let new_bars = store.time_chart_trades_in_range(ticker, from, to);

@@ -1,7 +1,6 @@
 use data::TickerStore;
 use data::chart::kline::OpenInterestSeries;
 use data::chart::kline::fetch_plan::supports_open_interest;
-use data::store::CandleSource;
 use exchange::adapter::{AdapterError, AdapterHandles, Exchange, KlinePage, TradePage};
 use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs};
 use iced::{
@@ -366,57 +365,6 @@ impl FetchCoordinator {
         true
     }
 
-    pub fn repair_live_klines(
-        &mut self,
-        sources: &DataSources,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        higher_timeframes: &FxHashSet<Timeframe>,
-        now: UnixMs,
-    ) -> Task<FetchEvent> {
-        let mut tasks = Vec::new();
-        let now_1m = now.floor_to(Timeframe::M1);
-        if let Some(start) = higher_timeframes
-            .iter()
-            .map(|&tf| now_1m.floor_to(tf))
-            .min()
-        {
-            let missing = store.missing_kline_ranges(ticker, Timeframe::M1, start, now_1m);
-            self.dispatch_m1_tail(sources, ticker, missing, now, &mut tasks);
-        }
-        for &timeframe in higher_timeframes {
-            if let Some(range) = self.incomplete_closed_kline_range(store, ticker, timeframe, now) {
-                let key = FetchKey::Kline { ticker, timeframe };
-                let ranges = self.subtract_tracked(key, vec![range], now);
-                if !ranges.is_empty() {
-                    self.spawn_kline_ranges(
-                        sources.exchange.clone(),
-                        ticker,
-                        timeframe,
-                        ranges,
-                        &mut tasks,
-                    );
-                }
-            }
-        }
-        Task::batch(tasks)
-    }
-
-    pub fn take_expired_failed_kline_tickers(&mut self, now: UnixMs) -> Vec<TickerInfo> {
-        let mut tickers = Vec::new();
-        for (key, states) in &mut self.entries {
-            if let FetchKey::Kline { ticker, .. } = *key {
-                let before = states.len();
-                states.retain(|state| !Self::is_expired_failed(state, now));
-                if states.len() < before && !tickers.contains(&ticker) {
-                    tickers.push(ticker);
-                }
-            }
-        }
-        self.entries.retain(|_, states| !states.is_empty());
-        tickers
-    }
-
     pub fn reconcile(&mut self, active: &FxHashSet<FetchKey>) {
         for (key, states) in &mut self.entries {
             if !active.contains(key) {
@@ -563,19 +511,23 @@ impl FetchCoordinator {
     ) {
         let from = raw_from.floor_to(timeframe);
         let to = raw_to.floor_to(timeframe).min(now.floor_to(timeframe));
-        if from >= to {
-            return;
+        if from < to {
+            let missing = store.missing_kline_ranges(ticker, timeframe, from, to);
+
+            let key = FetchKey::Kline { ticker, timeframe };
+            let to_fetch = self.subtract_tracked(key, missing, now);
+            if !to_fetch.is_empty() {
+                self.spawn_kline_ranges(
+                    sources.exchange.clone(),
+                    ticker,
+                    timeframe,
+                    to_fetch,
+                    tasks,
+                );
+            }
         }
 
         let now_1m = now.floor_to(Timeframe::M1);
-        let missing = store.missing_kline_ranges(ticker, timeframe, from, to);
-
-        let key = FetchKey::Kline { ticker, timeframe };
-        let to_fetch = self.subtract_tracked(key, missing, now);
-        if !to_fetch.is_empty() {
-            self.spawn_kline_ranges(sources.exchange.clone(), ticker, timeframe, to_fetch, tasks);
-        }
-
         let tail = self.missing_live_1m_tail(store, ticker, timeframe, to, now_1m);
         self.dispatch_m1_tail(sources, ticker, tail, now, tasks);
     }
@@ -598,25 +550,6 @@ impl FetchCoordinator {
         }
 
         store.missing_kline_ranges(ticker, Timeframe::M1, bucket_start, now_1m)
-    }
-
-    fn incomplete_closed_kline_range(
-        &self,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        timeframe: Timeframe,
-        now: UnixMs,
-    ) -> Option<(UnixMs, UnixMs)> {
-        let current_bucket = now.floor_to(timeframe);
-        let (start, source) = store.last_closed_kline(ticker, timeframe, current_bucket)?;
-        if source == CandleSource::RestClosed {
-            return None;
-        }
-        let end = start.offset_by_timeframe(timeframe, 1);
-        (!store
-            .missing_kline_ranges(ticker, Timeframe::M1, start, end)
-            .is_empty())
-        .then_some((start, end))
     }
 
     fn dispatch_m1_tail(

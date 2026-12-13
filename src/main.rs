@@ -96,7 +96,6 @@ struct Flowsurface {
     data_sources: Arc<DataSources>,
     ticker_store: data::TickerStore,
     fetch_coordinator: connector::fetcher::FetchCoordinator,
-    dirty_kline_repairs: rustc_hash::FxHashSet<exchange::TickerInfo>,
     last_store_maintenance: Option<Instant>,
     audio_stream: AudioStream,
     settings: modal::settings::Settings,
@@ -178,7 +177,6 @@ impl Flowsurface {
             data_sources,
             ticker_store: data::TickerStore::default(),
             fetch_coordinator: connector::fetcher::FetchCoordinator::default(),
-            dirty_kline_repairs: rustc_hash::FxHashSet::default(),
             last_store_maintenance: None,
             settings,
             theme: ThemeState::new(saved_state.theme),
@@ -249,15 +247,7 @@ impl Flowsurface {
                 };
 
                 match event {
-                    exchange::Event::Connected(streams) => {
-                        for stream in streams.iter() {
-                            if let exchange::adapter::StreamKind::Kline { ticker_info, .. } =
-                                *stream
-                            {
-                                self.dirty_kline_repairs.insert(ticker_info);
-                            }
-                        }
-                    }
+                    exchange::Event::Connected(_) => {}
                     exchange::Event::Disconnected(streams, reason) => {
                         log::info!("a stream disconnected from WS: {reason:?}");
                         for stream in streams.iter() {
@@ -294,14 +284,9 @@ impl Flowsurface {
                             ticker_info,
                             timeframe,
                         } = stream
-                            && self.ticker_store.upsert_live_kline(
-                                ticker_info,
-                                timeframe,
-                                kline,
-                                exchange::UnixMs::now(),
-                            )
                         {
-                            self.dirty_kline_repairs.insert(ticker_info);
+                            self.ticker_store
+                                .upsert_live_kline(ticker_info, timeframe, kline);
                         }
 
                         return Task::none();
@@ -347,16 +332,8 @@ impl Flowsurface {
                         bars,
                         ..
                     } => {
-                        if timeframe == exchange::Timeframe::M1 {
-                            self.ticker_store.insert_1m_backfill(
-                                ticker,
-                                &bars,
-                                exchange::UnixMs::now(),
-                            );
-                        } else {
-                            self.ticker_store
-                                .insert_kline_batch(ticker, timeframe, &bars);
-                        }
+                        self.ticker_store
+                            .insert_kline_batch(ticker, timeframe, &bars);
                     }
                     connector::fetcher::FetchEvent::Failed { error, .. } => {
                         self.notifications.push(Toast::error(error));
@@ -1074,29 +1051,32 @@ impl Flowsurface {
         );
 
         let now_ms = exchange::UnixMs::now();
-        for ticker in self
-            .fetch_coordinator
-            .take_expired_failed_kline_tickers(now_ms)
-        {
-            if self.ticker_store.active_higher_timeframes(ticker).is_some() {
-                self.dirty_kline_repairs.insert(ticker);
+        let higher_tfs = self
+            .layout_manager
+            .active_dashboard_mut()
+            .map_or_else(Default::default, |dashboard| {
+                dashboard.all_active_higher_kline_timeframes(self.main_window.id)
+            });
+        let mut kline_demands = Vec::new();
+        for (ticker, tfs) in higher_tfs {
+            for timeframe in tfs {
+                let from = self
+                    .ticker_store
+                    .latest_kline_time(ticker, timeframe)
+                    .unwrap_or_else(|| now_ms.floor_to(timeframe));
+                kline_demands.push(connector::fetcher::FetchDemand {
+                    key: connector::fetcher::FetchKey::Kline { ticker, timeframe },
+                    from,
+                    to: now_ms,
+                });
             }
         }
-        let dirty: Vec<_> = self.dirty_kline_repairs.drain().collect();
-        for ticker in dirty {
-            if let Some(higher_tfs) = self.ticker_store.active_higher_timeframes(ticker).cloned() {
-                tasks.push(
-                    self.fetch_coordinator
-                        .repair_live_klines(
-                            &self.data_sources,
-                            &self.ticker_store,
-                            ticker,
-                            &higher_tfs,
-                            now_ms,
-                        )
-                        .map(Message::FetchEvent),
-                );
-            }
+        if !kline_demands.is_empty() {
+            tasks.push(
+                self.fetch_coordinator
+                    .dispatch(&self.data_sources, &self.ticker_store, kline_demands)
+                    .map(Message::FetchEvent),
+            );
         }
 
         Task::batch(tasks)
@@ -1114,19 +1094,16 @@ impl Flowsurface {
 
     fn refresh_store_policy(&mut self) {
         let main_window = self.main_window.id;
-        let (tickers, higher_tfs, trade_tickers) = self
-            .layout_manager
-            .active_dashboard_mut()
-            .map_or_else(Default::default, |dashboard| {
-                (
-                    dashboard.active_tickers(main_window),
-                    dashboard.all_active_higher_kline_timeframes(main_window),
-                    dashboard.active_trade_tickers(main_window),
-                )
-            });
+        let (tickers, trade_tickers) =
+            self.layout_manager
+                .active_dashboard_mut()
+                .map_or_else(Default::default, |dashboard| {
+                    (
+                        dashboard.active_tickers(main_window),
+                        dashboard.active_trade_tickers(main_window),
+                    )
+                });
         self.ticker_store.set_pinned(tickers);
-        self.dirty_kline_repairs
-            .extend(self.ticker_store.set_active_higher_timeframes(higher_tfs));
         self.ticker_store.set_active_trade_streams(trade_tickers);
         self.refresh_trade_retention();
         self.ticker_store.enforce_budget(None);

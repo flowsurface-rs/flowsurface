@@ -1,14 +1,13 @@
 use super::TickerStore;
 use crate::chart::kline::OpenInterestSeries;
 use exchange::{Kline, TickerInfo, Timeframe, UnixMs, Volume};
-use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CandleSource {
+enum CandleSource {
     RestClosed,
-    LiveOrResampled,
+    Live,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -22,9 +21,9 @@ pub enum CandleChange {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StoredKline {
-    pub kline: Kline,
-    pub source: CandleSource,
+pub(super) struct StoredKline {
+    pub(super) kline: Kline,
+    source: CandleSource,
 }
 
 #[derive(Clone)]
@@ -52,17 +51,25 @@ impl Candles {
         if new.revision == old.revision {
             return Unchanged;
         }
-        if new.historical > old.revision {
-            return if new.aligned_with(old) {
+        let last = old.history.len();
+        if new.get(last).is_none_or(|bar| bar.time != old.latest.time) {
+            return Reindexed;
+        }
+        if new.historical > old.revision && new.history[..last] != *old.history {
+            return if new.history[..last]
+                .iter()
+                .zip(old.history.iter())
+                .all(|(a, b)| a.time == b.time)
+            {
                 Corrected
             } else {
                 Reindexed
             };
         }
-        if new.latest.time == old.latest.time {
-            Open
+        if new.len() > old.len() {
+            Appended(last)
         } else {
-            Appended(old.history.len())
+            Open
         }
     }
 
@@ -101,25 +108,13 @@ impl Candles {
     pub(crate) fn at(&self, t: UnixMs) -> Option<&Kline> {
         self.get(self.before(t)).filter(|k| k.time == t)
     }
-
-    pub(crate) fn aligned_with(&self, old: &Self) -> bool {
-        self.generation == old.generation
-            && self.len() >= old.len()
-            && self
-                .history
-                .iter()
-                .zip(old.history.iter())
-                .all(|(a, b)| a.time == b.time)
-            && self
-                .get(old.history.len())
-                .is_some_and(|k| k.time == old.latest.time)
-    }
 }
 
 #[derive(Debug)]
 pub(super) struct DirectKlineSeries {
     pub(super) bars: BTreeMap<UnixMs, StoredKline>,
-    pub(super) history: std::sync::OnceLock<Arc<[Kline]>>,
+    pub(super) history: OnceLock<Arc<[Kline]>>,
+    pub(super) all_bars: OnceLock<Arc<[Kline]>>,
     generation: u64,
     historical: u64,
     rev: u64,
@@ -129,11 +124,18 @@ impl DirectKlineSeries {
     fn new(generation: u64) -> Self {
         Self {
             bars: BTreeMap::new(),
-            history: Default::default(),
+            history: OnceLock::new(),
+            all_bars: OnceLock::new(),
             generation,
             historical: 0,
             rev: 0,
         }
+    }
+
+    fn all_bars_slice(&self) -> Arc<[Kline]> {
+        self.all_bars
+            .get_or_init(|| self.bars.values().map(|bar| bar.kline).collect())
+            .clone()
     }
 
     fn snapshot(&self) -> Option<Candles> {
@@ -170,18 +172,16 @@ impl DirectKlineSeries {
 
     fn should_replace_kline(incoming: Kline, source: CandleSource, existing: StoredKline) -> bool {
         match (source, existing.source) {
-            (CandleSource::RestClosed, CandleSource::LiveOrResampled) => true,
-            (CandleSource::LiveOrResampled, CandleSource::RestClosed) => false,
+            (CandleSource::RestClosed, CandleSource::Live) => true,
+            (CandleSource::Live, CandleSource::RestClosed) => false,
             (CandleSource::RestClosed, CandleSource::RestClosed) => {
                 incoming.volume.total() > existing.kline.volume.total()
             }
-            (CandleSource::LiveOrResampled, CandleSource::LiveOrResampled) => {
-                incoming != existing.kline
-            }
+            (CandleSource::Live, CandleSource::Live) => incoming != existing.kline,
         }
     }
 
-    fn write_kline(&mut self, kline: Kline, source: CandleSource) -> bool {
+    fn write_kline(&mut self, kline: Kline, source: CandleSource, rev: u64) -> bool {
         let incoming = StoredKline { kline, source };
         let previous = match self.bars.entry(kline.time) {
             Entry::Vacant(entry) => {
@@ -202,12 +202,13 @@ impl DirectKlineSeries {
         if previous == Some(kline) {
             return false;
         }
+        self.all_bars.take();
         if previous.is_none() || self.bars.keys().next_back() != Some(&kline.time) {
             self.history.take();
         }
-        self.rev = self.rev.wrapping_add(1);
+        self.rev = rev;
         if self.bars.keys().next_back() != Some(&kline.time) {
-            self.historical = self.rev;
+            self.historical = rev;
         }
         true
     }
@@ -288,24 +289,107 @@ fn add_volume(a: Volume, b: Volume) -> Volume {
 }
 
 impl TickerStore {
-    pub fn kline_bars(
+    pub fn latest_kline_time(
         &self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
-    ) -> Option<&BTreeMap<UnixMs, StoredKline>> {
+    ) -> Option<UnixMs> {
         self.entries
             .get(&ticker_info)?
             .klines
-            .get(&timeframe)
-            .map(|s| &s.bars)
+            .get(&timeframe)?
+            .bars
+            .keys()
+            .next_back()
+            .copied()
+    }
+
+    pub(crate) fn refresh_candles(
+        &self,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+        cached: &mut Option<Candles>,
+    ) -> CandleChange {
+        let version = cached.as_ref().map(|bars| (bars.generation, bars.revision));
+        if self.kline_version(ticker, timeframe) == version {
+            return CandleChange::Unchanged;
+        }
+        let current = self.candles(ticker, timeframe);
+        let change = Candles::change(current.as_ref(), cached.as_ref());
+        *cached = current;
+        change
+    }
+
+    fn candle_sources(
+        &self,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+    ) -> (Option<&DirectKlineSeries>, Option<&DirectKlineSeries>) {
+        let Some(entry) = self.entries.get(&ticker) else {
+            return (None, None);
+        };
+        let series = |tf| entry.klines.get(&tf).filter(|s| !s.bars.is_empty());
+        let direct = series(timeframe);
+        if timeframe == Timeframe::M1 {
+            return (direct, None);
+        }
+        let tail = series(Timeframe::M1).filter(|m1| {
+            direct.is_none_or(|tf| {
+                let last = tf.bars.last_key_value().unwrap().0;
+                m1.bars
+                    .range(last.offset_by_timeframe(timeframe, 1)..)
+                    .next()
+                    .is_some()
+            })
+        });
+        (direct, tail)
     }
 
     pub fn candles(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<Candles> {
-        self.entries
-            .get(&ticker)?
-            .klines
-            .get(&timeframe)?
-            .snapshot()
+        let (tf_series, tail) = self.candle_sources(ticker, timeframe);
+        let Some(m1) = tail else {
+            let mut direct = tf_series?.snapshot()?;
+            // Closed REST bars can replace several previously synthesized buckets.
+            if timeframe != Timeframe::M1 {
+                direct.historical = direct.revision;
+            }
+            return Some(direct);
+        };
+        let trailing = synthesize_trailing(tf_series, m1, timeframe);
+        if let Some(tf) = tf_series {
+            let revision = tf.rev.max(m1.rev);
+            let historical = if trailing.len() > 1 {
+                tf.rev.max(m1.historical)
+            } else {
+                tf.rev
+            };
+            let (history, latest) = if trailing.len() == 1 {
+                (tf.all_bars_slice(), trailing[0])
+            } else {
+                let history: Arc<[Kline]> = tf
+                    .bars
+                    .values()
+                    .map(|bar| bar.kline)
+                    .chain(trailing[..trailing.len() - 1].iter().copied())
+                    .collect();
+                (history, *trailing.last().expect("trailing non-empty"))
+            };
+            Some(Candles {
+                generation: tf.generation,
+                revision,
+                historical,
+                history,
+                latest,
+            })
+        } else {
+            Some(Candles {
+                generation: m1.generation,
+                revision: m1.rev,
+                historical: m1.historical,
+                history: Arc::from([]),
+                latest: trailing[0],
+            })
+        }
     }
 
     pub(crate) fn open_interest(
@@ -317,8 +401,12 @@ impl TickerStore {
     }
 
     pub fn kline_version(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<(u64, u64)> {
-        let series = self.entries.get(&ticker)?.klines.get(&timeframe)?;
-        Some((series.generation, series.rev))
+        let (direct, tail) = self.candle_sources(ticker, timeframe);
+        let base = direct.or(tail)?;
+        Some((
+            base.generation,
+            tail.map_or(base.rev, |m1| base.rev.max(m1.rev)),
+        ))
     }
 
     pub fn missing_kline_ranges(
@@ -373,18 +461,6 @@ impl TickerStore {
         )
     }
 
-    pub fn last_closed_kline(
-        &self,
-        ticker_info: TickerInfo,
-        timeframe: Timeframe,
-        bucket: UnixMs,
-    ) -> Option<(UnixMs, CandleSource)> {
-        let bars = self.kline_bars(ticker_info, timeframe)?;
-        bars.range(..bucket)
-            .next_back()
-            .map(|(&start, bar)| (start, bar.source))
-    }
-
     pub fn insert_kline_batch(
         &mut self,
         ticker_info: TickerInfo,
@@ -397,6 +473,7 @@ impl TickerStore {
 
         let seq = self.next_access();
         let next_gen = self.next_generation();
+        let rev = self.next_kline_rev();
         let entry = self.entries.entry(ticker_info).or_default();
         entry.last_accessed = seq;
 
@@ -405,7 +482,7 @@ impl TickerStore {
             .entry(timeframe)
             .or_insert_with(|| DirectKlineSeries::new(next_gen));
         for &bar in klines {
-            series.write_kline(bar, CandleSource::RestClosed);
+            series.write_kline(bar, CandleSource::RestClosed, rev);
         }
     }
 
@@ -430,148 +507,69 @@ impl TickerStore {
         }
     }
 
-    pub fn insert_1m_backfill(&mut self, ticker_info: TickerInfo, bars: &[Kline], now: UnixMs) {
-        if bars.is_empty() {
-            return;
-        }
-
-        let seq = self.next_access();
-        let next_gen = self.next_generation();
-        let entry = self.entries.entry(ticker_info).or_default();
-        entry.last_accessed = seq;
-
-        let series = entry
-            .klines
-            .entry(Timeframe::M1)
-            .or_insert_with(|| DirectKlineSeries::new(next_gen));
-        let accepted_times: Vec<_> = bars
-            .iter()
-            .filter_map(|&bar| {
-                series
-                    .write_kline(bar, CandleSource::RestClosed)
-                    .then_some(bar.time)
-            })
-            .collect();
-
-        if !accepted_times.is_empty() {
-            self.sync_higher_timeframes_from_1m(ticker_info, &accepted_times, now);
-        }
-    }
-
-    /// Returns `true` when a 1m kline starts a newer minute than previously stored.
     pub fn upsert_live_kline(
         &mut self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
         kline: Kline,
-        now: UnixMs,
-    ) -> bool {
-        let starts_new_minute = timeframe == Timeframe::M1
-            && self
-                .kline_bars(ticker_info, Timeframe::M1)
-                .and_then(|bars| bars.keys().next_back())
-                .is_none_or(|&last| kline.time > last);
-
+    ) {
         let seq = self.next_access();
         let next_gen = self.next_generation();
+        let rev = self.next_kline_rev();
         let entry = self.entries.entry(ticker_info).or_default();
         entry.last_accessed = seq;
 
-        let changed = entry
+        entry
             .klines
             .entry(timeframe)
             .or_insert_with(|| DirectKlineSeries::new(next_gen))
-            .write_kline(kline, CandleSource::LiveOrResampled);
-
-        if changed && timeframe == Timeframe::M1 {
-            self.sync_higher_timeframes_from_1m(ticker_info, &[kline.time], now);
-        }
-
-        starts_new_minute
+            .write_kline(kline, CandleSource::Live, rev);
     }
+}
 
-    fn sync_higher_timeframes_from_1m(
-        &mut self,
-        ticker_info: TickerInfo,
-        accepted_1m_times: &[UnixMs],
-        now: UnixMs,
-    ) {
-        let mut higher_tfs: FxHashSet<Timeframe> = self
-            .active_higher_tfs
-            .get(&ticker_info)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&tf| tf != Timeframe::M1)
-            .collect();
+fn synthesize_trailing(
+    tf_series: Option<&DirectKlineSeries>,
+    m1: &DirectKlineSeries,
+    timeframe: Timeframe,
+) -> Vec<Kline> {
+    let mut out = Vec::new();
+    if let Some(last_closed) = tf_series.and_then(|tf| tf.bars.keys().next_back().copied()) {
+        let tail_start = last_closed.offset_by_timeframe(timeframe, 1);
+        let mut current_bucket: Option<UnixMs> = None;
+        let mut acc: Option<Kline> = None;
 
-        if let Some(entry) = self.entries.get(&ticker_info) {
-            for &tf in entry.klines.keys() {
-                if tf != Timeframe::M1 {
-                    higher_tfs.insert(tf);
+        for (&time, stored) in m1.bars.range(tail_start..) {
+            let bucket = time.floor_to(timeframe);
+            if current_bucket == Some(bucket) {
+                if let Some(current) = &mut acc {
+                    current.high = current.high.max(stored.kline.high);
+                    current.low = current.low.min(stored.kline.low);
+                    current.close = stored.kline.close;
+                    current.volume = add_volume(current.volume, stored.kline.volume);
                 }
-            }
-        }
-
-        for tf in higher_tfs {
-            let current_bucket = now.floor_to(tf);
-            let buckets: std::collections::BTreeSet<UnixMs> =
-                accepted_1m_times.iter().map(|t| t.floor_to(tf)).collect();
-
-            for bucket in buckets {
-                let existing_source = self.entries.get(&ticker_info).and_then(|entry| {
-                    entry
-                        .klines
-                        .get(&tf)
-                        .and_then(|s| s.bars.get(&bucket))
-                        .map(|s| s.source)
+            } else {
+                if let Some(finished) = acc.take() {
+                    out.push(finished);
+                }
+                current_bucket = Some(bucket);
+                acc = Some(Kline {
+                    time: bucket,
+                    ..stored.kline
                 });
-
-                let should_resample = match existing_source {
-                    Some(CandleSource::RestClosed) => false,
-                    Some(CandleSource::LiveOrResampled) => true,
-                    None => {
-                        self.active_higher_tfs
-                            .get(&ticker_info)
-                            .is_some_and(|tfs| tfs.contains(&tf))
-                            && bucket == current_bucket
-                    }
-                };
-
-                if !should_resample {
-                    continue;
-                }
-
-                if let Some(resampled) = self.resampled_live_kline(ticker_info, tf, bucket) {
-                    let next_gen = self.next_generation();
-                    if let Some(entry) = self.entries.get_mut(&ticker_info) {
-                        entry
-                            .klines
-                            .entry(tf)
-                            .or_insert_with(|| DirectKlineSeries::new(next_gen))
-                            .write_kline(resampled, CandleSource::LiveOrResampled);
-                    }
-                }
             }
         }
-    }
-
-    fn resampled_live_kline(
-        &self,
-        ticker_info: TickerInfo,
-        timeframe: Timeframe,
-        bucket: UnixMs,
-    ) -> Option<Kline> {
-        let entry = self.entries.get(&ticker_info)?;
-        let series_1m = entry.klines.get(&Timeframe::M1)?;
+        if let Some(finished) = acc {
+            out.push(finished);
+        }
+    } else if let Some(&m1_last) = m1.bars.keys().next_back() {
+        let bucket = m1_last.floor_to(timeframe);
         let bucket_end = bucket.offset_by_timeframe(timeframe, 1);
-
-        resample_bucket(
+        if let Some(resampled) = resample_bucket(
             bucket,
-            series_1m
-                .bars
-                .range(bucket..bucket_end)
-                .map(|(_, stored)| stored.kline),
-        )
+            m1.bars.range(bucket..bucket_end).map(|(_, s)| s.kline),
+        ) {
+            out.push(resampled);
+        }
     }
+    out
 }
