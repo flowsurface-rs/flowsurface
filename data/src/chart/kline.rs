@@ -1,4 +1,3 @@
-pub mod bar;
 pub mod chart_data;
 pub mod composition;
 pub mod drawing;
@@ -8,6 +7,7 @@ pub mod indicators;
 pub mod poc;
 pub mod series;
 pub mod studies;
+mod tick_aggr;
 pub mod viewport;
 
 use self::footprint::{ClusterKind, ClusterScaling};

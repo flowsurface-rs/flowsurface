@@ -1,7 +1,6 @@
 pub mod indicators;
 
 use super::Basis;
-use super::aggr::time::DataPoint;
 use exchange::unit::MinQtySize;
 use exchange::unit::price::{Price, PriceStep};
 use exchange::unit::qty::{Qty, SizeUnit, volume_size_unit};
@@ -44,8 +43,8 @@ pub struct HeatmapDataPoint {
     pub buy_sell: (Qty, Qty),
 }
 
-impl DataPoint for HeatmapDataPoint {
-    fn add_trade(&mut self, trade: &exchange::Trade, step: PriceStep) {
+impl HeatmapDataPoint {
+    pub fn add_trade(&mut self, trade: &exchange::Trade, step: PriceStep) {
         let grouped_price: Price = trade.price.round_to_side_step(trade.is_sell, step);
 
         match self
@@ -73,10 +72,36 @@ impl DataPoint for HeatmapDataPoint {
             self.buy_sell.0 += trade.qty;
         }
     }
+}
 
-    fn clear_trades(&mut self) {
-        self.grouped_trades = Box::new([]);
-        self.buy_sell = (Qty::default(), Qty::default());
+pub struct HeatmapTrades {
+    pub datapoints: BTreeMap<UnixMs, HeatmapDataPoint>,
+    pub interval: Timeframe,
+    pub tick_size: PriceStep,
+}
+
+impl HeatmapTrades {
+    pub fn new(basis: Basis, tick_size: PriceStep) -> Self {
+        let timeframe = match basis {
+            Basis::Time(interval) => interval,
+            Basis::Tick(_) => unimplemented!(),
+        };
+
+        Self {
+            datapoints: BTreeMap::new(),
+            interval: timeframe,
+            tick_size,
+        }
+    }
+
+    pub fn ingest_trades<'a>(&mut self, trades: impl Iterator<Item = &'a exchange::Trade>) {
+        for trade in trades {
+            let time = trade.time.floor_to(self.interval);
+            self.datapoints
+                .entry(time)
+                .or_default()
+                .add_trade(trade, self.tick_size);
+        }
     }
 }
 

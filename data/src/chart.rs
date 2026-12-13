@@ -4,50 +4,34 @@ pub mod kline;
 pub mod ticks;
 pub mod value;
 
-use exchange::{Timeframe, unit::PriceStep};
+use exchange::Timeframe;
 use serde::{Deserialize, Serialize};
 
-use super::aggr::{
-    self,
-    ticks::TickAggr,
-    time::{DataPoint, TimeSeries},
-};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickCount(pub u16);
 
-/// Source-of-truth chart data with aggregation metadata.
-///
-/// `PlotData` owns full aggregation state (`TimeSeries`/`TickAggr`) so callers
-/// can retain the source context needed for basis-specific calculations.
-pub enum PlotData<D: DataPoint> {
-    TimeBased(TimeSeries<D>),
-    TickBased(TickAggr),
+impl TickCount {
+    pub const ALL: [TickCount; 10] = [
+        TickCount(10),
+        TickCount(20),
+        TickCount(50),
+        TickCount(100),
+        TickCount(200),
+        TickCount(500),
+        TickCount(1000),
+        TickCount(2000),
+        TickCount(5000),
+        TickCount(10000),
+    ];
+
+    pub fn is_custom(&self) -> bool {
+        !Self::ALL.contains(self)
+    }
 }
 
-impl<D: DataPoint> PlotData<D> {
-    /// Returns the aggregation basis represented by this source.
-    pub fn basis(&self) -> Basis {
-        match self {
-            Self::TimeBased(series) => Basis::Time(series.interval),
-            Self::TickBased(series) => Basis::Tick(series.interval),
-        }
-    }
-
-    /// Returns the footprint price step used by this source.
-    pub fn tick_size(&self) -> PriceStep {
-        match self {
-            Self::TimeBased(series) => series.tick_size,
-            Self::TickBased(series) => series.tick_size,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        match self {
-            Self::TimeBased(series) => series.datapoints.len(),
-            Self::TickBased(series) => series.datapoints.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+impl std::fmt::Display for TickCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}T", self.0)
     }
 }
 
@@ -58,7 +42,7 @@ pub enum Basis {
     Time(exchange::Timeframe),
 
     /// Trade-based aggregation where each datapoint represents a fixed number of trades.
-    Tick(aggr::TickCount),
+    Tick(TickCount),
 }
 
 impl Basis {

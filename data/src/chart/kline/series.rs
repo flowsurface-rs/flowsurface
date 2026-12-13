@@ -1,6 +1,6 @@
+use super::tick_aggr::TickAggr;
 use super::viewport::{BarUnitWindow, TickIndex, XAxis};
 use crate::TickerStore;
-use crate::aggr::ticks::TickAggr;
 use crate::chart::Basis;
 use crate::chart::kline::footprint::{ClusterKind, KlineTrades};
 use crate::chart::kline::poc::{NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl};
@@ -483,9 +483,9 @@ struct TickKlineSeries {
 }
 
 impl TickKlineSeries {
-    fn new(interval: crate::aggr::TickCount, tick_size: PriceStep) -> Self {
+    fn new(interval: crate::chart::TickCount, tick_size: PriceStep) -> Self {
         Self {
-            aggr: TickAggr::new(interval, tick_size, &[]),
+            aggr: TickAggr::new(interval, tick_size),
             session: None,
             fingerprint: TimestampFingerprint::default(),
         }
@@ -1078,7 +1078,7 @@ impl KlineSeries {
         let ticker = self.ticker_info;
         let basis = Basis::Tick(tick.aggr.interval);
 
-        tick.aggr = TickAggr::new(tick.aggr.interval, tick.aggr.tick_size, &[]);
+        tick.aggr = TickAggr::new(tick.aggr.interval, tick.aggr.tick_size);
         tick.fingerprint = TimestampFingerprint::default();
         self.naked_pocs.clear();
         if rebuild_studies {

@@ -14,14 +14,14 @@ use crate::widget::chart::heatmap::{
 use super::super::BackgroundJob;
 use crate::screen::dashboard::pane::ChartAction as Action;
 use crate::screen::dashboard::pane::settings::HeatmapIndicatorMessage;
-use data::aggr::time::TimeSeries;
+use data::chart::heatmap::HeatmapTrades;
 use data::chart::heatmap::indicators::{
     DepthDistance, DepthReplayResult, DepthSource, HeatmapIndicator, HeatmapIndicatorConfig,
     HeatmapIndicators, HeatmapPanel, HeatmapReplay,
 };
 use data::chart::{
     Basis,
-    heatmap::{DepthSnapshotUpdate, HeatmapDataPoint, HistoricalDepth},
+    heatmap::{DepthSnapshotUpdate, HistoricalDepth},
 };
 use enum_map::EnumMap;
 use exchange::depth::Depth;
@@ -91,7 +91,7 @@ pub struct HeatmapShader {
     depth_subscription: Option<data::store::DepthSubscription>,
     depth_cursor: u64,
     pub config: data::chart::heatmap::Config,
-    trades: TimeSeries<HeatmapDataPoint>,
+    trades: HeatmapTrades,
     pending_trades: super::TradeBuffer,
     depth_history: HistoricalDepth,
 
@@ -121,7 +121,7 @@ impl HeatmapShader {
         indicators: HeatmapIndicatorConfig,
     ) -> Self {
         let depth_history = HistoricalDepth::new(ticker_info.min_qty, step, basis);
-        let trades = TimeSeries::<HeatmapDataPoint>::new(basis, step);
+        let trades = HeatmapTrades::new(basis, step);
 
         let qty_scale: f32 = match exchange::unit::qty::volume_size_unit() {
             exchange::SizeUnit::Base => {

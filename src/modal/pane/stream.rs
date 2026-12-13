@@ -62,7 +62,7 @@ impl NumericInput {
         Self::from_str(&tm.0.to_string())
     }
 
-    pub fn from_tick_count(tc: data::aggr::TickCount) -> Self {
+    pub fn from_tick_count(tc: data::chart::TickCount) -> Self {
         Self::from_str(&tc.0.to_string())
     }
 
@@ -87,14 +87,14 @@ impl NumericInput {
             .map(TickMultiplier)
     }
 
-    pub fn parse_tick_count(self) -> Option<data::aggr::TickCount> {
+    pub fn parse_tick_count(self) -> Option<data::chart::TickCount> {
         if self.len == 0 {
             return None;
         }
         std::str::from_utf8(&self.buffer[..self.len as usize])
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
-            .map(data::aggr::TickCount)
+            .map(data::chart::TickCount)
     }
 }
 
@@ -119,7 +119,7 @@ pub enum SelectedTab {
     Timeframe,
     TickCount {
         raw_input_buf: NumericInput,
-        parsed_input: Option<data::aggr::TickCount>,
+        parsed_input: Option<data::chart::TickCount>,
         is_input_valid: bool,
     },
 }
@@ -488,7 +488,7 @@ impl Modifier {
                         };
 
                         let tick_count_grid = modifiers_grid(
-                            &data::aggr::TickCount::ALL,
+                            &data::chart::TickCount::ALL,
                             selected_tick_count,
                             |tc| Message::BasisSelected(Basis::Tick(tc)),
                             &create_button,
