@@ -473,6 +473,7 @@ impl TimestampFingerprint {
 }
 
 struct TickKlineSeries {
+    data_revision: u64,
     drawing_sequence: uuid::Uuid,
     aggr: TickAggr,
     session: Option<TickSessionCursor>,
@@ -482,6 +483,7 @@ struct TickKlineSeries {
 impl TickKlineSeries {
     fn new(interval: crate::chart::TickCount, tick_size: PriceStep) -> Self {
         Self {
+            data_revision: 0,
             drawing_sequence: uuid::Uuid::new_v4(),
             aggr: TickAggr::new(interval, tick_size),
             session: None,
@@ -518,7 +520,6 @@ pub struct KlineSeries {
     color: SeriesColor,
     line_width: u8,
     stroke_style: LineStrokeStyle,
-    trade_data_revision: u64,
     recurring_profile_caches: BTreeMap<(Timeframe, PriceStep), RecurringProfileProjection>,
     visible_profile_cache: Option<VisibleTradeProfileCache>,
     big_trades_cache: Option<BigTradesCache>,
@@ -636,7 +637,6 @@ impl KlineSeries {
             color,
             line_width: MIN_LINE_WIDTH,
             stroke_style: LineStrokeStyle::Solid,
-            trade_data_revision: 0,
             recurring_profile_caches: BTreeMap::new(),
             visible_profile_cache: None,
             big_trades_cache: None,
@@ -795,8 +795,11 @@ impl KlineSeries {
         }
     }
 
-    pub fn trade_data_revision(&self) -> u64 {
-        self.trade_data_revision
+    pub fn tick_data_revision(&self) -> Option<u64> {
+        match &self.data {
+            KlinePlotData::TickBased(tick) => Some(tick.data_revision),
+            KlinePlotData::TimeBased(_) => None,
+        }
     }
 
     pub(super) fn set_aggregation_basis(&mut self, basis: Basis, store: &TickerStore) {
@@ -815,7 +818,6 @@ impl KlineSeries {
                     KlinePlotData::TickBased(TickKlineSeries::new(interval, tick_size))
                 }
             };
-            self.trade_data_revision = self.trade_data_revision.wrapping_add(1);
             self.reset_big_trades_cache();
         }
         self.clear_profile_caches();
@@ -1008,7 +1010,6 @@ impl KlineSeries {
                 series.footprints.clear();
             }
 
-            self.trade_data_revision = self.trade_data_revision.wrapping_add(1);
             self.visible_profile_cache = None;
             self.rebuild_trade_study_caches(store, ticker, interval, enabled);
         } else if enabled {
@@ -1171,6 +1172,7 @@ impl KlineSeries {
                 }
             }
             TickSessionChange::Rebuild => {
+                tick.data_revision = tick.data_revision.wrapping_add(1);
                 let was_initialized = tick.session.is_some();
                 let prev_count = tick.session.map_or(0, |s| s.count);
                 let prev_fingerprint = tick.fingerprint;
@@ -1183,7 +1185,6 @@ impl KlineSeries {
 
                 let (new_count, prefix_fp) =
                     self.replay_tick_session(store, anchor, true, prev_count);
-                self.trade_data_revision = self.trade_data_revision.wrapping_add(1);
 
                 if was_initialized
                     && (session_replaced || new_count < prev_count || prefix_fp != prev_fingerprint)

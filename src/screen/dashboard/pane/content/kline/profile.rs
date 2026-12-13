@@ -6,6 +6,7 @@ use data::chart::kline::{
     KlineData, RecurringKlineProfileIndex, StudyDataSource, VolumeProfileSchedule,
 };
 use data::chart::kline::{KlineStudy, TpoAnchor, TpoBoundaryEdits, TpoProfile, TpoProfileStatus};
+use data::store::{CandleChange, Candles};
 use exchange::adapter::Exchange;
 use exchange::unit::price::PriceStep;
 use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
@@ -152,8 +153,6 @@ struct RecurringProfileSource {
 }
 
 impl ProfileState {
-    /// The single candle-backed study reconciliation entry point. Any
-    /// applied-version change rebuilds profiles from the retained range.
     pub(super) fn reconcile_kline_profiles(
         &mut self,
         plan: &ProfilePlan,
@@ -165,24 +164,41 @@ impl ProfileState {
             return false;
         };
         let ticker = data.base_ticker();
-        if self.source.retained(timeframe).is_none() {
+        let Some((start, end)) = self.source.retained(timeframe) else {
             return false;
-        }
+        };
         let version = ticker_store.kline_version(ticker, timeframe);
-        let applied = self.source.applied_version();
-        if applied == Some((ticker, version)) {
+        if self.source.applied_version() == Some((ticker, version)) {
             return false;
         }
-        self.source
-            .advance_to(ticker, ticker_store.candles(ticker, timeframe));
-        self.clear_recurring_profiles();
-        self.configure_recurring_profiles(plan, basis, data);
-        if plan
+        let current = ticker_store.candles(ticker, timeframe);
+        let previous = self.source.bars();
+        let kline_tpo = plan
             .tpo_study
-            .is_some_and(|study| study.source() == StudyDataSource::Kline)
+            .is_some_and(|study| study.source() == StudyDataSource::Kline);
+        if let (Some(old), Some(new)) = (previous, current.as_ref())
+            && matches!(
+                Candles::change(Some(new), Some(old)),
+                CandleChange::Open | CandleChange::Appended(_)
+            )
         {
-            self.tpo.invalidate();
+            let from = old.latest.time.max(start);
+            let tail = new.range(from, end).collect::<Vec<_>>();
+            for profile in self.recurring.values_mut() {
+                profile.upsert_bars(&tail);
+            }
+            if kline_tpo {
+                self.tpo
+                    .update_kline_tail(&tail, (new.generation, new.revision));
+            }
+        } else {
+            self.clear_recurring_profiles();
+            if kline_tpo {
+                self.tpo.invalidate();
+            }
         }
+        self.source.advance_to(ticker, current);
+        self.configure_recurring_profiles(plan, basis, data);
         true
     }
 
@@ -409,12 +425,8 @@ impl ProfileState {
     ) -> Option<(&[TpoProfile], &TpoBoundaryEdits)> {
         let key = self.tpo_expected_key(study, data)?;
         self.tpo
-            .ready_for(&key)
+            .publishable_for(&key)
             .then(|| (self.tpo.profiles(), self.tpo.edits()))
-    }
-
-    pub(super) fn tpo_is_ready(&self, study: &KlineStudy, data: &KlineData) -> bool {
-        self.tpo_ready_view(study, data).is_some()
     }
 
     pub(super) fn clear_tpo_source(&mut self) -> bool {
@@ -422,7 +434,7 @@ impl ProfileState {
     }
 
     pub(super) fn apply_trade_update(&mut self, trades: &[Trade]) {
-        self.tpo.mark_live_trades_dirty(trades);
+        self.tpo.append_trades(trades);
     }
 
     pub(super) fn invalidate_tpo(&mut self) {

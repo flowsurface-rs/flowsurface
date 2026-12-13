@@ -16,6 +16,12 @@ pub struct TradeRevision {
     pub(super) last_time: Option<UnixMs>,
 }
 
+impl TradeRevision {
+    pub fn is_same_generation(self, other: Self) -> bool {
+        self.generation == other.generation
+    }
+}
+
 pub enum TradeChange {
     Unchanged,
     Appended(Vec<Trade>),

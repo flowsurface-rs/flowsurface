@@ -23,13 +23,17 @@ pub(super) enum TpoSourceIdentity {
 
 impl TpoSourceIdentity {
     pub(super) fn from_trades(data: &KlineData) -> Self {
-        match data.base_series() {
-            Some(series) if !series.basis().is_time() => Self::Tick {
+        let series = data.base_series();
+        if let Some(series) = series
+            && let Some(data_revision) = series.tick_data_revision()
+        {
+            Self::Tick {
                 anchor: series.tick_session_anchor(),
-                data_revision: series.trade_data_revision(),
+                data_revision,
                 trade_count: series.tick_session_count(),
-            },
-            series => Self::Trades(series.and_then(|s| s.trade_revision())),
+            }
+        } else {
+            Self::Trades(series.and_then(|s| s.trade_revision()))
         }
     }
 }
@@ -45,8 +49,10 @@ fn build_compatible(previous: &TpoBuildKey, next: &TpoBuildKey) -> bool {
 
 fn identity_forces_full(previous: &TpoSourceIdentity, next: &TpoSourceIdentity) -> bool {
     match (previous, next) {
-        (TpoSourceIdentity::Kline(_), TpoSourceIdentity::Kline(_)) => false,
-        (TpoSourceIdentity::Trades(_), TpoSourceIdentity::Trades(_)) => false,
+        (TpoSourceIdentity::Kline(Some(a)), TpoSourceIdentity::Kline(Some(b))) => a.0 != b.0,
+        (TpoSourceIdentity::Trades(Some(a)), TpoSourceIdentity::Trades(Some(b))) => {
+            !a.is_same_generation(*b)
+        }
         (
             TpoSourceIdentity::Tick {
                 anchor: previous_anchor,
@@ -98,7 +104,6 @@ pub(super) struct TpoState {
     edits: TpoBoundaryEdits,
     error: Option<TpoCalculationError>,
     build_key: Option<TpoBuildKey>,
-    completed_key: Option<TpoBuildKey>,
     rebuild_state: TpoRebuildState,
     last_rebuild_source: Option<UnixMs>,
     trade_cache: Option<TradeTpoCache>,
@@ -106,6 +111,7 @@ pub(super) struct TpoState {
 
 impl TpoState {
     pub fn invalidate(&mut self) {
+        self.build_key = None;
         self.rebuild_state = TpoRebuildState::Full;
         self.last_rebuild_source = None;
     }
@@ -115,7 +121,6 @@ impl TpoState {
         self.profiles.clear();
         self.error = None;
         self.build_key = None;
-        self.completed_key = None;
         self.rebuild_state = TpoRebuildState::Clean;
         self.last_rebuild_source = None;
         self.trade_cache = None;
@@ -256,13 +261,7 @@ impl TpoState {
                 match change {
                     data::store::TradeChange::Rebuild => false,
                     data::store::TradeChange::Unchanged => self.trade_cache.is_some(),
-                    data::store::TradeChange::Appended(rows) => {
-                        self.mark_live_trades_dirty(&rows);
-                        self.trade_cache.as_mut().is_some_and(|cache| {
-                            cache.append(&rows);
-                            true
-                        })
-                    }
+                    data::store::TradeChange::Appended(rows) => self.append_trades(&rows),
                 }
             }
             TpoSourceIdentity::Tick { trade_count, .. } => self
@@ -285,6 +284,7 @@ impl TpoState {
                         cache.append(slice);
                     });
                 }
+                TpoSourceIdentity::Tick { anchor: None, .. } => {}
                 _ => {
                     store.for_each_trade_slice(ticker, |slice| {
                         cache.append(slice);
@@ -347,7 +347,6 @@ impl TpoState {
         now: UnixMs,
     ) -> bool {
         let source_timeframe = key.source_timeframe;
-        self.completed_key = Some(key.clone());
         self.build_key = Some(key);
         self.last_rebuild_source = Some(now.floor_to(source_timeframe));
         let changed = match result {
@@ -453,16 +452,26 @@ impl TpoState {
         Some(Ok(TpoBuildResult::Dirty(replacements)))
     }
 
-    fn uses_source(&self, source: StudyDataSource, source_timeframe: Timeframe) -> bool {
-        self.build_key
-            .as_ref()
-            .is_some_and(|key| key.source == source && key.source_timeframe == source_timeframe)
+    pub(super) fn update_kline_tail(&mut self, bars: &[Kline], version: (u64, u64)) {
+        if bars.is_empty() {
+            // A tail outside the retained window leaves the completed profiles intact.
+            if let Some(key) = &mut self.build_key
+                && matches!(key.identity, TpoSourceIdentity::Kline(_))
+            {
+                key.identity = TpoSourceIdentity::Kline(Some(version));
+            }
+        } else {
+            self.mark_times_dirty(bars.iter().map(|bar| bar.time));
+        }
     }
 
-    pub(super) fn mark_live_trades_dirty(&mut self, trades: &[Trade]) {
-        if self.uses_source(StudyDataSource::Trades, TPO_TRADE_COVERAGE_TIMEFRAME) {
-            self.mark_times_dirty(trades.iter().map(|trade| trade.time));
-        }
+    pub(super) fn append_trades(&mut self, trades: &[Trade]) -> bool {
+        let Some(cache) = &mut self.trade_cache else {
+            return false;
+        };
+        cache.append(trades);
+        self.mark_times_dirty(trades.iter().map(|trade| trade.time));
+        true
     }
 
     fn mark_times_dirty(&mut self, times: impl IntoIterator<Item = UnixMs>) {
@@ -530,18 +539,14 @@ impl TpoState {
         &self.profiles
     }
 
-    /// Ready only when the completed build matches `key` and no session is
-    /// dirty. A dirty session keeps the previous profiles pending until
-    /// its replacement is installed.
-    pub(super) fn ready_for(&self, key: &TpoBuildKey) -> bool {
+    pub(super) fn publishable_for(&self, key: &TpoBuildKey) -> bool {
         self.error.is_none()
-            && matches!(self.rebuild_state, TpoRebuildState::Clean)
-            && self.completed_key.as_ref() == Some(key)
+            && self.build_key.as_ref().is_some_and(|completed| {
+                build_compatible(completed, key)
+                    && !identity_forces_full(&completed.identity, &key.identity)
+            })
     }
 
-    /// A proved write outside the retained range does not change the
-    /// completed profiles; carry the source version forward so the build
-    /// stays ready.
     pub fn edits(&self) -> &TpoBoundaryEdits {
         &self.edits
     }

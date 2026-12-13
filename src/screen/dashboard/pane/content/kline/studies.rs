@@ -363,7 +363,7 @@ impl StudyState {
         let Some(study) = self.profile_plan(basis, data).tpo_study else {
             return;
         };
-        if !self.profiles.tpo_is_ready(&study, data) {
+        if self.profiles.tpo_ready_view(&study, data).is_none() {
             return;
         }
         let command = match event {
@@ -376,11 +376,7 @@ impl StudyState {
                 TpoInteraction::Reset { start, end } => TpoEditCommand::Reset { start, end },
             },
         };
-        let anchor = self
-            .profile_plan(basis, data)
-            .tpo_study
-            .and_then(|study| study.tpo_anchor())
-            .unwrap_or_default();
+        let anchor = study.tpo_anchor().unwrap_or_default();
         self.profiles.apply_edit(command, anchor);
     }
 
