@@ -578,13 +578,17 @@ impl TickerStore {
         self.trades.break_live_coverage(ticker);
     }
 
-    pub fn trade_change(&self, ticker: TickerInfo, previous: Option<TradeRevision>) -> TradeChange {
+    pub fn trade_changes_since(
+        &self,
+        ticker: TickerInfo,
+        previous: Option<TradeRevision>,
+    ) -> (TradeRevision, TradeChange) {
         let current = self.trade_revision(ticker);
         let Some(old) = previous.filter(|old| old.generation == current.generation) else {
-            return TradeChange::Rebuild;
+            return (current, TradeChange::Rebuild);
         };
         if old == current {
-            return TradeChange::Unchanged;
+            return (current, TradeChange::Unchanged);
         }
         let mut rows = Vec::new();
         if let Some(minutes) = self.trades.minutes.get(&ticker) {
@@ -602,7 +606,7 @@ impl TickerStore {
                 }
             }
         }
-        TradeChange::Appended(rows)
+        (current, TradeChange::Appended(rows))
     }
 
     pub fn trade_revision(&self, ticker: TickerInfo) -> TradeRevision {

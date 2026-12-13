@@ -343,7 +343,7 @@ pub enum TradeUpdate {
     Unchanged,
     Live,
     Historical,
-    TickFrom(Option<TradeAnchor>),
+    TickAppended(TradeAnchor),
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +477,7 @@ impl TimestampFingerprint {
 }
 
 struct TickKlineSeries {
+    drawing_sequence: uuid::Uuid,
     aggr: TickAggr,
     session: Option<TickSessionCursor>,
     fingerprint: TimestampFingerprint,
@@ -485,6 +486,7 @@ struct TickKlineSeries {
 impl TickKlineSeries {
     fn new(interval: crate::chart::TickCount, tick_size: PriceStep) -> Self {
         Self {
+            drawing_sequence: uuid::Uuid::new_v4(),
             aggr: TickAggr::new(interval, tick_size),
             session: None,
             fingerprint: TimestampFingerprint::default(),
@@ -520,7 +522,6 @@ pub struct KlineSeries {
     color: SeriesColor,
     line_width: u8,
     stroke_style: LineStrokeStyle,
-    trade_sequence_id: uuid::Uuid,
     trade_data_revision: u64,
     recurring_profile_caches: BTreeMap<(Timeframe, PriceStep), RecurringProfileProjection>,
     visible_profile_cache: Option<VisibleTradeProfileCache>,
@@ -639,7 +640,6 @@ impl KlineSeries {
             color,
             line_width: MIN_LINE_WIDTH,
             stroke_style: LineStrokeStyle::Solid,
-            trade_sequence_id: uuid::Uuid::new_v4(),
             trade_data_revision: 0,
             recurring_profile_caches: BTreeMap::new(),
             visible_profile_cache: None,
@@ -792,8 +792,11 @@ impl KlineSeries {
         }
     }
 
-    pub fn trade_sequence_id(&self) -> uuid::Uuid {
-        self.trade_sequence_id
+    pub fn tick_drawing_sequence(&self) -> Option<uuid::Uuid> {
+        match &self.data {
+            KlinePlotData::TickBased(tick) => Some(tick.drawing_sequence),
+            KlinePlotData::TimeBased(_) => None,
+        }
     }
 
     pub fn trade_data_revision(&self) -> u64 {
@@ -816,7 +819,6 @@ impl KlineSeries {
                     KlinePlotData::TickBased(TickKlineSeries::new(interval, tick_size))
                 }
             };
-            self.trade_sequence_id = uuid::Uuid::new_v4();
             self.trade_data_revision = self.trade_data_revision.wrapping_add(1);
             self.reset_big_trades_cache();
         }
@@ -977,13 +979,14 @@ impl KlineSeries {
         let interval = series.interval;
         let current = store.candles(ticker, interval);
         let candles = Candles::change(current.as_ref(), series.candles.as_ref());
-        let revision = enabled.then(|| store.trade_revision(ticker));
-        let delta = if revision == series.applied_trade_revision {
-            TradeChange::Unchanged
-        } else if enabled {
-            store.trade_change(ticker, series.applied_trade_revision)
+        let (revision, delta) = if enabled {
+            let (revision, delta) =
+                store.trade_changes_since(ticker, series.applied_trade_revision);
+            (Some(revision), delta)
+        } else if series.applied_trade_revision.is_some() {
+            (None, TradeChange::Rebuild)
         } else {
-            TradeChange::Rebuild
+            (None, TradeChange::Unchanged)
         };
         if candles == CandleChange::Unchanged && matches!(delta, TradeChange::Unchanged) {
             return SeriesChanges::default();
@@ -1018,7 +1021,6 @@ impl KlineSeries {
             };
             series.rebuild_footprints(&trades);
 
-            self.trade_sequence_id = uuid::Uuid::new_v4();
             self.trade_data_revision = self.trade_data_revision.wrapping_add(1);
             self.visible_profile_cache = None;
             self.rebuild_trade_study_caches(&trades, ticker, interval);
@@ -1128,25 +1130,23 @@ impl KlineSeries {
         (tick.session.map_or(0, |s| s.count), prefix_fp)
     }
 
-    pub(super) fn refresh_ticks(
-        &mut self,
-        store: &TickerStore,
-    ) -> Option<(Option<TradeAnchor>, usize)> {
+    pub(super) fn refresh_ticks(&mut self, store: &TickerStore) -> SeriesChanges {
         let KlinePlotData::TickBased(tick) = &mut self.data else {
-            return None;
+            return SeriesChanges::default();
         };
         let ticker = self.ticker_info;
         let basis = Basis::Tick(tick.aggr.interval);
 
         match store.tick_session_change(ticker, tick.session) {
-            TickSessionChange::Unchanged => None,
+            TickSessionChange::Unchanged => SeriesChanges::default(),
             TickSessionChange::Acknowledge(rev) => {
                 if let Some(session) = &mut tick.session {
                     session.revision = rev;
                 }
-                None
+                SeriesChanges::default()
             }
             TickSessionChange::Appended { from, next } => {
+                let old_len = tick.aggr.datapoints.len();
                 let mut first_updated = None;
                 store.for_each_trade_slice_from(ticker, from, |slice| {
                     for trade in slice {
@@ -1173,7 +1173,14 @@ impl KlineSeries {
                 tick.session = Some(next);
                 self.visible_profile_cache = None;
                 self.update_footprint_pocs(start..self.point_count());
-                Some((Some(from), next.count))
+                SeriesChanges {
+                    candles: if self.point_count() > old_len {
+                        CandleChange::Appended(old_len.saturating_sub(1))
+                    } else {
+                        CandleChange::Open
+                    },
+                    trades: TradeUpdate::TickAppended(from),
+                }
             }
             TickSessionChange::Rebuild => {
                 let was_initialized = tick.session.is_some();
@@ -1192,12 +1199,16 @@ impl KlineSeries {
 
                 if was_initialized
                     && (session_replaced || new_count < prev_count || prefix_fp != prev_fingerprint)
+                    && let KlinePlotData::TickBased(tick) = &mut self.data
                 {
-                    self.trade_sequence_id = uuid::Uuid::new_v4();
+                    tick.drawing_sequence = uuid::Uuid::new_v4();
                 }
                 self.visible_profile_cache = None;
                 self.update_footprint_pocs(0..self.point_count());
-                Some((None, new_count))
+                SeriesChanges {
+                    candles: CandleChange::Reindexed,
+                    trades: TradeUpdate::Historical,
+                }
             }
         }
     }

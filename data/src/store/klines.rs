@@ -11,7 +11,7 @@ pub enum CandleSource {
     LiveOrResampled,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CandleChange {
     #[default]
     Unchanged,
@@ -52,9 +52,6 @@ impl Candles {
         if new.revision == old.revision {
             return Unchanged;
         }
-        if Arc::ptr_eq(&new.history, &old.history) {
-            return Open;
-        }
         if new.historical > old.revision {
             return if new.aligned_with(old) {
                 Corrected
@@ -62,7 +59,11 @@ impl Candles {
                 Reindexed
             };
         }
-        Appended(old.history.len())
+        if new.latest.time == old.latest.time {
+            Open
+        } else {
+            Appended(old.history.len())
+        }
     }
 
     pub fn range(&self, from: UnixMs, to: UnixMs) -> impl Iterator<Item = Kline> + '_ {
@@ -104,12 +105,11 @@ impl Candles {
     pub(crate) fn aligned_with(&self, old: &Self) -> bool {
         self.generation == old.generation
             && self.len() >= old.len()
-            && (Arc::ptr_eq(&self.history, &old.history)
-                || self
-                    .history
-                    .iter()
-                    .zip(old.history.iter())
-                    .all(|(a, b)| a.time == b.time))
+            && self
+                .history
+                .iter()
+                .zip(old.history.iter())
+                .all(|(a, b)| a.time == b.time)
             && self
                 .get(old.history.len())
                 .is_some_and(|k| k.time == old.latest.time)
@@ -134,6 +134,24 @@ impl DirectKlineSeries {
             historical: 0,
             rev: 0,
         }
+    }
+
+    fn snapshot(&self) -> Option<Candles> {
+        let latest = self.bars.last_key_value()?.1.kline;
+        let history = self.history.get_or_init(|| {
+            self.bars
+                .values()
+                .take(self.bars.len() - 1)
+                .map(|bar| bar.kline)
+                .collect()
+        });
+        Some(Candles {
+            history: history.clone(),
+            latest,
+            generation: self.generation,
+            revision: self.rev,
+            historical: self.historical,
+        })
     }
 
     fn missing_ranges(
@@ -283,23 +301,11 @@ impl TickerStore {
     }
 
     pub fn candles(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<Candles> {
-        let series = self.entries.get(&ticker)?.klines.get(&timeframe)?;
-        let latest = series.bars.last_key_value()?.1.kline;
-        let history = series.history.get_or_init(|| {
-            series
-                .bars
-                .values()
-                .take(series.bars.len() - 1)
-                .map(|bar| bar.kline)
-                .collect()
-        });
-        Some(Candles {
-            history: history.clone(),
-            latest,
-            generation: series.generation,
-            revision: series.rev,
-            historical: series.historical,
-        })
+        self.entries
+            .get(&ticker)?
+            .klines
+            .get(&timeframe)?
+            .snapshot()
     }
 
     pub(crate) fn open_interest(

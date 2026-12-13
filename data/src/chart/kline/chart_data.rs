@@ -1,5 +1,5 @@
 use super::indicators::{IndicatorHost, IndicatorInputCoverage};
-use super::series::{KlineSeries, SeriesChanges, TradeUpdate};
+use super::series::{KlineSeries, SeriesChanges};
 use super::{
     IndicatorInstanceId, IndicatorInstanceStore, KlineStudy, LineStrokeStyle, MIN_LINE_WIDTH,
     SeriesColor, StudyDataSource, ThemeAccent,
@@ -407,25 +407,9 @@ impl KlineData {
                 clear = true;
             }
             series.set_tick_size(self.tick_multiplier.multiply_with_min_tick_step(ticker));
-            let count = series.point_count();
             let update = match basis {
                 Basis::Time(_) => series.refresh_time(store, requirements.trades),
-                Basis::Tick(_) => {
-                    let Some((from, new_total)) = series.refresh_ticks(store) else {
-                        continue;
-                    };
-                    let candles = if from.is_none() || new_total == 0 {
-                        CandleChange::Reindexed
-                    } else if series.point_count() > count {
-                        CandleChange::Appended(count.saturating_sub(1))
-                    } else {
-                        CandleChange::Open
-                    };
-                    SeriesChanges {
-                        candles,
-                        trades: TradeUpdate::TickFrom(from),
-                    }
-                }
+                Basis::Tick(_) => series.refresh_ticks(store),
             };
             if ticker == self.base_ticker {
                 clear |= update.candles == CandleChange::Reindexed;

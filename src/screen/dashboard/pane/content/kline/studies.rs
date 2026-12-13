@@ -148,11 +148,6 @@ impl StudyState {
                 )
             }
             StudyDataSource::Trades => {
-                let series = data.base_series();
-                let tick_anchor = series.and_then(|s| s.tick_session_anchor());
-                let trade_cache_revision = series.map(|series| series.trade_data_revision());
-                let (trade_revision, tick_identity) = self.tpo_source_inputs(basis, data);
-
                 let profile_status = move |_: UnixMs, end: UnixMs| {
                     if end > now {
                         TpoProfileStatus::Developing
@@ -164,13 +159,8 @@ impl StudyState {
                 self.profiles.rebuild_tpo_from_trades(
                     ticker_store,
                     Some(study),
-                    tick_anchor,
-                    trade_cache_revision,
-                    price_step,
+                    data,
                     now,
-                    data.base_ticker(),
-                    trade_revision,
-                    tick_identity,
                     profile_status,
                 )
             }
@@ -265,22 +255,6 @@ impl StudyState {
             .collect()
     }
 
-    fn tpo_source_inputs(
-        &self,
-        basis: Basis,
-        data: &KlineData,
-    ) -> (Option<data::store::TradeRevision>, Option<(u64, usize)>) {
-        match basis {
-            Basis::Time(_) => (data.base_series().and_then(|s| s.trade_revision()), None),
-            Basis::Tick(_) => {
-                let tick = data
-                    .base_series()
-                    .map(|series| (series.trade_data_revision(), series.tick_session_count()));
-                (None, tick)
-            }
-        }
-    }
-
     pub(super) fn configure_widget<'a>(
         &'a self,
         chart: KlineWidget<'a>,
@@ -301,11 +275,7 @@ impl StudyState {
                 bars: self.profiles.bars()?,
             })
         });
-        let (trade_revision, tick_identity) = self.tpo_source_inputs(basis, data);
-        let tpo_view = tpo_study.and_then(|study| {
-            self.profiles
-                .tpo_ready_view(&study, data, trade_revision, tick_identity)
-        });
+        let tpo_view = tpo_study.and_then(|study| self.profiles.tpo_ready_view(&study, data));
         let mut availability = Vec::new();
         if let Some(study) = tpo_study {
             availability.push((study.id(), tpo_view.is_some()));
@@ -393,11 +363,7 @@ impl StudyState {
         let Some(study) = self.profile_plan(basis, data).tpo_study else {
             return;
         };
-        let (trade_revision, tick_identity) = self.tpo_source_inputs(basis, data);
-        if !self
-            .profiles
-            .tpo_is_ready(&study, data, trade_revision, tick_identity)
-        {
+        if !self.profiles.tpo_is_ready(&study, data) {
             return;
         }
         let command = match event {

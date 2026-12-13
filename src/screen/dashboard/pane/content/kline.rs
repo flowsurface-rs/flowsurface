@@ -705,14 +705,10 @@ impl KlineChart {
         {
             return;
         }
-        match changes.base.trades {
-            TradeUpdate::TickFrom(Some(from)) => {
-                ticker_store.for_each_trade_slice_from(self.data.base_ticker(), from, |slice| {
-                    self.studies.apply_tick_trades(slice);
-                });
-            }
-            TradeUpdate::TickFrom(None) => {}
-            _ => {}
+        if let TradeUpdate::TickAppended(from) = changes.base.trades {
+            ticker_store.for_each_trade_slice_from(self.data.base_ticker(), from, |slice| {
+                self.studies.apply_tick_trades(slice);
+            });
         }
         self.indicators
             .refresh_inputs(&mut self.data, self.basis, requirements.trades, changes);
@@ -1129,13 +1125,10 @@ impl KlineChart {
     }
 
     fn sync_tick_drawing_sequence(&mut self) {
-        let sequence_id = if self.basis.is_time() {
-            None
-        } else {
-            self.data
-                .base_series()
-                .map(|series| series.trade_sequence_id())
-        };
+        let sequence_id = self
+            .data
+            .base_series()
+            .and_then(|series| series.tick_drawing_sequence());
         if self.drawings.tools.sync_tick_sequence(sequence_id) {
             self.drawings.clear_history();
         }
