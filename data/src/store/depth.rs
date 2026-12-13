@@ -2,6 +2,7 @@ use super::TickerStore;
 use exchange::{
     PushFrequency, TickerInfo, UnixMs, adapter::StreamKind, adapter::StreamTicksize, depth::Depth,
 };
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,9 +24,24 @@ impl DepthSubscription {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct StoredDepths(FxHashMap<(StreamTicksize, PushFrequency), StoredDepth>);
+
+impl StoredDepths {
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.0
+            .values()
+            .map(|stored| {
+                (stored.depth.bids.len() + stored.depth.asks.len())
+                    * std::mem::size_of::<(exchange::unit::Price, exchange::unit::qty::Qty)>()
+            })
+            .sum()
+    }
+}
+
 #[derive(Debug, Clone)]
-pub(super) struct StoredDepth {
-    pub(super) depth: Arc<Depth>,
+struct StoredDepth {
+    depth: Arc<Depth>,
     seq: u64,
     time: UnixMs,
 }
@@ -52,27 +68,24 @@ impl TickerStore {
         depth: Arc<Depth>,
         update_t: UnixMs,
     ) -> Option<u64> {
-        let seq = self.next_access();
-        let depth_seq = self.next_depth_seq();
-        let entry = self.entries.entry(subscription.ticker_info).or_default();
-        entry.last_accessed = seq;
+        let (entry, seq) = self.entry_mut(subscription.ticker_info);
         let key = (subscription.depth_aggr, subscription.push_freq);
-        if let Some(existing) = entry.depths.get(&key)
+        if let Some(existing) = entry.depths.0.get(&key)
             && update_t < existing.time
         {
             return None;
         }
-        // The store-wide depth sequence is the cursor: recreating an evicted
+        // The store-wide sequence is the cursor: recreating an evicted
         // entry can never reuse a sequence a retained pane already applied.
-        entry.depths.insert(
+        entry.depths.0.insert(
             key,
             StoredDepth {
                 depth,
-                seq: depth_seq,
+                seq,
                 time: update_t,
             },
         );
-        Some(depth_seq)
+        Some(seq)
     }
 
     pub fn depth(&self, subscription: DepthSubscription) -> Option<(Arc<Depth>, u64, UnixMs)> {
@@ -80,6 +93,7 @@ impl TickerStore {
             .entries
             .get(&subscription.ticker_info)?
             .depths
+            .0
             .get(&(subscription.depth_aggr, subscription.push_freq))?;
         Some((Arc::clone(&stored.depth), stored.seq, stored.time))
     }

@@ -1,6 +1,7 @@
 use super::TickerStore;
 use super::tick_cursor::TickerTradeEdits;
 use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
+use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const DISCONNECT_REPAIR_OVERLAP_MS: u64 = 2_000;
@@ -79,6 +80,7 @@ struct LiveTradeSession {
 pub(super) struct StoredTrades {
     live: LiveTradeBuffer,
     pub(super) history: TradeHistory,
+    retain_history: bool,
 }
 
 impl StoredTrades {
@@ -394,11 +396,20 @@ fn subtract_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) {
 }
 
 impl TickerStore {
-    fn trades_mut(&mut self, ticker: TickerInfo) -> (&mut StoredTrades, u64) {
-        let seq = self.next_access();
-        let entry = self.entries.entry(ticker).or_default();
-        entry.last_accessed = seq;
-        (&mut entry.trades, seq)
+    pub fn set_historical_trade_tickers(&mut self, tickers: FxHashSet<TickerInfo>) {
+        for (ticker, entry) in &mut self.entries {
+            if entry.trades.retain_history && !tickers.contains(ticker) {
+                entry.trades.retain_history = false;
+                entry.trades.history.break_live_coverage();
+            }
+        }
+        for ticker in tickers {
+            self.entries
+                .entry(ticker)
+                .or_default()
+                .trades
+                .retain_history = true;
+        }
     }
 
     /// Marks all returned batches as read. New or lagging readers start at the oldest retained batch.
@@ -587,9 +598,12 @@ impl TickerStore {
             _ => to,
         };
         if from < to {
-            let (trades, generation) = self.trades_mut(ticker);
-            trades.history.initialize(generation);
-            trades.history.insert_history(generation, from, to, rows);
+            let (entry, generation) = self.entry_mut(ticker);
+            entry.trades.history.initialize(generation);
+            entry
+                .trades
+                .history
+                .insert_history(generation, from, to, rows);
         }
     }
 
@@ -597,9 +611,9 @@ impl TickerStore {
         if batch.is_empty() {
             return;
         }
-        let retain_history = self.historical_trade_tickers.contains(&ticker);
-        let (trades, seq) = self.trades_mut(ticker);
-        if retain_history {
+        let (entry, seq) = self.entry_mut(ticker);
+        let trades = &mut entry.trades;
+        if trades.retain_history {
             trades.history.initialize(seq);
             trades.history.append_trades(seq, batch.iter().copied());
         }

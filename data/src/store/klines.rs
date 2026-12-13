@@ -1,6 +1,7 @@
 use super::TickerStore;
 use crate::chart::kline::OpenInterestSeries;
 use exchange::{Kline, TickerInfo, Timeframe, UnixMs, Volume};
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::{Arc, OnceLock};
 
@@ -20,9 +21,41 @@ pub enum CandleChange {
     Reindexed,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct StoredKlines(FxHashMap<Timeframe, DirectKlineSeries>);
+
+impl StoredKlines {
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.0
+            .values()
+            .map(|s| {
+                s.bars.len() * std::mem::size_of::<StoredKline>()
+                    + s.history
+                        .get()
+                        .map_or(0, |h| std::mem::size_of_val(h.as_ref()))
+                    + s.all_bars
+                        .get()
+                        .map_or(0, |h| std::mem::size_of_val(h.as_ref()))
+            })
+            .sum()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct StoredOi(FxHashMap<Timeframe, DirectOiSeries>);
+
+impl StoredOi {
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.0
+            .values()
+            .map(|s| s.values.len() * (std::mem::size_of::<UnixMs>() + std::mem::size_of::<f64>()))
+            .sum()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct StoredKline {
-    pub(super) kline: Kline,
+struct StoredKline {
+    kline: Kline,
     source: CandleSource,
 }
 
@@ -111,10 +144,10 @@ impl Candles {
 }
 
 #[derive(Debug)]
-pub(super) struct DirectKlineSeries {
-    pub(super) bars: BTreeMap<UnixMs, StoredKline>,
-    pub(super) history: OnceLock<Arc<[Kline]>>,
-    pub(super) all_bars: OnceLock<Arc<[Kline]>>,
+struct DirectKlineSeries {
+    bars: BTreeMap<UnixMs, StoredKline>,
+    history: OnceLock<Arc<[Kline]>>,
+    all_bars: OnceLock<Arc<[Kline]>>,
     generation: u64,
     historical: u64,
     rev: u64,
@@ -276,6 +309,7 @@ impl TickerStore {
         self.entries
             .get(&ticker_info)?
             .klines
+            .0
             .get(&timeframe)?
             .bars
             .keys()
@@ -307,7 +341,7 @@ impl TickerStore {
         let Some(entry) = self.entries.get(&ticker) else {
             return (None, None);
         };
-        let series = |tf| entry.klines.get(&tf).filter(|s| !s.bars.is_empty());
+        let series = |tf| entry.klines.0.get(&tf).filter(|s| !s.bars.is_empty());
         let direct = series(timeframe);
         if timeframe == Timeframe::M1 {
             return (direct, None);
@@ -370,7 +404,7 @@ impl TickerStore {
         ticker: TickerInfo,
         timeframe: Timeframe,
     ) -> Option<DirectOiSeries> {
-        self.entries.get(&ticker)?.oi.get(&timeframe).cloned()
+        self.entries.get(&ticker)?.oi.0.get(&timeframe).cloned()
     }
 
     pub fn kline_version(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<(u64, u64)> {
@@ -399,7 +433,7 @@ impl TickerStore {
             return vec![(start, end)];
         };
 
-        entry.klines.get(&timeframe).map_or_else(
+        entry.klines.0.get(&timeframe).map_or_else(
             || vec![(start, end)],
             |series| series.missing_ranges(timeframe, start, end),
         )
@@ -419,7 +453,7 @@ impl TickerStore {
         let Some(series) = self
             .entries
             .get(&ticker_info)
-            .and_then(|entry| entry.oi.get(&timeframe))
+            .and_then(|entry| entry.oi.0.get(&timeframe))
         else {
             return vec![(from, to)];
         };
@@ -444,18 +478,15 @@ impl TickerStore {
             return;
         }
 
-        let seq = self.next_access();
-        let next_gen = self.next_generation();
-        let rev = self.next_kline_rev();
-        let entry = self.entries.entry(ticker_info).or_default();
-        entry.last_accessed = seq;
+        let (entry, seq) = self.entry_mut(ticker_info);
 
         let series = entry
             .klines
+            .0
             .entry(timeframe)
-            .or_insert_with(|| DirectKlineSeries::new(next_gen));
+            .or_insert_with(|| DirectKlineSeries::new(seq));
         for &bar in klines {
-            series.write_kline(bar, CandleSource::RestClosed, rev);
+            series.write_kline(bar, CandleSource::RestClosed, seq);
         }
     }
 
@@ -469,14 +500,11 @@ impl TickerStore {
             return;
         }
 
-        let seq = self.next_access();
-        let entry = self.entries.entry(ticker_info).or_default();
-        entry.last_accessed = seq;
+        let (entry, seq) = self.entry_mut(ticker_info);
 
-        let oi = entry.oi.entry(timeframe).or_default();
+        let oi = entry.oi.0.entry(timeframe).or_default();
         if oi.insert_batch(series) {
-            self.oi_seq = self.oi_seq.wrapping_add(1).max(1);
-            oi.rev = self.oi_seq;
+            oi.rev = seq;
         }
     }
 
@@ -486,17 +514,14 @@ impl TickerStore {
         timeframe: Timeframe,
         kline: Kline,
     ) {
-        let seq = self.next_access();
-        let next_gen = self.next_generation();
-        let rev = self.next_kline_rev();
-        let entry = self.entries.entry(ticker_info).or_default();
-        entry.last_accessed = seq;
+        let (entry, seq) = self.entry_mut(ticker_info);
 
         entry
             .klines
+            .0
             .entry(timeframe)
-            .or_insert_with(|| DirectKlineSeries::new(next_gen))
-            .write_kline(kline, CandleSource::Live, rev);
+            .or_insert_with(|| DirectKlineSeries::new(seq))
+            .write_kline(kline, CandleSource::Live, seq);
     }
 }
 
