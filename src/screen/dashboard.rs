@@ -21,7 +21,7 @@ use data::{
     stream::PersistStreamKind,
 };
 use exchange::{
-    PushFrequency, StreamPairKind, TickerInfo, Timeframe, Trade,
+    PushFrequency, StreamPairKind, TickerInfo, Timeframe,
     adapter::{
         AdapterHandles, MAX_KLINE_STREAMS_PER_STREAM, MAX_TRADE_TICKERS_PER_STREAM, StreamConfig,
         StreamKind, StreamTicksize, UniqueStreams,
@@ -688,7 +688,7 @@ impl Dashboard {
         let synced =
             self.borrow_synced_settings(main_window, content_kind, Some((window, selected_pane)));
 
-        let (streams, task) = {
+        {
             let Some(state) = self.get_mut_pane(main_window, window, selected_pane) else {
                 return Task::none();
             };
@@ -703,20 +703,16 @@ impl Dashboard {
                 state.settings.visual_config = None;
             }
 
-            let streams =
-                state.set_content_and_streams(vec![ticker_info], content_kind, ticker_store);
+            state.set_content_and_streams(vec![ticker_info], content_kind, ticker_store);
 
             if let Some(snapshot) = &synced {
                 let _ = state
                     .content
                     .apply_settings_snapshot(snapshot, ticker_store);
             }
+        }
 
-            (streams, Task::none())
-        };
-
-        self.streams.extend(streams.iter());
-        task
+        self.refresh_streams(main_window)
     }
 
     pub fn init_focused_pane(
@@ -848,18 +844,17 @@ impl Dashboard {
         tickers
     }
 
-    pub fn trade_retention_interests(
-        &self,
-        main_window: window::Id,
-    ) -> Vec<data::store::TradeInterest> {
-        self.iter_all_panes(main_window)
-            .flat_map(|(_, _, state)| match &state.content {
-                pane::Content::Kline {
-                    chart: Some(chart), ..
-                } => chart.trade_retention_interests(),
-                _ => Vec::new(),
-            })
-            .collect()
+    pub fn trade_fetch_interests(&self, main_window: window::Id) -> Vec<fetcher::TradeInterest> {
+        fetcher::TradeInterest::merge(
+            self.iter_all_panes(main_window)
+                .flat_map(|(_, _, state)| match &state.content {
+                    pane::Content::Kline {
+                        chart: Some(chart), ..
+                    } => chart.trade_fetch_interests(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+        )
     }
 
     pub fn trade_fetch_demands(
@@ -915,12 +910,15 @@ impl Dashboard {
         by_ticker
     }
 
-    pub fn active_trade_tickers(
+    pub fn historical_trade_tickers(
         &self,
         main_window: window::Id,
     ) -> rustc_hash::FxHashSet<TickerInfo> {
         let mut tickers = rustc_hash::FxHashSet::default();
         for (_, _, pane_state) in self.iter_all_panes(main_window) {
+            if !matches!(pane_state.content, pane::Content::Kline { .. }) {
+                continue;
+            }
             for stream in pane_state.streams.ready_iter().into_iter().flatten() {
                 if let StreamKind::Trades { ticker_info } = *stream {
                     tickers.insert(ticker_info);
@@ -940,31 +938,6 @@ impl Dashboard {
             if pane_state.matches_stream(stream) {
                 pane_state.content.sync_depth_from_store(depth);
             }
-        }
-    }
-
-    pub fn buffer_live_trades(
-        &mut self,
-        stream: &StreamKind,
-        buffer: std::sync::Arc<[Trade]>,
-        main_window: window::Id,
-    ) -> Task<Message> {
-        let mut found_match = false;
-
-        self.iter_all_panes_mut(main_window)
-            .for_each(|(_, _, pane_state)| {
-                if pane_state.matches_stream(stream) {
-                    pane_state
-                        .content
-                        .buffer_live_trades(stream, std::sync::Arc::clone(&buffer));
-                    found_match = true;
-                }
-            });
-
-        if found_match {
-            Task::none()
-        } else {
-            self.refresh_streams(main_window)
         }
     }
 

@@ -45,7 +45,7 @@ pub(super) struct TradeEditSpan {
 #[derive(Debug, Default)]
 pub(super) struct TickerTradeEdits {
     edits: VecDeque<TradeEditSpan>,
-    earliest_tracked_generation: u64,
+    pub(super) earliest_tracked_generation: u64,
 }
 
 impl TickerTradeEdits {
@@ -65,13 +65,13 @@ impl TickerTradeEdits {
 
 impl TickerStore {
     pub fn initial_tick_anchor(&self, ticker: TickerInfo) -> Option<TradeAnchor> {
-        let minutes = self.trades.minutes.get(&ticker)?;
+        let minutes = &self.entries.get(&ticker)?.trades.history.minutes;
         let (&latest_min, latest_block) = minutes.iter().rev().find(|(_, b)| !b.rows.is_empty())?;
         let latest_time = latest_block.rows.last()?.time;
-        let live_tail = self.active_live_tail(ticker);
+        let live = self.active_live_span(ticker);
 
         let end = latest_time.saturating_add(1);
-        let mut start = latest_block.covered_segment_start(live_tail, end);
+        let mut start = latest_block.covered_segment_start(live, end);
         if start == end {
             // Disconnect repair retracts coverage but keeps the executions available for a warm start.
             let floor = end.saturating_sub(DISCONNECT_REPAIR_OVERLAP_MS);
@@ -88,7 +88,7 @@ impl TickerStore {
                 let Some(block) = minutes.get(&previous) else {
                     break;
                 };
-                let earlier = block.covered_segment_start(live_tail, minute);
+                let earlier = block.covered_segment_start(live, minute);
                 if earlier >= minute {
                     break;
                 }
@@ -113,9 +113,9 @@ impl TickerStore {
     }
 
     pub(crate) fn contains_tick_anchor(&self, ticker: TickerInfo, anchor: TradeAnchor) -> bool {
-        self.trades
-            .minutes
+        self.entries
             .get(&ticker)
+            .map(|entry| &entry.trades.history.minutes)
             .and_then(|minutes| minutes.get(&anchor.time.floor_to(Timeframe::M1)))
             .is_some_and(|block| {
                 let start = block.rows.partition_point(|r| r.time < anchor.time);
@@ -134,7 +134,14 @@ impl TickerStore {
         let revision = self.trade_revision(ticker);
         let time = revision.last_time?;
         let (minute, len) = revision.tail?;
-        let rows = &self.trades.minutes.get(&ticker)?.get(&minute)?.rows;
+        let rows = &self
+            .entries
+            .get(&ticker)?
+            .trades
+            .history
+            .minutes
+            .get(&minute)?
+            .rows;
         let offset_in_ms = len - rows.partition_point(|row| row.time < time);
         Some(TickSessionCursor {
             revision,
@@ -163,12 +170,15 @@ impl TickerStore {
         }
 
         if cursor.revision.generation != current_rev.generation
-            && let Some(edits) = self.trades.tick_edits.get(&ticker)
-            && (cursor.revision.generation < edits.earliest_tracked_generation
-                || edits.edits.iter().any(|edit| {
-                    edit.generation > cursor.revision.generation
-                        && edit.to_time > cursor.anchor.time
-                }))
+            && self.entries.get(&ticker).is_none_or(|entry| {
+                let edits = &entry.trades.history.tick_edits;
+                current_rev.tail.is_none()
+                    || cursor.revision.generation < edits.earliest_tracked_generation
+                    || edits.edits.iter().any(|edit| {
+                        edit.generation > cursor.revision.generation
+                            && edit.to_time > cursor.anchor.time
+                    })
+            })
         {
             return TickSessionChange::Rebuild;
         }
@@ -193,7 +203,11 @@ impl TickerStore {
         from: TradeAnchor,
         mut f: impl FnMut(&[Trade]),
     ) {
-        let Some(minutes) = self.trades.minutes.get(&ticker) else {
+        let Some(minutes) = self
+            .entries
+            .get(&ticker)
+            .map(|entry| &entry.trades.history.minutes)
+        else {
             return;
         };
         let start_min = from.time.floor_to(Timeframe::M1);

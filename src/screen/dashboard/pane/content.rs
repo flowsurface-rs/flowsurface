@@ -20,81 +20,17 @@ use data::{
     chart::Basis,
     layout::pane::{ContentKind, Settings, VisualConfig},
 };
-use exchange::{TickerInfo, Timeframe, Trade, adapter::StreamKind};
+use exchange::{TickerInfo, Timeframe};
 use iced::{
     Alignment, Element,
     widget::{button, pane_grid, row, space},
 };
-use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::Instant;
 
 use heatmap::HeatmapContent;
 use kline::{ChartCommand, KlineChart};
 use ladder::Ladder;
 use timesales::TimeAndSales;
-
-const MAX_BUFFERED_TRADES: usize = 500_000;
-
-pub(super) struct BufferedTradeBatch {
-    pub(super) ticker: TickerInfo,
-    trades: Arc<[Trade]>,
-    offset: usize,
-}
-
-impl BufferedTradeBatch {
-    pub(super) fn remaining(&self) -> &[Trade] {
-        &self.trades[self.offset..]
-    }
-
-    fn remaining_len(&self) -> usize {
-        self.trades.len().saturating_sub(self.offset)
-    }
-}
-
-#[derive(Default)]
-struct TradeBuffer {
-    batches: VecDeque<BufferedTradeBatch>,
-    buffered_len: usize,
-}
-
-impl TradeBuffer {
-    fn buffer(&mut self, ticker: TickerInfo, trades: Arc<[Trade]>) {
-        if trades.is_empty() {
-            return;
-        }
-
-        self.buffered_len += trades.len();
-        self.batches.push_back(BufferedTradeBatch {
-            ticker,
-            trades,
-            offset: 0,
-        });
-
-        let mut excess = self.buffered_len.saturating_sub(MAX_BUFFERED_TRADES);
-        while excess > 0 {
-            let Some(mut front) = self.batches.pop_front() else {
-                break;
-            };
-
-            let len = front.remaining_len();
-            if len > excess {
-                front.offset += excess;
-                self.buffered_len -= excess;
-                self.batches.push_front(front);
-                break;
-            }
-
-            self.buffered_len -= len;
-            excess -= len;
-        }
-    }
-
-    fn take(&mut self) -> VecDeque<BufferedTradeBatch> {
-        self.buffered_len = 0;
-        std::mem::take(&mut self.batches)
-    }
-}
 
 #[derive(Default)]
 pub enum Content {
@@ -301,7 +237,7 @@ impl Content {
         let invalidate_interval = self.update_interval();
         let last_tick = self.last_tick();
 
-        self.sync_and_drain(ticker_store, now);
+        self.sync_from_store(ticker_store, now);
 
         if mode == TickMode::SyncOnly {
             return None;
@@ -348,7 +284,7 @@ impl Content {
         }
     }
 
-    fn sync_and_drain(&mut self, ticker_store: &data::TickerStore, now: Instant) {
+    fn sync_from_store(&mut self, ticker_store: &data::TickerStore, now: Instant) {
         self.sync_depth_from_store(ticker_store.depth_view());
         match self {
             Content::Kline {
@@ -357,12 +293,12 @@ impl Content {
                 chart.refresh_market(ticker_store, now);
             }
             Content::Ladder(Some(panel)) => {
-                panel.drain_trades();
+                panel.sync_trades(ticker_store);
             }
             Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                chart.drain_trades();
+                chart.sync_trades(ticker_store);
             }
-            Content::TimeAndSales(Some(panel)) => panel.drain_trades(),
+            Content::TimeAndSales(Some(panel)) => panel.sync_trades(ticker_store),
             _ => {}
         }
     }
@@ -374,27 +310,6 @@ impl Content {
                 chart.sync_depth_from_store(depth)
             }
             _ => {}
-        }
-    }
-
-    pub fn buffer_live_trades(&mut self, stream: &StreamKind, trades: Arc<[Trade]>) {
-        match self {
-            Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                chart.buffer_trades(trades);
-            }
-            Self::ShaderHeatmap(HeatmapContent::Parked(_)) => {}
-            Self::TimeAndSales(panel) => {
-                if let Some(panel) = panel {
-                    panel.buffer_trades(stream.ticker_info(), trades);
-                }
-            }
-            Self::Ladder(panel) => {
-                if let Some(panel) = panel {
-                    panel.buffer_trades(trades);
-                }
-            }
-            Self::Kline { .. } => {}
-            _ => log::error!("No chart found for the stream: {stream:?}"),
         }
     }
 

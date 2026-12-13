@@ -274,17 +274,11 @@ impl Flowsurface {
                     }
                     exchange::Event::TradesReceived(stream, _update_t, buffer) => {
                         let ticker = stream.ticker_info();
-                        let shared: Arc<[exchange::Trade]> = Arc::from(buffer);
-                        self.ticker_store.push_trades(ticker, &shared);
-                        self.ticker_store.enforce_high_water(Some(ticker));
-
-                        if let Some(msg) = self.audio_stream.try_play_sound(&stream, &shared) {
+                        if let Some(msg) = self.audio_stream.try_play_sound(&stream, &buffer) {
                             self.notifications.push(Toast::error(msg));
                         }
-
-                        let task = dashboard.buffer_live_trades(&stream, shared, main_window_id);
-
-                        return self.map_dashboard_task(task, None);
+                        self.ticker_store.push_trades(ticker, buffer);
+                        return Task::none();
                     }
                     exchange::Event::KlineReceived(stream, kline) => {
                         if let exchange::adapter::StreamKind::Kline {
@@ -315,7 +309,6 @@ impl Flowsurface {
                     } => {
                         self.ticker_store
                             .insert_trade_history(ticker, from, to, batch);
-                        self.ticker_store.enforce_high_water(None);
                     }
                     connector::fetcher::FetchEvent::OpenInterest {
                         ticker,
@@ -1037,23 +1030,25 @@ impl Flowsurface {
         }
         self.last_store_maintenance = Some(now);
 
-        self.refresh_trade_retention();
         self.ticker_store.enforce_budget(None);
 
         let mut tasks = Vec::new();
-        let gaps = self
-            .layout_manager
-            .active_dashboard_mut()
-            .map_or_else(Vec::new, |dashboard| {
-                dashboard.trade_fetch_demands(
-                    &self.ticker_store,
-                    self.main_window.id,
-                    connector::fetcher::is_trade_fetch_enabled(),
-                )
-            });
+        let (interests, gaps) =
+            self.layout_manager
+                .active_dashboard_mut()
+                .map_or_else(Default::default, |dashboard| {
+                    (
+                        dashboard.trade_fetch_interests(self.main_window.id),
+                        dashboard.trade_fetch_demands(
+                            &self.ticker_store,
+                            self.main_window.id,
+                            connector::fetcher::is_trade_fetch_enabled(),
+                        ),
+                    )
+                });
         tasks.push(
             self.fetch_coordinator
-                .dispatch_trade_interests(&self.data_sources, &self.ticker_store, gaps)
+                .dispatch_trade_interests(&self.data_sources, &self.ticker_store, &interests, gaps)
                 .map(Message::FetchEvent),
         );
 
@@ -1089,16 +1084,6 @@ impl Flowsurface {
         Task::batch(tasks)
     }
 
-    fn refresh_trade_retention(&mut self) -> bool {
-        let interests = self
-            .layout_manager
-            .active_dashboard_mut()
-            .map_or_else(Vec::new, |dashboard| {
-                dashboard.trade_retention_interests(self.main_window.id)
-            });
-        self.ticker_store.set_trade_interests(interests)
-    }
-
     fn refresh_store_policy(&mut self) {
         let main_window = self.main_window.id;
         let (tickers, trade_tickers, active_keys) = self
@@ -1107,14 +1092,14 @@ impl Flowsurface {
             .map_or_else(Default::default, |dashboard| {
                 (
                     dashboard.active_tickers(main_window),
-                    dashboard.active_trade_tickers(main_window),
+                    dashboard.historical_trade_tickers(main_window),
                     dashboard.active_fetch_keys(main_window),
                 )
             });
         self.fetch_coordinator.reconcile(&active_keys);
         self.ticker_store.set_pinned(tickers);
-        self.ticker_store.set_active_trade_streams(trade_tickers);
-        self.refresh_trade_retention();
+        self.ticker_store
+            .set_historical_trade_tickers(trade_tickers);
         self.ticker_store.enforce_budget(None);
     }
 

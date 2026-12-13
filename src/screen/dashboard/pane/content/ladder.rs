@@ -1,6 +1,5 @@
 use crate::style;
 use data::panel::ladder::{ChaseTracker, Config, GroupedDepth, Side, TradeStore};
-use exchange::Trade;
 use exchange::unit::qty::Qty;
 use exchange::unit::{Price, PriceStep};
 use exchange::{TickerInfo, UnixMs, depth::Depth};
@@ -91,7 +90,7 @@ pub struct Ladder {
     last_exchange_ts_ms: Option<UnixMs>,
     orderbook: [GroupedDepth; 2],
     trades: TradeStore,
-    pending_trades: super::TradeBuffer,
+    trade_cursor: data::store::LiveTradeCursor,
     pending_tick_size: Option<PriceStep>,
     raw_price_spread: Option<Price>,
 }
@@ -100,7 +99,7 @@ impl Ladder {
     pub fn new(config: Option<Config>, ticker_info: TickerInfo, step: PriceStep) -> Self {
         Self {
             trades: TradeStore::new(),
-            pending_trades: Default::default(),
+            trade_cursor: Default::default(),
             config: config.unwrap_or_default(),
             ticker_info,
             depth_subscription: None,
@@ -137,17 +136,13 @@ impl Ladder {
         }
     }
 
-    pub fn insert_trades(&mut self, buffer: &[Trade]) {
-        self.trades.insert_trades(buffer, self.step);
-    }
-
-    pub fn buffer_trades(&mut self, trades: std::sync::Arc<[Trade]>) {
-        self.pending_trades.buffer(self.ticker_info, trades);
-    }
-
-    pub fn drain_trades(&mut self) {
-        for batch in self.pending_trades.take() {
-            self.insert_trades(batch.remaining());
+    pub(super) fn sync_trades(&mut self, store: &data::TickerStore) {
+        for (_, rows) in store.live_trades(self.ticker_info, &mut self.trade_cursor) {
+            self.trades.insert_trades(rows, self.step);
+        }
+        if let Some(now) = self.last_exchange_ts_ms {
+            self.trades
+                .maybe_cleanup(now, self.config.trade_retention, self.step);
         }
     }
 

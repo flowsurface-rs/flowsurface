@@ -17,6 +17,40 @@ use crate::connector::client::{DataSources, ServerClient};
 pub use data::TradeFetchMode;
 pub use data::chart::kline::FetchRange;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TradeInterest {
+    pub ticker: TickerInfo,
+    pub range: (UnixMs, UnixMs),
+}
+
+impl TradeInterest {
+    fn overlaps(&self, ticker: TickerInfo, from: UnixMs, to: UnixMs) -> bool {
+        self.ticker == ticker
+            && from < to
+            && self.range.0 < self.range.1
+            && self.range.0 < to
+            && from < self.range.1
+    }
+
+    pub fn merge(mut interests: Vec<Self>) -> Vec<Self> {
+        interests.retain(|interest| interest.range.0 < interest.range.1);
+        interests.sort_unstable();
+        let mut merged: Vec<TradeInterest> = Vec::new();
+        for interest in interests {
+            if let Some(previous) = merged.last_mut()
+                && previous.ticker == interest.ticker
+                && interest.range.0 <= previous.range.1
+            {
+                previous.range.1 = previous.range.1.max(interest.range.1);
+            } else {
+                merged.push(interest);
+            }
+        }
+
+        merged
+    }
+}
+
 static TRADE_FETCH_MODE: RwLock<TradeFetchMode> = RwLock::new(TradeFetchMode::Off);
 
 const ARROW_LIMIT: usize = 400_000;
@@ -252,14 +286,11 @@ impl FetchCoordinator {
         &mut self,
         sources: &DataSources,
         store: &TickerStore,
+        interests: &[TradeInterest],
         gaps: impl IntoIterator<Item = FetchDemand>,
     ) -> Task<FetchEvent> {
         let fetch_enabled = is_trade_fetch_enabled();
-        let interests = if fetch_enabled {
-            store.trade_interests()
-        } else {
-            &[]
-        };
+        let interests = if fetch_enabled { interests } else { &[] };
         for (key, states) in &mut self.entries {
             if let FetchKey::Trades { ticker } = key {
                 states.retain(|state| match state {

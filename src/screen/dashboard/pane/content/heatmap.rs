@@ -92,7 +92,7 @@ pub struct HeatmapShader {
     depth_cursor: u64,
     pub config: data::chart::heatmap::Config,
     trades: HeatmapTrades,
-    pending_trades: super::TradeBuffer,
+    trade_cursor: data::store::LiveTradeCursor,
     depth_history: HistoricalDepth,
 
     base_price: Option<Price>,
@@ -150,7 +150,7 @@ impl HeatmapShader {
             depth_subscription: None,
             depth_cursor: 0,
             trades,
-            pending_trades: Default::default(),
+            trade_cursor: Default::default(),
             base_price: None,
             clock: view::ExchangeClock::Uninit,
             y_axis_gutter: DEFAULT_Y_AXIS_GUTTER,
@@ -575,14 +575,13 @@ impl HeatmapShader {
         self.try_rebuild_instances();
     }
 
-    pub(super) fn buffer_trades(&mut self, trades: std::sync::Arc<[Trade]>) {
-        self.pending_trades.buffer(self.ticker_info, trades);
-    }
-
-    pub(super) fn drain_trades(&mut self) {
-        for batch in self.pending_trades.take() {
-            self.insert_trades(batch.remaining().iter());
-        }
+    pub(super) fn sync_trades(&mut self, store: &data::TickerStore) {
+        let cutoff = self.history_cutoff();
+        let trades = store
+            .live_trades(self.ticker_info, &mut self.trade_cursor)
+            .flat_map(|(_, rows)| rows)
+            .filter(|trade| cutoff.is_none_or(|start| trade.time >= start));
+        self.insert_trades(trades);
     }
 
     pub fn indicator_config(&self) -> &HeatmapIndicatorConfig {

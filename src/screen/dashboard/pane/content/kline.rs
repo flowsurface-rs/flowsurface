@@ -51,7 +51,7 @@ use data::chart::kline::{
     LineStrokeStyle, SeriesColor, SettingsSnapshot, visible_window,
 };
 
-use data::store::TradeInterest;
+use crate::connector::fetcher::TradeInterest;
 use exchange::adapter::StreamKind;
 use exchange::{TickMultiplier, TickerInfo, UnixMs};
 
@@ -1234,10 +1234,8 @@ impl KlineChart {
         lines
     }
 
-    pub(in crate::screen::dashboard) fn trade_retention_interests(&self) -> Vec<TradeInterest> {
+    pub(in crate::screen::dashboard) fn trade_fetch_interests(&self) -> Vec<TradeInterest> {
         let Basis::Time(timeframe) = self.basis else {
-            // Active tick sessions protect their retained [anchor, now] window so
-            // index-anchored drawings stay valid across unrelated store evictions.
             return self
                 .data
                 .series()

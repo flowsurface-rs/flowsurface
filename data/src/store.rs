@@ -6,29 +6,27 @@ mod trades;
 pub use depth::{DepthSubscription, DepthView};
 pub use klines::{CandleChange, Candles};
 pub use tick_cursor::{TickSessionChange, TickSessionCursor, TradeAnchor};
-pub use trades::{TradeChange, TradeInterest, TradeRevision};
+pub use trades::{LiveTradeCursor, TradeChange, TradeRevision};
 
 use depth::StoredDepth;
 use exchange::{PushFrequency, TickerInfo, Timeframe, adapter::StreamTicksize};
 pub(crate) use klines::DirectOiSeries;
 use klines::{DirectKlineSeries, StoredKline};
 use rustc_hash::{FxHashMap, FxHashSet};
-use trades::{MAX_UNUSED_TRADE_BYTES, StoredTrades};
+use trades::StoredTrades;
 
 const MAX_STORE_BYTES: usize = 256 << 20;
-const EMERGENCY_UNUSED_HEADROOM: usize = 16 << 20;
 
 #[derive(Debug, Default)]
 pub struct TickerStore {
     entries: FxHashMap<TickerInfo, TickerEntry>,
     pinned: FxHashSet<TickerInfo>,
-    active_trade_streams: FxHashSet<TickerInfo>,
+    historical_trade_tickers: FxHashSet<TickerInfo>,
     access_seq: u64,
     depth_seq: u64,
     oi_seq: u64,
     kline_rev: u64,
     next_series_generation: u64,
-    trades: StoredTrades,
 }
 
 impl TickerStore {
@@ -57,50 +55,18 @@ impl TickerStore {
         self.pinned.extend(tickers);
     }
 
-    pub fn set_active_trade_streams(&mut self, tickers: FxHashSet<TickerInfo>) {
-        for &prev in &self.active_trade_streams {
-            if !tickers.contains(&prev) {
-                self.trades.break_live_coverage(prev);
+    pub fn set_historical_trade_tickers(&mut self, tickers: FxHashSet<TickerInfo>) {
+        let previous = std::mem::replace(&mut self.historical_trade_tickers, tickers);
+        for ticker in previous {
+            if !self.historical_trade_tickers.contains(&ticker) {
+                self.break_live_trade_coverage(ticker);
             }
         }
-        self.active_trade_streams = tickers;
     }
 
-    fn total_bytes(&self) -> usize {
-        self.entries
-            .values()
-            .map(TickerEntry::approx_bytes)
-            .sum::<usize>()
-            + self.trades.bytes()
-    }
-
-    /// Apply memory limits after the caller updates active chart protection.
     pub fn enforce_budget(&mut self, keep: Option<TickerInfo>) {
-        self.enforce_budget_with_limits(keep, MAX_STORE_BYTES, MAX_UNUSED_TRADE_BYTES);
-    }
-
-    pub fn enforce_high_water(&mut self, keep: Option<TickerInfo>) {
-        if self.trades.unused_bytes > MAX_UNUSED_TRADE_BYTES + EMERGENCY_UNUSED_HEADROOM {
-            self.enforce_budget(keep);
-        }
-    }
-
-    fn enforce_budget_with_limits(
-        &mut self,
-        keep: Option<TickerInfo>,
-        total_limit: usize,
-        unused_limit: usize,
-    ) {
-        let before = self.trades.bytes();
-        let mut total = self.total_bytes();
-        self.trades.drop_unused(
-            self.trades
-                .unused_bytes
-                .saturating_sub(unused_limit)
-                .max(total.saturating_sub(total_limit)),
-        );
-        total -= before - self.trades.bytes();
-        if total <= total_limit {
+        let mut total: usize = self.entries.values().map(TickerEntry::approx_bytes).sum();
+        if total <= MAX_STORE_BYTES {
             return;
         }
 
@@ -112,7 +78,7 @@ impl TickerStore {
             .collect();
         candidates.sort_unstable();
         for (_, ticker) in candidates {
-            if total <= total_limit {
+            if total <= MAX_STORE_BYTES {
                 break;
             }
             if let Some(entry) = self.entries.remove(&ticker) {
@@ -127,6 +93,7 @@ struct TickerEntry {
     klines: FxHashMap<Timeframe, DirectKlineSeries>,
     oi: FxHashMap<Timeframe, DirectOiSeries>,
     depths: FxHashMap<(StreamTicksize, PushFrequency), StoredDepth>,
+    trades: StoredTrades,
     last_accessed: u64,
 }
 
@@ -162,6 +129,6 @@ impl TickerEntry {
             })
             .sum();
 
-        kline_bytes + oi_bytes + depth_bytes
+        kline_bytes + oi_bytes + depth_bytes + self.trades.approx_bytes()
     }
 }
