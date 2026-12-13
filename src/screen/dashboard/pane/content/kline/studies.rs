@@ -149,8 +149,8 @@ impl StudyState {
             }
             StudyDataSource::Trades => {
                 let series = data.base_series();
-                let trades = series.map(|s| s.tick_trade_log()).unwrap_or_default();
-                let trade_sequence_id = series.map(|series| series.trade_sequence_id());
+                let tick_anchor = series.and_then(|s| s.tick_session_anchor());
+                let trade_cache_revision = series.map(|series| series.trade_data_revision());
                 let (trade_revision, tick_identity) = self.tpo_source_inputs(basis, data);
 
                 let profile_status = move |_: UnixMs, end: UnixMs| {
@@ -162,10 +162,10 @@ impl StudyState {
                 };
 
                 self.profiles.rebuild_tpo_from_trades(
-                    basis.is_time().then_some(ticker_store),
+                    ticker_store,
                     Some(study),
-                    trades,
-                    trade_sequence_id,
+                    tick_anchor,
+                    trade_cache_revision,
                     price_step,
                     now,
                     data.base_ticker(),
@@ -269,16 +269,13 @@ impl StudyState {
         &self,
         basis: Basis,
         data: &KlineData,
-    ) -> (
-        Option<data::store::TradeRevision>,
-        Option<(uuid::Uuid, usize)>,
-    ) {
+    ) -> (Option<data::store::TradeRevision>, Option<(u64, usize)>) {
         match basis {
             Basis::Time(_) => (data.base_series().and_then(|s| s.trade_revision()), None),
             Basis::Tick(_) => {
                 let tick = data
                     .base_series()
-                    .map(|series| (series.trade_sequence_id(), series.tick_trade_log().len()));
+                    .map(|series| (series.trade_data_revision(), series.tick_session_count()));
                 (None, tick)
             }
         }

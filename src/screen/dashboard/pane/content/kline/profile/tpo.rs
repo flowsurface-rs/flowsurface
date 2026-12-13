@@ -13,10 +13,7 @@ use super::TpoEditCommand;
 pub(super) enum TpoSourceIdentity {
     Kline(Option<(u64, u64)>),
     Trades(data::store::TradeRevision),
-    Tick {
-        sequence_id: uuid::Uuid,
-        log_len: usize,
-    },
+    Tick { data_revision: u64, log_len: usize },
 }
 
 fn build_compatible(previous: &TpoBuildKey, next: &TpoBuildKey) -> bool {
@@ -34,14 +31,14 @@ fn identity_forces_full(previous: &TpoSourceIdentity, next: &TpoSourceIdentity) 
         (TpoSourceIdentity::Trades(_), TpoSourceIdentity::Trades(_)) => false,
         (
             TpoSourceIdentity::Tick {
-                sequence_id: previous_id,
+                data_revision: previous_rev,
                 log_len: previous_len,
             },
             TpoSourceIdentity::Tick {
-                sequence_id: next_id,
+                data_revision: next_rev,
                 log_len: next_len,
             },
-        ) => previous_id != next_id || next_len < previous_len,
+        ) => previous_rev != next_rev || next_len < previous_len,
         _ => true,
     }
 }
@@ -85,7 +82,7 @@ pub(super) struct TpoState {
     rebuild_state: TpoRebuildState,
     last_rebuild_source: Option<UnixMs>,
     trade_cache: Option<TradeTpoCache>,
-    trade_cache_sequence_id: Option<uuid::Uuid>,
+    trade_cache_revision: Option<u64>,
 }
 
 impl TpoState {
@@ -103,7 +100,7 @@ impl TpoState {
         self.rebuild_state = TpoRebuildState::Clean;
         self.last_rebuild_source = None;
         self.trade_cache = None;
-        self.trade_cache_sequence_id = None;
+        self.trade_cache_revision = None;
         changed
     }
 
@@ -130,7 +127,7 @@ impl TpoState {
         };
 
         self.trade_cache = None;
-        self.trade_cache_sequence_id = None;
+        self.trade_cache_revision = None;
         let settings = TpoProfileSettings {
             anchor,
             letter_period,
@@ -186,10 +183,10 @@ impl TpoState {
 
     pub(super) fn rebuild_trades(
         &mut self,
-        store: Option<&data::TickerStore>,
+        store: &data::TickerStore,
         study: Option<KlineStudy>,
-        trades: &[Trade],
-        trade_sequence_id: Option<uuid::Uuid>,
+        tick_anchor: Option<data::store::TradeAnchor>,
+        trade_cache_revision: Option<u64>,
         price_step: PriceStep,
         now: UnixMs,
         ticker: exchange::TickerInfo,
@@ -220,10 +217,10 @@ impl TpoState {
             settings,
             edits: self.edits.clone(),
             retained: None,
-            identity,
+            identity: identity.clone(),
         };
         self.prepare_rebuild(&key, now);
-        if self.trade_cache_sequence_id != trade_sequence_id
+        if self.trade_cache_revision != trade_cache_revision
             || self
                 .trade_cache
                 .as_ref()
@@ -231,35 +228,48 @@ impl TpoState {
         {
             self.trade_cache = None;
         }
-        self.trade_cache_sequence_id = trade_sequence_id;
-        let cache_synced = if let Some(store) = store {
-            let previous = self.build_key.as_ref().and_then(|key| match key.identity {
-                TpoSourceIdentity::Trades(rev) if key.ticker == ticker => Some(rev),
-                _ => None,
-            });
-            match store.trade_change(ticker, previous) {
-                data::store::TradeChange::Rebuild => false,
-                data::store::TradeChange::Unchanged => self.trade_cache.is_some(),
-                data::store::TradeChange::Appended(rows) => {
-                    self.mark_live_trades_dirty(&rows);
-                    self.trade_cache.as_mut().is_some_and(|cache| {
-                        cache.append(&rows);
-                        true
-                    })
+        self.trade_cache_revision = trade_cache_revision;
+        let cache_synced = match &identity {
+            TpoSourceIdentity::Trades(_) => {
+                let previous = self.build_key.as_ref().and_then(|key| match key.identity {
+                    TpoSourceIdentity::Trades(rev) if key.ticker == ticker => Some(rev),
+                    _ => None,
+                });
+                match store.trade_change(ticker, previous) {
+                    data::store::TradeChange::Rebuild => false,
+                    data::store::TradeChange::Unchanged => self.trade_cache.is_some(),
+                    data::store::TradeChange::Appended(rows) => {
+                        self.mark_live_trades_dirty(&rows);
+                        self.trade_cache.as_mut().is_some_and(|cache| {
+                            cache.append(&rows);
+                            true
+                        })
+                    }
                 }
             }
-        } else {
-            self.trade_cache
-                .as_mut()
-                .is_some_and(|cache| cache.sync(trades))
+            TpoSourceIdentity::Tick { log_len, .. } => self
+                .trade_cache
+                .as_ref()
+                .is_some_and(|cache| cache.trade_count() == *log_len),
+            TpoSourceIdentity::Kline(_) => false,
         };
         if !cache_synced {
-            let retained = store.map(|s| s.time_chart_trades(ticker));
-            let trades = retained.as_deref().unwrap_or(trades);
-            let cache = match TradeTpoCache::new(trades, settings, self.edits.clone()) {
+            let mut cache = match TradeTpoCache::empty(settings, self.edits.clone()) {
                 Ok(cache) => cache,
                 Err(error) => return self.apply_result(key, Err(error), now),
             };
+            match tick_anchor {
+                Some(anchor) => {
+                    store.for_each_trade_slice_from(ticker, anchor, |slice| {
+                        cache.append(slice);
+                    });
+                }
+                None => {
+                    store.for_each_trade_slice(ticker, |slice| {
+                        cache.append(slice);
+                    });
+                }
+            }
             self.trade_cache = Some(cache);
             self.rebuild_state = TpoRebuildState::Full;
         }

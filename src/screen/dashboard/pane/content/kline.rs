@@ -705,11 +705,14 @@ impl KlineChart {
         {
             return;
         }
-        if let TradeUpdate::TickFrom(start) = changes.base.trades
-            && let Some(series) = self.data.base_series()
-        {
-            self.studies
-                .apply_tick_trades(&series.tick_trade_log()[start..]);
+        match changes.base.trades {
+            TradeUpdate::TickFrom(Some(from)) => {
+                ticker_store.for_each_trade_slice_from(self.data.base_ticker(), from, |slice| {
+                    self.studies.apply_tick_trades(slice);
+                });
+            }
+            TradeUpdate::TickFrom(None) => {}
+            _ => {}
         }
         self.indicators
             .refresh_inputs(&mut self.data, self.basis, requirements.trades, changes);
@@ -1257,6 +1260,8 @@ impl KlineChart {
 
     pub(in crate::screen::dashboard) fn trade_retention_interests(&self) -> Vec<TradeInterest> {
         let Basis::Time(timeframe) = self.basis else {
+            // Active tick sessions protect their retained [anchor, now] window so
+            // index-anchored drawings stay valid across unrelated store evictions.
             return self
                 .data
                 .series()

@@ -4,13 +4,14 @@ use exchange::{
     adapter::StreamTicksize, depth::Depth,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::sync::Arc;
 
 const MAX_STORE_BYTES: usize = 256 << 20;
 const MAX_UNUSED_TRADE_BYTES: usize = 64 << 20;
 const EMERGENCY_UNUSED_HEADROOM: usize = 16 << 20;
 const DISCONNECT_REPAIR_OVERLAP_MS: u64 = 2_000;
+const MAX_TRACKED_EDITS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CandleSource {
@@ -195,6 +196,27 @@ struct TradeMinute {
 }
 
 impl TradeMinute {
+    fn covered_segment_start(&self, live_tail: Option<UnixMs>, mut cur: UnixMs) -> UnixMs {
+        loop {
+            let mut next = cur;
+            for (s, e) in self
+                .attempted
+                .iter()
+                .copied()
+                .chain(self.live_observed.iter().copied())
+                .chain(live_tail.map(|t| (t, UnixMs::new(u64::MAX))))
+            {
+                if s < next && e >= cur {
+                    next = s;
+                }
+            }
+            if next == cur {
+                return cur;
+            }
+            cur = next;
+        }
+    }
+
     fn byte_size(&self) -> usize {
         TRADE_MINUTE_BYTES
             + self.rows.capacity() * std::mem::size_of::<Trade>()
@@ -209,10 +231,69 @@ struct LiveTradeSession {
     last_time: Option<UnixMs>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TradeAnchor {
+    pub time: UnixMs,
+    pub offset_in_ms: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickSessionCursor {
+    pub revision: TradeRevision,
+    pub anchor: TradeAnchor,
+    pub end: TradeAnchor,
+    pub count: usize,
+}
+
+impl TickSessionCursor {
+    pub fn last_time(&self) -> UnixMs {
+        self.end.time
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickSessionChange {
+    Unchanged,
+    Acknowledge(TradeRevision),
+    Appended {
+        from: TradeAnchor,
+        next: TickSessionCursor,
+    },
+    Rebuild,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TradeEditSpan {
+    generation: u64,
+    to_time: UnixMs,
+}
+
+#[derive(Debug, Default)]
+struct TickerTradeEdits {
+    edits: VecDeque<TradeEditSpan>,
+    earliest_tracked_generation: u64,
+}
+
+impl TickerTradeEdits {
+    fn record(&mut self, generation: u64, to_time: UnixMs) {
+        if self.edits.len() == MAX_TRACKED_EDITS
+            && let Some(popped) = self.edits.pop_front()
+        {
+            self.earliest_tracked_generation =
+                self.earliest_tracked_generation.max(popped.generation);
+        }
+        self.edits.push_back(TradeEditSpan {
+            generation,
+            to_time,
+        });
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct StoredTrades {
     minutes: FxHashMap<TickerInfo, BTreeMap<UnixMs, TradeMinute>>,
     live_sessions: FxHashMap<TickerInfo, LiveTradeSession>,
+    tick_edits: FxHashMap<TickerInfo, TickerTradeEdits>,
     bytes: usize,
     unused_bytes: usize,
     unused_minutes: BTreeSet<(UnixMs, TickerInfo)>,
@@ -271,8 +352,9 @@ impl StoredTrades {
         self.changes.get(&ticker).copied().unwrap_or_default()
     }
 
-    fn reset_revision(&mut self, ticker: TickerInfo) {
+    fn reset_revision(&mut self, ticker: TickerInfo) -> u64 {
         self.next_revision += 1;
+        let generation = self.next_revision;
         let (tail, last_time) = self
             .minutes
             .get(&ticker)
@@ -287,11 +369,12 @@ impl StoredTrades {
         self.changes.insert(
             ticker,
             TradeRevision {
-                generation: self.next_revision,
+                generation,
                 tail,
                 last_time,
             },
         );
+        generation
     }
 
     fn confirmed(&self, ticker: TickerInfo, time: UnixMs) -> bool {
@@ -387,6 +470,7 @@ impl StoredTrades {
     fn append_trades(&mut self, ticker: TickerInfo, trades: impl IntoIterator<Item = Trade>) {
         let mut revision = self.revision(ticker);
         let mut reset = false;
+        let mut max_ooo_time: Option<UnixMs> = None;
         let mut batch_bounds: Option<(UnixMs, UnixMs)> = None;
 
         for trade in trades {
@@ -406,6 +490,7 @@ impl StoredTrades {
                 let pos = block.rows.partition_point(|row| row.time <= trade.time);
                 block.rows.insert(pos, trade);
                 reset = true;
+                max_ooo_time = Some(max_ooo_time.map_or(trade.time, |m| m.max(trade.time)));
             } else {
                 block.rows.push(trade);
                 revision.tail = Some((minute, block.rows.len()));
@@ -429,7 +514,13 @@ impl StoredTrades {
         }
 
         if reset {
-            self.reset_revision(ticker);
+            let generation = self.reset_revision(ticker);
+            if let Some(to) = max_ooo_time.map(|t| t.saturating_add(1)) {
+                self.tick_edits
+                    .entry(ticker)
+                    .or_default()
+                    .record(generation, to);
+            }
         } else {
             self.changes.insert(ticker, revision);
         }
@@ -495,6 +586,7 @@ impl StoredTrades {
 
         let mut revision = self.revision(ticker);
         let mut reset = false;
+        let mut edited_to_time: Option<UnixMs> = None;
         let mut cursor = from;
         let mut inc_idx = 0;
 
@@ -541,31 +633,27 @@ impl StoredTrades {
                     let inc_hi = minute_rows.partition_point(|row| row.time < sub_to);
                     let incoming_slice = &minute_rows[inc_lo..inc_hi];
 
-                    let (lo, hi, same, is_end) = self
+                    let rows = self
                         .minutes
                         .get(&ticker)
                         .and_then(|minutes| minutes.get(&minute))
-                        .map_or((0, 0, incoming_slice.is_empty(), true), |block| {
-                            let lo = block.rows.partition_point(|row| row.time < sub_from);
-                            let hi = block.rows.partition_point(|row| row.time < sub_to);
-                            let existing = &block.rows[lo..hi];
-                            let same = existing.len() == incoming_slice.len()
-                                && existing.iter().zip(incoming_slice).all(|(a, b)| {
-                                    a.time == b.time
-                                        && a.price == b.price
-                                        && a.qty == b.qty
-                                        && a.is_sell == b.is_sell
-                                });
-                            (lo, hi, same, hi == block.rows.len())
+                        .map_or(&[][..], |block| block.rows.as_slice());
+                    let lo = rows.partition_point(|row| row.time < sub_from);
+                    let hi = rows.partition_point(|row| row.time < sub_to);
+                    let same = hi - lo == incoming_slice.len()
+                        && rows[lo..hi].iter().zip(incoming_slice).all(|(a, b)| {
+                            a.time == b.time
+                                && a.price == b.price
+                                && a.qty == b.qty
+                                && a.is_sell == b.is_sell
                         });
-
                     if same {
                         continue;
                     }
 
                     let pure_tail_append = !reset
                         && !has_later_rows
-                        && is_end
+                        && hi == rows.len()
                         && lo == hi
                         && incoming_slice.first().is_some_and(|first| {
                             revision.last_time.is_none_or(|prev| first.time >= prev)
@@ -578,6 +666,7 @@ impl StoredTrades {
                         revision.last_time = block.rows.last().map(|row| row.time);
                     } else {
                         reset = true;
+                        edited_to_time = Some(edited_to_time.map_or(sub_to, |t| t.max(sub_to)));
                     }
                     self.sync_minute_bytes(ticker, minute, unused);
                 }
@@ -590,7 +679,13 @@ impl StoredTrades {
             cursor = end;
         }
         if reset {
-            self.reset_revision(ticker);
+            let generation = self.reset_revision(ticker);
+            if let Some(to) = edited_to_time {
+                self.tick_edits
+                    .entry(ticker)
+                    .or_default()
+                    .record(generation, to);
+            }
         } else {
             self.changes.insert(ticker, revision);
         }
@@ -602,7 +697,7 @@ impl StoredTrades {
             return;
         }
 
-        let mut changed = FxHashSet::<TickerInfo>::default();
+        let mut changed = FxHashMap::<TickerInfo, UnixMs>::default();
         while self.unused_bytes > target {
             let (minute, ticker) = self
                 .unused_minutes
@@ -617,7 +712,11 @@ impl StoredTrades {
                 self.minutes.remove(&ticker);
             }
             if !removed.rows.is_empty() {
-                changed.insert(ticker);
+                let to_time = minute.saturating_add(60_000);
+                changed
+                    .entry(ticker)
+                    .and_modify(|prev| *prev = (*prev).max(to_time))
+                    .or_insert(to_time);
             }
             if let Some(session) = self.live_sessions.get_mut(&ticker)
                 && session
@@ -630,8 +729,12 @@ impl StoredTrades {
             self.bytes -= removed.bytes;
             self.unused_bytes -= removed.bytes;
         }
-        for ticker in changed {
-            self.reset_revision(ticker);
+        for (ticker, to_time) in changed {
+            let generation = self.reset_revision(ticker);
+            self.tick_edits
+                .entry(ticker)
+                .or_default()
+                .record(generation, to_time);
         }
     }
 }
@@ -926,26 +1029,49 @@ impl TickerStore {
         self.trades.interests()
     }
 
+    pub fn first_uncovered_trade_gap(
+        &self,
+        ticker: TickerInfo,
+        from: UnixMs,
+        to: UnixMs,
+    ) -> Option<(UnixMs, UnixMs)> {
+        self.first_trade_gap(ticker, from, to, false)
+    }
+
     pub fn first_fetchable_trade_gap(
         &self,
         ticker: TickerInfo,
         from: UnixMs,
         to: UnixMs,
     ) -> Option<(UnixMs, UnixMs)> {
-        let live_tail = self
-            .active_trade_streams
+        self.first_trade_gap(ticker, from, to, true)
+    }
+
+    fn active_live_tail(&self, ticker: TickerInfo) -> Option<UnixMs> {
+        // An active, connected trade stream covers the quiet interval after its latest execution.
+        self.active_trade_streams
             .contains(&ticker)
             .then(|| self.trades.live_sessions.get(&ticker))
             .flatten()
             .filter(|session| session.active_from.is_some())
-            .and_then(|session| session.last_time);
+            .and_then(|session| session.last_time)
+    }
+
+    fn first_trade_gap(
+        &self,
+        ticker: TickerInfo,
+        from: UnixMs,
+        to: UnixMs,
+        apply_admission: bool,
+    ) -> Option<(UnixMs, UnixMs)> {
+        let live_tail = self.active_live_tail(ticker);
 
         let mut cursor = from;
         let mut missing = None;
         while cursor < to {
             let minute = cursor.floor_to(Timeframe::M1);
             let end = minute.saturating_add(60_000).min(to);
-            let unadmitted = !self.trades.admits_minute(ticker, minute);
+            let unadmitted = apply_admission && !self.trades.admits_minute(ticker, minute);
             let (stop, covered) = if unadmitted {
                 (end, true)
             } else {
@@ -991,6 +1117,202 @@ impl TickerStore {
             cursor = stop;
         }
         missing.map(|start| (start, to))
+    }
+
+    pub fn initial_tick_anchor(&self, ticker: TickerInfo) -> Option<TradeAnchor> {
+        let minutes = self.trades.minutes.get(&ticker)?;
+        let (&latest_min, latest_block) = minutes.iter().rev().find(|(_, b)| !b.rows.is_empty())?;
+        let latest_time = latest_block.rows.last()?.time;
+        let live_tail = self.active_live_tail(ticker);
+
+        let end = latest_time.saturating_add(1);
+        let mut start = latest_block.covered_segment_start(live_tail, end);
+        if start == end {
+            // Disconnect repair retracts coverage but keeps the executions available for a warm start.
+            let floor = end.saturating_sub(DISCONNECT_REPAIR_OVERLAP_MS);
+            start = minutes
+                .range(floor.floor_to(Timeframe::M1)..=latest_min)
+                .flat_map(|(_, block)| block.attempted.iter().chain(&block.live_observed))
+                .map(|&(_, stop)| stop)
+                .filter(|&stop| stop <= latest_time)
+                .fold(floor, UnixMs::max);
+        } else {
+            let mut minute = latest_min;
+            while start <= minute && minute != UnixMs::ZERO {
+                let previous = minute.saturating_sub(60_000);
+                let Some(block) = minutes.get(&previous) else {
+                    break;
+                };
+                let earlier = block.covered_segment_start(live_tail, minute);
+                if earlier >= minute {
+                    break;
+                }
+                start = earlier;
+                minute = previous;
+            }
+            start = start.max(minute);
+        }
+
+        let anchor_time = minutes
+            .range(start.floor_to(Timeframe::M1)..)
+            .find_map(|(_, block)| {
+                let idx = block.rows.partition_point(|r| r.time < start);
+                block.rows.get(idx).map(|r| r.time)
+            })
+            .unwrap_or(latest_time);
+
+        Some(TradeAnchor {
+            time: anchor_time,
+            offset_in_ms: 0,
+        })
+    }
+
+    pub fn build_tick_cursor(
+        &self,
+        ticker: TickerInfo,
+        anchor: TradeAnchor,
+    ) -> Option<TickSessionCursor> {
+        if !self.contains_tick_anchor(ticker, anchor) {
+            return None;
+        }
+        let mut count = 0;
+        self.for_each_trade_slice_from(ticker, anchor, |slice| count += slice.len());
+        self.tick_cursor_with_count(ticker, anchor, count)
+    }
+
+    pub(crate) fn contains_tick_anchor(&self, ticker: TickerInfo, anchor: TradeAnchor) -> bool {
+        self.trades
+            .minutes
+            .get(&ticker)
+            .and_then(|minutes| minutes.get(&anchor.time.floor_to(Timeframe::M1)))
+            .is_some_and(|block| {
+                let start = block.rows.partition_point(|r| r.time < anchor.time);
+                block.rows[start..]
+                    .get(anchor.offset_in_ms)
+                    .is_some_and(|r| r.time == anchor.time)
+            })
+    }
+
+    pub(crate) fn tick_cursor_with_count(
+        &self,
+        ticker: TickerInfo,
+        anchor: TradeAnchor,
+        count: usize,
+    ) -> Option<TickSessionCursor> {
+        let revision = self.trade_revision(ticker);
+        let time = revision.last_time?;
+        let (minute, len) = revision.tail?;
+        let rows = &self.trades.minutes.get(&ticker)?.get(&minute)?.rows;
+        let offset_in_ms = len - rows.partition_point(|row| row.time < time);
+        Some(TickSessionCursor {
+            revision,
+            anchor,
+            end: TradeAnchor { time, offset_in_ms },
+            count,
+        })
+    }
+
+    pub fn tick_session_change(
+        &self,
+        ticker: TickerInfo,
+        cursor: Option<TickSessionCursor>,
+    ) -> TickSessionChange {
+        let Some(cursor) = cursor else {
+            return if self.trade_revision(ticker).tail.is_some() {
+                TickSessionChange::Rebuild
+            } else {
+                TickSessionChange::Unchanged
+            };
+        };
+
+        let current_rev = self.trade_revision(ticker);
+        if cursor.revision == current_rev {
+            return TickSessionChange::Unchanged;
+        }
+
+        if cursor.revision.generation != current_rev.generation
+            && let Some(edits) = self.trades.tick_edits.get(&ticker)
+            && (cursor.revision.generation < edits.earliest_tracked_generation
+                || edits.edits.iter().any(|edit| {
+                    edit.generation > cursor.revision.generation
+                        && edit.to_time > cursor.anchor.time
+                }))
+        {
+            return TickSessionChange::Rebuild;
+        }
+
+        let mut count = cursor.count;
+        self.for_each_trade_slice_from(ticker, cursor.end, |slice| count += slice.len());
+        if count == cursor.count {
+            return TickSessionChange::Acknowledge(current_rev);
+        }
+        match self.tick_cursor_with_count(ticker, cursor.anchor, count) {
+            Some(next) => TickSessionChange::Appended {
+                from: cursor.end,
+                next,
+            },
+            None => TickSessionChange::Rebuild,
+        }
+    }
+
+    pub fn for_each_trade_slice_from(
+        &self,
+        ticker: TickerInfo,
+        from: TradeAnchor,
+        mut f: impl FnMut(&[Trade]),
+    ) {
+        let Some(minutes) = self.trades.minutes.get(&ticker) else {
+            return;
+        };
+        let start_min = from.time.floor_to(Timeframe::M1);
+        for (&minute, block) in minutes.range(start_min..) {
+            if block.rows.is_empty() {
+                continue;
+            }
+            let slice = if minute == start_min {
+                let start = block.rows.partition_point(|r| r.time < from.time) + from.offset_in_ms;
+                if start >= block.rows.len() {
+                    continue;
+                }
+                &block.rows[start..]
+            } else {
+                &block.rows
+            };
+            f(slice);
+        }
+    }
+
+    pub fn for_each_trade_slice(&self, ticker: TickerInfo, mut f: impl FnMut(&[Trade])) {
+        let Some(minutes) = self.trades.minutes.get(&ticker) else {
+            return;
+        };
+        for block in minutes.values() {
+            if !block.rows.is_empty() {
+                f(&block.rows);
+            }
+        }
+    }
+
+    pub fn for_each_trade_slice_in_range(
+        &self,
+        ticker: TickerInfo,
+        from: UnixMs,
+        to: UnixMs,
+        mut f: impl FnMut(&[Trade]),
+    ) {
+        if from >= to {
+            return;
+        }
+        let Some(minutes) = self.trades.minutes.get(&ticker) else {
+            return;
+        };
+        for (_, block) in minutes.range(from.floor_to(Timeframe::M1)..to) {
+            let lo = block.rows.partition_point(|row| row.time < from);
+            let hi = block.rows.partition_point(|row| row.time < to);
+            if lo < hi {
+                f(&block.rows[lo..hi]);
+            }
+        }
     }
 
     pub(crate) fn retained_trades(&self, ticker: TickerInfo) -> impl Iterator<Item = &Trade> {

@@ -100,6 +100,12 @@ impl TickAggr {
     }
 
     pub fn insert_trades(&mut self, buffer: &[Trade]) -> Option<usize> {
+        let first_updated = self.insert_trades_raw(buffer)?;
+        self.finalize_pocs(first_updated);
+        Some(first_updated)
+    }
+
+    pub fn insert_trades_raw(&mut self, buffer: &[Trade]) -> Option<usize> {
         if buffer.is_empty() {
             return None;
         }
@@ -120,10 +126,13 @@ impl TickAggr {
                     .push(TickAccumulation::new(trade, self.tick_size));
             }
         }
+        Some(first_updated)
+    }
+
+    pub fn finalize_pocs(&mut self, first_updated: usize) {
         for point in &mut self.datapoints[first_updated..] {
             point.calculate_poc();
         }
-        Some(first_updated)
     }
 
     pub fn max_qty_idx_range(

@@ -403,7 +403,7 @@ impl KlineData {
         for series in &mut self.series {
             let ticker = series.ticker_info;
             if series.basis() != basis {
-                series.set_aggregation_basis(basis);
+                series.set_aggregation_basis(basis, store);
                 clear = true;
             }
             series.set_tick_size(self.tick_multiplier.multiply_with_min_tick_step(ticker));
@@ -411,10 +411,10 @@ impl KlineData {
             let update = match basis {
                 Basis::Time(_) => series.refresh_time(store, requirements.trades),
                 Basis::Tick(_) => {
-                    let Some(start) = series.refresh_ticks(store) else {
+                    let Some((from, new_total)) = series.refresh_ticks(store) else {
                         continue;
                     };
-                    let candles = if start == 0 {
+                    let candles = if from.is_none() || new_total == 0 {
                         CandleChange::Reindexed
                     } else if series.point_count() > count {
                         CandleChange::Appended(count.saturating_sub(1))
@@ -423,7 +423,7 @@ impl KlineData {
                     };
                     SeriesChanges {
                         candles,
-                        trades: TradeUpdate::TickFrom(start),
+                        trades: TradeUpdate::TickFrom(from),
                     }
                 }
             };

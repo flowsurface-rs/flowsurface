@@ -348,23 +348,23 @@ impl ProfileState {
 
     pub(super) fn rebuild_tpo_from_trades(
         &mut self,
-        store: Option<&data::TickerStore>,
+        store: &data::TickerStore,
         study: Option<KlineStudy>,
-        trades: &[Trade],
-        trade_sequence_id: Option<uuid::Uuid>,
+        tick_anchor: Option<data::store::TradeAnchor>,
+        trade_cache_revision: Option<u64>,
         price_step: PriceStep,
         now: UnixMs,
         ticker: TickerInfo,
         trade_revision: Option<data::store::TradeRevision>,
-        tick_identity: Option<(uuid::Uuid, usize)>,
+        tick_identity: Option<(u64, usize)>,
         coverage: impl Fn(UnixMs, UnixMs) -> TpoProfileStatus,
     ) -> bool {
         let identity = Self::trade_identity(trade_revision, tick_identity);
         self.tpo.rebuild_trades(
             store,
             study,
-            trades,
-            trade_sequence_id,
+            tick_anchor,
+            trade_cache_revision,
             price_step,
             now,
             ticker,
@@ -375,12 +375,12 @@ impl ProfileState {
 
     fn trade_identity(
         trade_revision: Option<data::store::TradeRevision>,
-        tick_identity: Option<(uuid::Uuid, usize)>,
+        tick_identity: Option<(u64, usize)>,
     ) -> TpoSourceIdentity {
         match (trade_revision, tick_identity) {
             (Some(revision), _) => TpoSourceIdentity::Trades(revision),
-            (None, Some((sequence_id, log_len))) => TpoSourceIdentity::Tick {
-                sequence_id,
+            (None, Some((data_revision, log_len))) => TpoSourceIdentity::Tick {
+                data_revision,
                 log_len,
             },
             (None, None) => TpoSourceIdentity::Kline(None),
@@ -394,7 +394,7 @@ impl ProfileState {
         study: &KlineStudy,
         data: &KlineData,
         trade_revision: Option<data::store::TradeRevision>,
-        tick_identity: Option<(uuid::Uuid, usize)>,
+        tick_identity: Option<(u64, usize)>,
     ) -> Option<TpoBuildKey> {
         let KlineStudy::TpoProfile {
             source,
@@ -443,7 +443,7 @@ impl ProfileState {
         study: &KlineStudy,
         data: &KlineData,
         trade_revision: Option<data::store::TradeRevision>,
-        tick_identity: Option<(uuid::Uuid, usize)>,
+        tick_identity: Option<(u64, usize)>,
     ) -> Option<(&[TpoProfile], &TpoBoundaryEdits)> {
         let key = self.tpo_expected_key(study, data, trade_revision, tick_identity)?;
         self.tpo
@@ -456,7 +456,7 @@ impl ProfileState {
         study: &KlineStudy,
         data: &KlineData,
         trade_revision: Option<data::store::TradeRevision>,
-        tick_identity: Option<(uuid::Uuid, usize)>,
+        tick_identity: Option<(u64, usize)>,
     ) -> bool {
         self.tpo_ready_view(study, data, trade_revision, tick_identity)
             .is_some()

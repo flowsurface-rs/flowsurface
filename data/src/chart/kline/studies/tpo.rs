@@ -491,23 +491,34 @@ struct TradeTpoPeriodCache {
 }
 
 impl TradeTpoCache {
-    pub fn new(
-        trades: &[Trade],
+    pub fn empty(
         settings: TpoProfileSettings,
         edits: TpoBoundaryEdits,
     ) -> Result<Self, TpoCalculationError> {
         validate_settings(settings)?;
-        let mut cache = Self {
+        Ok(Self {
             anchor: settings.anchor,
             letter_period: settings.letter_period,
             edits,
             trade_count: 0,
             profiles: BTreeMap::new(),
-        };
+        })
+    }
+
+    pub fn new(
+        trades: &[Trade],
+        settings: TpoProfileSettings,
+        edits: TpoBoundaryEdits,
+    ) -> Result<Self, TpoCalculationError> {
+        let mut cache = Self::empty(settings, edits)?;
         if !cache.sync(trades) {
             unreachable!("trade cache ranges cover all source trades");
         }
         Ok(cache)
+    }
+
+    pub fn trade_count(&self) -> usize {
+        self.trade_count
     }
 
     pub fn sync(&mut self, trades: &[Trade]) -> bool {

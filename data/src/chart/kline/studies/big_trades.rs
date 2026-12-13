@@ -103,19 +103,12 @@ pub(crate) struct BigTradesCache {
 }
 
 impl BigTradesCache {
-    pub(crate) fn new(
-        threshold: u64,
-        trades: &[Trade],
-        ticker_info: &TickerInfo,
-        basis: Basis,
-    ) -> Self {
-        let mut cache = Self {
+    pub(crate) fn new_empty(threshold: u64) -> Self {
+        Self {
             threshold,
             entries: Vec::new(),
             consumed: 0,
-        };
-        cache.fold(trades, ticker_info, basis);
-        cache
+        }
     }
 
     pub(crate) fn threshold(&self) -> u64 {
