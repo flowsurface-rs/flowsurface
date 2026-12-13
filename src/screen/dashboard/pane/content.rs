@@ -26,6 +26,7 @@ use iced::{
     widget::{button, pane_grid, row, space},
 };
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
 use heatmap::HeatmapContent;
@@ -35,40 +36,62 @@ use timesales::TimeAndSales;
 
 const MAX_BUFFERED_TRADES: usize = 500_000;
 
+pub(super) struct BufferedTradeBatch {
+    pub(super) ticker: TickerInfo,
+    trades: Arc<[Trade]>,
+    offset: usize,
+}
+
+impl BufferedTradeBatch {
+    pub(super) fn remaining(&self) -> &[Trade] {
+        &self.trades[self.offset..]
+    }
+
+    fn remaining_len(&self) -> usize {
+        self.trades.len().saturating_sub(self.offset)
+    }
+}
+
 #[derive(Default)]
 struct TradeBuffer {
-    batches: VecDeque<(TickerInfo, Vec<Trade>)>,
+    batches: VecDeque<BufferedTradeBatch>,
+    buffered_len: usize,
 }
 
 impl TradeBuffer {
-    fn buffer(&mut self, ticker: TickerInfo, trades: &[Trade]) {
+    fn buffer(&mut self, ticker: TickerInfo, trades: Arc<[Trade]>) {
         if trades.is_empty() {
             return;
         }
 
-        self.batches.push_back((ticker, trades.to_vec()));
+        self.buffered_len += trades.len();
+        self.batches.push_back(BufferedTradeBatch {
+            ticker,
+            trades,
+            offset: 0,
+        });
 
-        let mut excess = self.buffered_len().saturating_sub(MAX_BUFFERED_TRADES);
+        let mut excess = self.buffered_len.saturating_sub(MAX_BUFFERED_TRADES);
         while excess > 0 {
-            let Some((front_ticker, mut front)) = self.batches.pop_front() else {
+            let Some(mut front) = self.batches.pop_front() else {
                 break;
             };
 
-            if front.len() > excess {
-                front.drain(..excess);
-                self.batches.push_front((front_ticker, front));
+            let len = front.remaining_len();
+            if len > excess {
+                front.offset += excess;
+                self.buffered_len -= excess;
+                self.batches.push_front(front);
                 break;
             }
 
-            excess -= front.len();
+            self.buffered_len -= len;
+            excess -= len;
         }
     }
 
-    fn buffered_len(&self) -> usize {
-        self.batches.iter().map(|(_, trades)| trades.len()).sum()
-    }
-
-    fn take(&mut self) -> VecDeque<(TickerInfo, Vec<Trade>)> {
+    fn take(&mut self) -> VecDeque<BufferedTradeBatch> {
+        self.buffered_len = 0;
         std::mem::take(&mut self.batches)
     }
 }
@@ -345,7 +368,7 @@ impl Content {
         }
     }
 
-    pub fn buffer_live_trades(&mut self, stream: &StreamKind, trades: &[Trade]) {
+    pub fn buffer_live_trades(&mut self, stream: &StreamKind, trades: Arc<[Trade]>) {
         match self {
             Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
                 chart.buffer_trades(trades);

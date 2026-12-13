@@ -575,13 +575,13 @@ impl HeatmapShader {
         self.try_rebuild_instances();
     }
 
-    pub(super) fn buffer_trades(&mut self, trades: &[Trade]) {
+    pub(super) fn buffer_trades(&mut self, trades: std::sync::Arc<[Trade]>) {
         self.pending_trades.buffer(self.ticker_info, trades);
     }
 
     pub(super) fn drain_trades(&mut self) {
-        for (_, batch) in self.pending_trades.take() {
-            self.insert_trades(batch.iter());
+        for batch in self.pending_trades.take() {
+            self.insert_trades(batch.remaining().iter());
         }
     }
 

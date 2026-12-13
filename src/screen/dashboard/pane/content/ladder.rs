@@ -141,13 +141,13 @@ impl Ladder {
         self.trades.insert_trades(buffer, self.step);
     }
 
-    pub fn buffer_trades(&mut self, trades: &[Trade]) {
+    pub fn buffer_trades(&mut self, trades: std::sync::Arc<[Trade]>) {
         self.pending_trades.buffer(self.ticker_info, trades);
     }
 
     pub fn drain_trades(&mut self) {
-        for (_, batch) in self.pending_trades.take() {
-            self.insert_trades(&batch);
+        for batch in self.pending_trades.take() {
+            self.insert_trades(batch.remaining());
         }
     }
 

@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 const MAX_STORE_BYTES: usize = 256 << 20;
 const MAX_UNUSED_TRADE_BYTES: usize = 64 << 20;
+const EMERGENCY_UNUSED_HEADROOM: usize = 16 << 20;
+const DISCONNECT_REPAIR_OVERLAP_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CandleSource {
@@ -47,6 +49,7 @@ struct StoredDepth {
 pub struct TradeRevision {
     generation: u64,
     tail: Option<(UnixMs, usize)>,
+    last_time: Option<UnixMs>,
 }
 
 pub enum TradeChange {
@@ -185,22 +188,37 @@ impl TradeInterest {
 
 #[derive(Debug, Default)]
 struct TradeMinute {
-    rows: BTreeMap<UnixMs, Vec<Trade>>,
+    rows: Vec<Trade>,
     attempted: Vec<(UnixMs, UnixMs)>,
+    live_observed: Vec<(UnixMs, UnixMs)>,
     bytes: usize,
+}
+
+impl TradeMinute {
+    fn byte_size(&self) -> usize {
+        TRADE_MINUTE_BYTES
+            + self.rows.capacity() * std::mem::size_of::<Trade>()
+            + self.attempted.capacity() * std::mem::size_of::<(UnixMs, UnixMs)>()
+            + self.live_observed.capacity() * std::mem::size_of::<(UnixMs, UnixMs)>()
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LiveTradeSession {
+    active_from: Option<UnixMs>,
+    last_time: Option<UnixMs>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct StoredTrades {
     minutes: FxHashMap<TickerInfo, BTreeMap<UnixMs, TradeMinute>>,
+    live_sessions: FxHashMap<TickerInfo, LiveTradeSession>,
     bytes: usize,
     unused_bytes: usize,
     unused_minutes: BTreeSet<(UnixMs, TickerInfo)>,
     trade_interests: Vec<TradeInterest>,
-    trade_budget_floor: Option<(UnixMs, TickerInfo)>,
     next_revision: u64,
     changes: FxHashMap<TickerInfo, TradeRevision>,
-    evicted_trade_ranges: FxHashMap<TickerInfo, CoveredRanges>,
 }
 
 impl StoredTrades {
@@ -232,7 +250,6 @@ impl StoredTrades {
             return false;
         }
         self.trade_interests = merged;
-        self.trade_budget_floor = None;
         self.unused_bytes = 0;
         self.unused_minutes.clear();
         for (&ticker, minutes) in &self.minutes {
@@ -256,16 +273,23 @@ impl StoredTrades {
 
     fn reset_revision(&mut self, ticker: TickerInfo) {
         self.next_revision += 1;
-        let tail = self
+        let (tail, last_time) = self
             .minutes
             .get(&ticker)
-            .and_then(|minutes| minutes.values().rev().find_map(|m| m.rows.last_key_value()))
-            .map(|(&t, g)| (t, g.len()));
+            .and_then(|minutes| {
+                minutes
+                    .iter()
+                    .rev()
+                    .find(|(_, m)| !m.rows.is_empty())
+                    .map(|(&minute, m)| ((minute, m.rows.len()), m.rows.last().map(|t| t.time)))
+            })
+            .map_or((None, None), |(tail, last_time)| (Some(tail), last_time));
         self.changes.insert(
             ticker,
             TradeRevision {
                 generation: self.next_revision,
                 tail,
+                last_time,
             },
         );
     }
@@ -287,9 +311,13 @@ impl StoredTrades {
                 .minutes
                 .get(&ticker)
                 .is_some_and(|minutes| minutes.contains_key(&minute))
+            || self.unused_bytes < MAX_UNUSED_TRADE_BYTES
             || self
-                .trade_budget_floor
-                .is_none_or(|floor| (minute, ticker) > floor)
+                .unused_minutes
+                .first()
+                .is_some_and(|&(oldest_min, oldest_ticker)| {
+                    (minute, ticker) > (oldest_min, oldest_ticker)
+                })
     }
 
     fn attempted_spans(&self, ticker: TickerInfo, minute: UnixMs) -> &[(UnixMs, UnixMs)] {
@@ -299,19 +327,45 @@ impl StoredTrades {
             .map_or(&[][..], |block| block.attempted.as_slice())
     }
 
+    fn live_observed_spans(&self, ticker: TickerInfo, minute: UnixMs) -> &[(UnixMs, UnixMs)] {
+        self.minutes
+            .get(&ticker)
+            .and_then(|history| history.get(&minute))
+            .map_or(&[][..], |block| block.live_observed.as_slice())
+    }
+
     fn collect_range(&self, ticker: TickerInfo, from: UnixMs, to: UnixMs, out: &mut Vec<Trade>) {
         if let Some(history) = self.minutes.get(&ticker) {
-            out.extend(
-                history
-                    .range(from.floor_to(Timeframe::M1)..to)
-                    .flat_map(|(_, block)| block.rows.range(from..to))
-                    .flat_map(|(_, rows)| rows.iter().copied()),
-            );
+            for (_, block) in history.range(from.floor_to(Timeframe::M1)..to) {
+                let lo = block.rows.partition_point(|row| row.time < from);
+                let hi = block.rows.partition_point(|row| row.time < to);
+                out.extend_from_slice(&block.rows[lo..hi]);
+            }
         }
     }
 }
 
 impl StoredTrades {
+    fn sync_minute_bytes(&mut self, ticker: TickerInfo, minute: UnixMs, unused: bool) {
+        let Some(block) = self
+            .minutes
+            .get_mut(&ticker)
+            .and_then(|m| m.get_mut(&minute))
+        else {
+            return;
+        };
+        let new_bytes = block.byte_size();
+        let old_bytes = block.bytes;
+        if new_bytes == old_bytes {
+            return;
+        }
+        block.bytes = new_bytes;
+        self.bytes = self.bytes - old_bytes + new_bytes;
+        if unused {
+            self.unused_bytes = self.unused_bytes - old_bytes + new_bytes;
+        }
+    }
+
     fn minute_mut(&mut self, ticker: TickerInfo, minute: UnixMs, unused: bool) -> &mut TradeMinute {
         self.minutes
             .entry(ticker)
@@ -333,32 +387,47 @@ impl StoredTrades {
     fn append_trades(&mut self, ticker: TickerInfo, trades: impl IntoIterator<Item = Trade>) {
         let mut revision = self.revision(ticker);
         let mut reset = false;
+        let mut batch_bounds: Option<(UnixMs, UnixMs)> = None;
+
         for trade in trades {
+            batch_bounds = Some(match batch_bounds {
+                Some((min_t, max_t)) => (min_t.min(trade.time), max_t.max(trade.time)),
+                None => (trade.time, trade.time),
+            });
+
             if self.confirmed(ticker, trade.time) {
                 continue;
             }
-            reset |= revision.tail.is_some_and(|(t, _)| trade.time < t);
             let minute = trade.time.floor_to(Timeframe::M1);
             let unused = !self.is_protected(ticker, minute);
+            let out_of_order = revision.last_time.is_some_and(|last| trade.time < last);
             let block = self.minute_mut(ticker, minute, unused);
-            let mut bytes_before = 0;
-            let group = block
-                .rows
-                .entry(trade.time)
-                .and_modify(|group| {
-                    bytes_before = trade_group_bytes(group);
-                })
-                .or_default();
-            group.push(trade);
-            revision.tail = Some((trade.time, group.len()));
-
-            let added_bytes = trade_group_bytes(group) - bytes_before;
-            block.bytes += added_bytes;
-            self.bytes += added_bytes;
-            if unused {
-                self.unused_bytes += added_bytes;
+            if out_of_order {
+                let pos = block.rows.partition_point(|row| row.time <= trade.time);
+                block.rows.insert(pos, trade);
+                reset = true;
+            } else {
+                block.rows.push(trade);
+                revision.tail = Some((minute, block.rows.len()));
+                revision.last_time = Some(trade.time);
             }
+            self.sync_minute_bytes(ticker, minute, unused);
         }
+
+        if let Some((batch_min, batch_max)) = batch_bounds {
+            let session = self.live_sessions.entry(ticker).or_default();
+            let span_from = match session.last_time {
+                Some(prev) if batch_max >= prev => prev.min(batch_min),
+                _ => batch_min,
+            };
+            let span_to = batch_max.saturating_add(1);
+            if session.active_from.is_none() {
+                session.active_from = Some(batch_min);
+            }
+            session.last_time = Some(session.last_time.map_or(batch_max, |p| p.max(batch_max)));
+            self.record_live_observed(ticker, span_from, span_to);
+        }
+
         if reset {
             self.reset_revision(ticker);
         } else {
@@ -366,86 +435,156 @@ impl StoredTrades {
         }
     }
 
-    fn insert_history(&mut self, ticker: TickerInfo, from: UnixMs, to: UnixMs, rows: Vec<Trade>) {
-        let mut incoming = BTreeMap::<UnixMs, Vec<Trade>>::new();
-        for row in rows {
-            if (from..to).contains(&row.time) {
-                incoming.entry(row.time).or_default().push(row);
-            }
-        }
-        let mut revision = self.revision(ticker);
-        let mut reset = false;
+    fn record_live_observed(&mut self, ticker: TickerInfo, from: UnixMs, to: UnixMs) {
         let mut cursor = from;
         while cursor < to {
             let minute = cursor.floor_to(Timeframe::M1);
             let end = minute.saturating_add(60_000).min(to);
-            let mut groups = incoming.split_off(&end);
-            std::mem::swap(&mut groups, &mut incoming);
             if self.admits_minute(ticker, minute) {
                 let unused = !self.is_protected(ticker, minute);
-                if let Some(block) = self.minutes.get(&ticker).and_then(|m| m.get(&minute)) {
-                    for (&time, _) in block.rows.range(cursor..end) {
-                        groups.entry(time).or_default();
-                    }
-                }
-                for (time, group) in groups {
-                    if self.confirmed(ticker, time) {
-                        continue;
-                    }
-                    let block = self.minute_mut(ticker, minute, unused);
-                    if block.rows.get(&time).is_some_and(|old| {
-                        old.len() == group.len()
-                            && old.iter().zip(&group).all(|(a, b)| {
-                                a.price == b.price && a.qty == b.qty && a.is_sell == b.is_sell
-                            })
-                    }) {
-                        continue;
-                    }
-                    reset |= revision.tail.is_some_and(|(last, _)| time <= last);
-                    revision.tail = Some((time, group.len()));
-                    let removed = block
-                        .rows
-                        .remove(&time)
-                        .as_ref()
-                        .map_or(0, trade_group_bytes);
-                    let added = if group.is_empty() {
-                        0
-                    } else {
-                        let size = trade_group_bytes(&group);
-                        block.rows.insert(time, group);
-                        size
-                    };
-                    block.bytes = block.bytes - removed + added;
-                    self.bytes = self.bytes - removed + added;
-                    if unused {
-                        self.unused_bytes = self.unused_bytes - removed + added;
-                    }
-                }
                 let block = self.minute_mut(ticker, minute, unused);
-                let attempted = &mut block.attempted;
-                if !attempted
-                    .iter()
-                    .any(|&(start, stop)| start <= cursor && stop >= end)
-                {
-                    let left = attempted.partition_point(|&(_, stop)| stop < cursor);
-                    let right = attempted.partition_point(|&(start, _)| start <= end);
-                    let range = if left < right {
-                        (
-                            cursor.min(attempted[left].0),
-                            end.max(attempted[right - 1].1),
-                        )
-                    } else {
-                        (cursor, end)
-                    };
-                    let before = attempted.capacity();
-                    attempted.splice(left..right, [range]);
-                    let added_bytes =
-                        (attempted.capacity() - before) * std::mem::size_of::<(UnixMs, UnixMs)>();
-                    block.bytes += added_bytes;
-                    self.bytes += added_bytes;
-                    if unused {
-                        self.unused_bytes += added_bytes;
+                if merge_span(&mut block.live_observed, cursor, end) {
+                    self.sync_minute_bytes(ticker, minute, unused);
+                }
+            }
+            cursor = end;
+        }
+    }
+
+    fn break_live_coverage(&mut self, ticker: TickerInfo) {
+        let Some(session) = self.live_sessions.get_mut(&ticker) else {
+            return;
+        };
+        let Some(last_time) = session.last_time else {
+            session.active_from = None;
+            return;
+        };
+        let trim_to = last_time.saturating_add(1);
+        let trim_from = trim_to.saturating_sub(DISCONNECT_REPAIR_OVERLAP_MS);
+        session.active_from = None;
+        session.last_time = None;
+
+        let mut cursor = trim_from;
+        while cursor < trim_to {
+            let minute = cursor.floor_to(Timeframe::M1);
+            let end = minute.saturating_add(60_000).min(trim_to);
+            let unused = !self.is_protected(ticker, minute);
+            if let Some(block) = self
+                .minutes
+                .get_mut(&ticker)
+                .and_then(|m| m.get_mut(&minute))
+                && subtract_span(&mut block.live_observed, cursor, end)
+            {
+                self.sync_minute_bytes(ticker, minute, unused);
+            }
+            cursor = end;
+        }
+    }
+
+    fn insert_history(
+        &mut self,
+        ticker: TickerInfo,
+        from: UnixMs,
+        to: UnixMs,
+        mut rows: Vec<Trade>,
+    ) {
+        rows.retain(|row| (from..to).contains(&row.time));
+        if !rows.is_sorted_by_key(|row| row.time) {
+            rows.sort_by_key(|row| row.time);
+        }
+
+        let mut revision = self.revision(ticker);
+        let mut reset = false;
+        let mut cursor = from;
+        let mut inc_idx = 0;
+
+        while cursor < to {
+            let minute = cursor.floor_to(Timeframe::M1);
+            let end = minute.saturating_add(60_000).min(to);
+            while inc_idx < rows.len() && rows[inc_idx].time < cursor {
+                inc_idx += 1;
+            }
+            let minute_inc_start = inc_idx;
+            while inc_idx < rows.len() && rows[inc_idx].time < end {
+                inc_idx += 1;
+            }
+            let minute_rows = &rows[minute_inc_start..inc_idx];
+
+            if self.admits_minute(ticker, minute) {
+                let unused = !self.is_protected(ticker, minute);
+                let has_later_rows = self.minutes.get(&ticker).is_some_and(|minutes| {
+                    minutes
+                        .range(minute.saturating_add(60_000)..)
+                        .any(|(_, m)| !m.rows.is_empty())
+                });
+
+                let mut sub_cursor = cursor;
+                let mut unconfirmed: Vec<(UnixMs, UnixMs)> = Vec::new();
+                for &(att_start, att_end) in self.attempted_spans(ticker, minute) {
+                    if att_end <= sub_cursor {
+                        continue;
                     }
+                    if att_start >= end {
+                        break;
+                    }
+                    if sub_cursor < att_start {
+                        unconfirmed.push((sub_cursor, att_start));
+                    }
+                    sub_cursor = sub_cursor.max(att_end);
+                }
+                if sub_cursor < end {
+                    unconfirmed.push((sub_cursor, end));
+                }
+
+                for (sub_from, sub_to) in unconfirmed {
+                    let inc_lo = minute_rows.partition_point(|row| row.time < sub_from);
+                    let inc_hi = minute_rows.partition_point(|row| row.time < sub_to);
+                    let incoming_slice = &minute_rows[inc_lo..inc_hi];
+
+                    let (lo, hi, same, is_end) = self
+                        .minutes
+                        .get(&ticker)
+                        .and_then(|minutes| minutes.get(&minute))
+                        .map_or((0, 0, incoming_slice.is_empty(), true), |block| {
+                            let lo = block.rows.partition_point(|row| row.time < sub_from);
+                            let hi = block.rows.partition_point(|row| row.time < sub_to);
+                            let existing = &block.rows[lo..hi];
+                            let same = existing.len() == incoming_slice.len()
+                                && existing.iter().zip(incoming_slice).all(|(a, b)| {
+                                    a.time == b.time
+                                        && a.price == b.price
+                                        && a.qty == b.qty
+                                        && a.is_sell == b.is_sell
+                                });
+                            (lo, hi, same, hi == block.rows.len())
+                        });
+
+                    if same {
+                        continue;
+                    }
+
+                    let pure_tail_append = !reset
+                        && !has_later_rows
+                        && is_end
+                        && lo == hi
+                        && incoming_slice.first().is_some_and(|first| {
+                            revision.last_time.is_none_or(|prev| first.time >= prev)
+                        });
+
+                    let block = self.minute_mut(ticker, minute, unused);
+                    block.rows.splice(lo..hi, incoming_slice.iter().copied());
+                    if pure_tail_append {
+                        revision.tail = Some((minute, block.rows.len()));
+                        revision.last_time = block.rows.last().map(|row| row.time);
+                    } else {
+                        reset = true;
+                    }
+                    self.sync_minute_bytes(ticker, minute, unused);
+                }
+
+                let block = self.minute_mut(ticker, minute, unused);
+                if merge_span(&mut block.attempted, cursor, end) {
+                    self.sync_minute_bytes(ticker, minute, unused);
                 }
             }
             cursor = end;
@@ -480,11 +619,14 @@ impl StoredTrades {
             if !removed.rows.is_empty() {
                 changed.insert(ticker);
             }
-            self.evicted_trade_ranges
-                .entry(ticker)
-                .or_default()
-                .record_trade_minute(minute);
-            self.trade_budget_floor = self.trade_budget_floor.max(Some((minute, ticker)));
+            if let Some(session) = self.live_sessions.get_mut(&ticker)
+                && session
+                    .last_time
+                    .is_some_and(|last| last.floor_to(Timeframe::M1) == minute)
+            {
+                session.active_from = None;
+                session.last_time = None;
+            }
             self.bytes -= removed.bytes;
             self.unused_bytes -= removed.bytes;
         }
@@ -498,6 +640,8 @@ impl StoredTrades {
 pub struct TickerStore {
     entries: FxHashMap<TickerInfo, TickerEntry>,
     pinned: FxHashSet<TickerInfo>,
+    active_higher_tfs: FxHashMap<TickerInfo, FxHashSet<Timeframe>>,
+    active_trade_streams: FxHashSet<TickerInfo>,
     access_seq: u64,
     depth_seq: u64,
     oi_seq: u64,
@@ -528,6 +672,44 @@ impl TickerStore {
 
     pub fn is_pinned(&self, ticker_info: TickerInfo) -> bool {
         self.pinned.contains(&ticker_info)
+    }
+
+    pub fn set_active_higher_timeframes(
+        &mut self,
+        higher_tfs: FxHashMap<TickerInfo, FxHashSet<Timeframe>>,
+    ) -> Vec<TickerInfo> {
+        let mut newly_activated = Vec::new();
+        for (&ticker, tfs) in &higher_tfs {
+            let prev = self.active_higher_tfs.get(&ticker);
+            if tfs
+                .iter()
+                .any(|tf| prev.is_none_or(|existing| !existing.contains(tf)))
+            {
+                newly_activated.push(ticker);
+            }
+        }
+        self.active_higher_tfs = higher_tfs;
+        newly_activated
+    }
+
+    pub fn active_higher_timeframes(
+        &self,
+        ticker_info: TickerInfo,
+    ) -> Option<&FxHashSet<Timeframe>> {
+        self.active_higher_tfs.get(&ticker_info)
+    }
+
+    pub fn set_active_trade_streams(&mut self, tickers: FxHashSet<TickerInfo>) {
+        for &prev in &self.active_trade_streams {
+            if !tickers.contains(&prev) {
+                self.trades.break_live_coverage(prev);
+            }
+        }
+        self.active_trade_streams = tickers;
+    }
+
+    pub fn break_live_trade_coverage(&mut self, ticker: TickerInfo) {
+        self.trades.break_live_coverage(ticker);
     }
 
     pub fn kline_bars(
@@ -713,16 +895,19 @@ impl TickerStore {
         if old == current {
             return TradeChange::Unchanged;
         }
-        let (from, offset) = old.tail.unwrap_or((UnixMs::new(0), 0));
         let mut rows = Vec::new();
         if let Some(minutes) = self.trades.minutes.get(&ticker) {
-            for (_, minute) in minutes.range(from.floor_to(Timeframe::M1)..) {
-                for (&time, group) in minute.rows.range(from..) {
-                    rows.extend_from_slice(if time == from {
-                        &group[offset..]
-                    } else {
-                        group
-                    });
+            match old.tail {
+                Some((from_minute, offset)) => {
+                    for (&minute, block) in minutes.range(from_minute..) {
+                        let start = if minute == from_minute { offset } else { 0 };
+                        rows.extend_from_slice(&block.rows[start..]);
+                    }
+                }
+                None => {
+                    for block in minutes.values() {
+                        rows.extend_from_slice(&block.rows);
+                    }
                 }
             }
         }
@@ -747,60 +932,52 @@ impl TickerStore {
         from: UnixMs,
         to: UnixMs,
     ) -> Option<(UnixMs, UnixMs)> {
-        self.first_trade_gap(ticker, from, to, |_| true)
-    }
+        let live_tail = self
+            .active_trade_streams
+            .contains(&ticker)
+            .then(|| self.trades.live_sessions.get(&ticker))
+            .flatten()
+            .filter(|session| session.active_from.is_some())
+            .and_then(|session| session.last_time);
 
-    /// Recover a previously retained minute even when its enclosing candle still has trades.
-    pub fn first_evicted_trade_gap(
-        &self,
-        ticker: TickerInfo,
-        from: UnixMs,
-        to: UnixMs,
-    ) -> Option<(UnixMs, UnixMs)> {
-        let evicted = self.trades.evicted_trade_ranges.get(&ticker)?;
-        let start = from.floor_to(Timeframe::M1);
-        let index = evicted.ranges.partition_point(|&(_, last)| last < start);
-        evicted.ranges[index..]
-            .iter()
-            .take_while(|&&(first, _)| first < to)
-            .find_map(|&(first, last)| {
-                self.first_trade_gap(
-                    ticker,
-                    from.max(first),
-                    to.min(last.offset_by_timeframe(Timeframe::M1, 1)),
-                    |minute| {
-                        self.trades.is_protected(ticker, minute)
-                            && self
-                                .trades
-                                .minutes
-                                .get(&ticker)
-                                .and_then(|minutes| minutes.get(&minute))
-                                .is_none_or(|block| block.rows.is_empty())
-                    },
-                )
-            })
-    }
-
-    fn first_trade_gap(
-        &self,
-        ticker: TickerInfo,
-        from: UnixMs,
-        to: UnixMs,
-        eligible: impl Fn(UnixMs) -> bool,
-    ) -> Option<(UnixMs, UnixMs)> {
         let mut cursor = from;
         let mut missing = None;
         while cursor < to {
             let minute = cursor.floor_to(Timeframe::M1);
             let end = minute.saturating_add(60_000).min(to);
-            let covered = !eligible(minute) || !self.trades.admits_minute(ticker, minute);
-            let attempted = self.trades.attempted_spans(ticker, minute);
-            let span = attempted.iter().find(|&&(_, stop)| stop > cursor);
-            let (stop, covered) = match span {
-                _ if covered => (end, true),
-                Some(&(start, _)) if cursor < start => (start.min(end), false),
-                Some(&(_, stop)) => (stop.min(end), true),
-                None => (end, false),
+            let unadmitted = !self.trades.admits_minute(ticker, minute);
+            let (stop, covered) = if unadmitted {
+                (end, true)
+            } else {
+                let att = self
+                    .trades
+                    .attempted_spans(ticker, minute)
+                    .iter()
+                    .find(|&&(_, stop)| stop > cursor)
+                    .copied();
+                let live = self
+                    .trades
+                    .live_observed_spans(ticker, minute)
+                    .iter()
+                    .find(|&&(_, stop)| stop > cursor)
+                    .copied();
+                let tail = live_tail
+                    .filter(|_| end > cursor)
+                    .map(|t| (t, UnixMs::new(u64::MAX)));
+
+                let mut next_uncovered_stop = end;
+                let mut covered_stop = None;
+                for span in [att, live, tail].into_iter().flatten() {
+                    if span.0 <= cursor {
+                        covered_stop = Some(covered_stop.map_or(span.1, |c: UnixMs| c.max(span.1)));
+                    } else {
+                        next_uncovered_stop = next_uncovered_stop.min(span.0);
+                    }
+                }
+                match covered_stop {
+                    Some(stop) => (stop.min(end), true),
+                    None => (next_uncovered_stop.min(end), false),
+                }
             };
             if covered {
                 if let Some(start) = missing.take()
@@ -822,8 +999,7 @@ impl TickerStore {
             .get(&ticker)
             .into_iter()
             .flat_map(|history| history.values())
-            .flat_map(|minute| minute.rows.values())
-            .flatten()
+            .flat_map(|minute| minute.rows.iter())
     }
 
     pub fn time_chart_trades(&self, ticker: TickerInfo) -> Vec<Trade> {
@@ -902,13 +1078,7 @@ impl TickerStore {
         Some((Arc::clone(&stored.depth), stored.seq, stored.time))
     }
 
-    pub fn insert_1m_backfill(
-        &mut self,
-        ticker_info: TickerInfo,
-        bars: &[Kline],
-        active_higher_tfs: &FxHashSet<Timeframe>,
-        now: UnixMs,
-    ) {
+    pub fn insert_1m_backfill(&mut self, ticker_info: TickerInfo, bars: &[Kline], now: UnixMs) {
         if bars.is_empty() {
             return;
         }
@@ -932,23 +1102,24 @@ impl TickerStore {
             .collect();
 
         if !accepted_times.is_empty() {
-            self.sync_higher_timeframes_from_1m(
-                ticker_info,
-                &accepted_times,
-                active_higher_tfs,
-                now,
-            );
+            self.sync_higher_timeframes_from_1m(ticker_info, &accepted_times, now);
         }
     }
 
+    /// Returns `true` when a 1m kline starts a newer minute than previously stored.
     pub fn upsert_live_kline(
         &mut self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
         kline: Kline,
-        active_higher_tfs: &FxHashSet<Timeframe>,
         now: UnixMs,
-    ) {
+    ) -> bool {
+        let starts_new_minute = timeframe == Timeframe::M1
+            && self
+                .kline_bars(ticker_info, Timeframe::M1)
+                .and_then(|bars| bars.keys().next_back())
+                .is_none_or(|&last| kline.time > last);
+
         let seq = self.next_access();
         let next_gen = self.next_generation();
         let entry = self.entries.entry(ticker_info).or_default();
@@ -961,19 +1132,23 @@ impl TickerStore {
             .write_kline(kline, CandleSource::LiveOrResampled);
 
         if changed && timeframe == Timeframe::M1 {
-            self.sync_higher_timeframes_from_1m(ticker_info, &[kline.time], active_higher_tfs, now);
+            self.sync_higher_timeframes_from_1m(ticker_info, &[kline.time], now);
         }
+
+        starts_new_minute
     }
 
     fn sync_higher_timeframes_from_1m(
         &mut self,
         ticker_info: TickerInfo,
         accepted_1m_times: &[UnixMs],
-        active_higher_tfs: &FxHashSet<Timeframe>,
         now: UnixMs,
     ) {
-        let mut higher_tfs: FxHashSet<Timeframe> = active_higher_tfs
-            .iter()
+        let mut higher_tfs: FxHashSet<Timeframe> = self
+            .active_higher_tfs
+            .get(&ticker_info)
+            .into_iter()
+            .flatten()
             .copied()
             .filter(|&tf| tf != Timeframe::M1)
             .collect();
@@ -1003,7 +1178,12 @@ impl TickerStore {
                 let should_resample = match existing_source {
                     Some(CandleSource::RestClosed) => false,
                     Some(CandleSource::LiveOrResampled) => true,
-                    None => active_higher_tfs.contains(&tf) && bucket == current_bucket,
+                    None => {
+                        self.active_higher_tfs
+                            .get(&ticker_info)
+                            .is_some_and(|tfs| tfs.contains(&tf))
+                            && bucket == current_bucket
+                    }
                 };
 
                 if !should_resample {
@@ -1054,6 +1234,12 @@ impl TickerStore {
     /// Apply memory limits after the caller updates active chart protection.
     pub fn enforce_budget(&mut self, keep: Option<TickerInfo>) {
         self.enforce_budget_with_limits(keep, MAX_STORE_BYTES, MAX_UNUSED_TRADE_BYTES);
+    }
+
+    pub fn enforce_high_water(&mut self, keep: Option<TickerInfo>) {
+        if self.trades.unused_bytes > MAX_UNUSED_TRADE_BYTES + EMERGENCY_UNUSED_HEADROOM {
+            self.enforce_budget(keep);
+        }
     }
 
     fn enforce_budget_with_limits(
@@ -1152,49 +1338,43 @@ impl TickerEntry {
     }
 }
 
-#[derive(Debug, Default)]
-struct CoveredRanges {
-    ranges: Vec<(UnixMs, UnixMs)>,
+fn merge_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) -> bool {
+    if from >= to
+        || spans
+            .iter()
+            .any(|&(start, stop)| start <= from && stop >= to)
+    {
+        return false;
+    }
+    let left = spans.partition_point(|&(_, stop)| stop < from);
+    let right = spans.partition_point(|&(start, _)| start <= to);
+    let range = if left < right {
+        (from.min(spans[left].0), to.max(spans[right - 1].1))
+    } else {
+        (from, to)
+    };
+    spans.splice(left..right, [range]);
+    true
 }
 
-impl CoveredRanges {
-    fn add(&mut self, start: UnixMs, end: UnixMs, timeframe: Timeframe) {
-        self.ranges.push((start, end));
-        self.ranges.sort_by_key(|&(s, _)| s);
-
-        let mut merged: Vec<(UnixMs, UnixMs)> = Vec::with_capacity(self.ranges.len());
-        for (s, e) in self.ranges.drain(..) {
-            if let Some(last) = merged.last_mut()
-                && s <= last.1.offset_by_timeframe(timeframe, 1)
-            {
-                if e > last.1 {
-                    last.1 = e;
-                }
-            } else {
-                merged.push((s, e));
-            }
-        }
-        self.ranges = merged;
+fn subtract_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) -> bool {
+    if from >= to || spans.is_empty() {
+        return false;
     }
-
-    fn record_trade_minute(&mut self, minute: UnixMs) {
-        if let Some(last) = self.ranges.last_mut()
-            && last.0 <= minute
-            && minute <= last.1.saturating_add(60_000)
-        {
-            last.1 = last.1.max(minute);
-        } else if !self.intersects_trade_minutes(minute, minute.saturating_add(60_000)) {
-            self.add(minute, minute, Timeframe::M1);
-        }
+    let left = spans.partition_point(|&(_, stop)| stop <= from);
+    let right = spans.partition_point(|&(start, _)| start < to);
+    if left >= right {
+        return false;
     }
-
-    fn intersects_trade_minutes(&self, start: UnixMs, end: UnixMs) -> bool {
-        let start = start.floor_to(Timeframe::M1);
-        let index = self.ranges.partition_point(|&(_, last)| last < start);
-        self.ranges
-            .get(index)
-            .is_some_and(|&(first, _)| first < end)
+    let mut replacement = Vec::new();
+    if spans[left].0 < from {
+        replacement.push((spans[left].0, from));
     }
+    if spans[right - 1].1 > to {
+        replacement.push((to, spans[right - 1].1));
+    }
+    spans.splice(left..right, replacement);
+    true
 }
 
 #[derive(Clone)]
@@ -1379,7 +1559,3 @@ impl DirectOiSeries {
 }
 
 const TRADE_MINUTE_BYTES: usize = 64;
-
-fn trade_group_bytes(trades: &Vec<Trade>) -> usize {
-    64 + trades.capacity() * std::mem::size_of::<Trade>()
-}

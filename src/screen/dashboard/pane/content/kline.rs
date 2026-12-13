@@ -1318,44 +1318,58 @@ impl KlineChart {
         interests
     }
 
-    pub(in crate::screen::dashboard) fn trade_fetch_demand(
+    pub(in crate::screen::dashboard) fn trade_fetch_demands(
         &self,
         store: &data::TickerStore,
-    ) -> Option<FetchDemand> {
+    ) -> Vec<FetchDemand> {
+        let Basis::Time(timeframe) = self.basis else {
+            return Vec::new();
+        };
+        if !self.trade_data_enabled() {
+            return Vec::new();
+        }
+
         let ticker = self.data.base_ticker();
+        let mut demands = Vec::new();
         let plan = self.fetch_plan_input(store);
-        let range = plan.trade_demand(ticker)?;
-        if let Some(FetchRange::Trades(from, to)) = plan.desired_trade_fetch_range(ticker, range) {
-            return Some(FetchDemand {
+        if let Some(range) = plan.trade_demand(ticker)
+            && let Some(FetchRange::Trades(from, to)) =
+                plan.desired_trade_fetch_range(ticker, range)
+        {
+            demands.push(FetchDemand {
                 key: FetchKey::Trades { ticker },
                 from,
                 to,
             });
         }
-        None
-    }
 
-    pub(in crate::screen::dashboard) fn trade_recovery_demands(
-        &self,
-        store: &data::TickerStore,
-    ) -> impl Iterator<Item = FetchDemand> {
-        self.trade_retention_interests()
-            .into_iter()
-            .filter_map(move |interest| {
-                let (from, end) = store.first_evicted_trade_gap(
-                    interest.ticker,
-                    interest.range.0,
-                    interest.range.1,
-                )?;
-                Some(FetchDemand {
-                    key: FetchKey::Trades {
-                        ticker: interest.ticker,
-                    },
-                    from,
-                    // Trade demands use an inclusive endpoint.
-                    to: end.saturating_sub(1),
-                })
-            })
+        let offset = self
+            .viewport
+            .plot_width
+            .map_or(0.0, |_| self.viewport.horizontal_world.offset());
+        if let Some((start, end)) =
+            visible_window(self.data.series(), offset, timeframe, self.visible_points())
+        {
+            let visible = (
+                start.floor_to(timeframe),
+                end.floor_to(timeframe).offset_by_timeframe(timeframe, 1),
+            );
+            let now = UnixMs::now();
+            for (win_from, win_to) in self.studies.bounded_trade_windows(visible) {
+                let to = win_to.min(now);
+                if win_from < to
+                    && let Some((from, to)) = store.first_fetchable_trade_gap(ticker, win_from, to)
+                {
+                    demands.push(FetchDemand {
+                        key: FetchKey::Trades { ticker },
+                        from,
+                        to,
+                    });
+                }
+            }
+        }
+
+        demands
     }
 
     fn fetch_plan_input<'a>(&'a self, store: &'a data::TickerStore) -> FetchPlanInput<'a> {

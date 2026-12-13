@@ -273,7 +273,22 @@ impl FetchCoordinator {
             }
         }
         if fetch_enabled {
-            self.dispatch(sources, store, gaps)
+            let clipped: Vec<FetchDemand> = gaps
+                .into_iter()
+                .flat_map(|demand| {
+                    let ticker = demand.key.ticker();
+                    interests.iter().filter_map(move |interest| {
+                        interest
+                            .overlaps(ticker, demand.from, demand.to)
+                            .then_some(FetchDemand {
+                                key: demand.key,
+                                from: demand.from.max(interest.range.0),
+                                to: demand.to.min(interest.range.1),
+                            })
+                    })
+                })
+                .collect();
+            self.dispatch(sources, store, clipped)
         } else {
             Task::none()
         }
@@ -387,6 +402,21 @@ impl FetchCoordinator {
         Task::batch(tasks)
     }
 
+    pub fn take_expired_failed_kline_tickers(&mut self, now: UnixMs) -> Vec<TickerInfo> {
+        let mut tickers = Vec::new();
+        for (key, states) in &mut self.entries {
+            if let FetchKey::Kline { ticker, .. } = *key {
+                let before = states.len();
+                states.retain(|state| !Self::is_expired_failed(state, now));
+                if states.len() < before && !tickers.contains(&ticker) {
+                    tickers.push(ticker);
+                }
+            }
+        }
+        self.entries.retain(|_, states| !states.is_empty());
+        tickers
+    }
+
     pub fn reconcile(&mut self, active: &FxHashSet<FetchKey>) {
         for (key, states) in &mut self.entries {
             if !active.contains(key) {
@@ -458,14 +488,23 @@ impl FetchCoordinator {
             });
     }
 
+    fn is_expired_failed(state: &RangeState, now: UnixMs) -> bool {
+        matches!(
+            state,
+            RangeState::Failed { failed_at, .. }
+                if now.0.saturating_sub(failed_at.0) >= Self::RETRY_AFTER_MS
+        )
+    }
+
     fn prune_expired_failed(&mut self, key: FetchKey, now: UnixMs) {
-        if let Some(states) = self.entries.get_mut(&key) {
-            states.retain(|s| match s {
-                RangeState::Failed { failed_at, .. } => {
-                    now.0.saturating_sub(failed_at.0) < Self::RETRY_AFTER_MS
-                }
-                _ => true,
-            });
+        let remove = if let Some(states) = self.entries.get_mut(&key) {
+            states.retain(|s| !Self::is_expired_failed(s, now));
+            states.is_empty()
+        } else {
+            false
+        };
+        if remove {
+            self.entries.remove(&key);
         }
     }
 
@@ -738,7 +777,7 @@ impl FetchCoordinator {
         now: UnixMs,
         tasks: &mut Vec<Task<FetchEvent>>,
     ) {
-        let to = to.saturating_add(1).min(now);
+        let to = to.min(now);
         if from >= to {
             return;
         }

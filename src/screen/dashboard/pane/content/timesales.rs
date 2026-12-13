@@ -153,13 +153,13 @@ impl TimeAndSales {
         }
     }
 
-    pub fn buffer_trades(&mut self, ticker_info: TickerInfo, trades: &[Trade]) {
+    pub fn buffer_trades(&mut self, ticker_info: TickerInfo, trades: std::sync::Arc<[Trade]>) {
         self.pending_trades.buffer(ticker_info, trades);
     }
 
     pub fn drain_trades(&mut self) {
-        for (ticker_info, batch) in self.pending_trades.take() {
-            self.insert_buffer(ticker_info, &batch);
+        for batch in self.pending_trades.take() {
+            self.insert_buffer(batch.ticker, batch.remaining());
         }
     }
 

@@ -881,11 +881,7 @@ impl Dashboard {
                 } => Some(chart),
                 _ => None,
             })
-            .flat_map(|chart| {
-                chart
-                    .trade_recovery_demands(store)
-                    .chain(chart.trade_fetch_demand(store))
-            })
+            .flat_map(|chart| chart.trade_fetch_demands(store))
             .collect()
     }
 
@@ -897,32 +893,46 @@ impl Dashboard {
         keys
     }
 
-    pub fn active_higher_kline_timeframes(
+    pub fn all_active_higher_kline_timeframes(
         &self,
-        ticker_info: TickerInfo,
         main_window: window::Id,
-    ) -> rustc_hash::FxHashSet<Timeframe> {
-        let mut timeframes = rustc_hash::FxHashSet::default();
+    ) -> rustc_hash::FxHashMap<TickerInfo, rustc_hash::FxHashSet<Timeframe>> {
+        let mut by_ticker: rustc_hash::FxHashMap<TickerInfo, rustc_hash::FxHashSet<Timeframe>> =
+            rustc_hash::FxHashMap::default();
         for (_, _, pane_state) in self.iter_all_panes(main_window) {
             for stream in pane_state.streams.ready_iter().into_iter().flatten() {
                 if let StreamKind::Kline {
-                    ticker_info: t,
+                    ticker_info,
                     timeframe,
                 } = *stream
-                    && t == ticker_info
                     && timeframe != Timeframe::M1
                 {
-                    timeframes.insert(timeframe);
+                    by_ticker.entry(ticker_info).or_default().insert(timeframe);
                 }
             }
         }
-        timeframes
+        by_ticker
+    }
+
+    pub fn active_trade_tickers(
+        &self,
+        main_window: window::Id,
+    ) -> rustc_hash::FxHashSet<TickerInfo> {
+        let mut tickers = rustc_hash::FxHashSet::default();
+        for (_, _, pane_state) in self.iter_all_panes(main_window) {
+            for stream in pane_state.streams.ready_iter().into_iter().flatten() {
+                if let StreamKind::Trades { ticker_info } = *stream {
+                    tickers.insert(ticker_info);
+                }
+            }
+        }
+        tickers
     }
 
     pub fn buffer_live_trades(
         &mut self,
         stream: &StreamKind,
-        buffer: &[Trade],
+        buffer: std::sync::Arc<[Trade]>,
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
@@ -930,7 +940,9 @@ impl Dashboard {
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, pane_state)| {
                 if pane_state.matches_stream(stream) {
-                    pane_state.content.buffer_live_trades(stream, buffer);
+                    pane_state
+                        .content
+                        .buffer_live_trades(stream, std::sync::Arc::clone(&buffer));
                     found_match = true;
                 }
             });

@@ -426,76 +426,6 @@ impl TimeKlineSeries {
         }
     }
 
-    fn suggest_trade_fetch_range(
-        &self,
-        visible_earliest: UnixMs,
-        visible_latest: UnixMs,
-    ) -> Option<(UnixMs, UnixMs)> {
-        let bars = self.candles.as_ref()?;
-        let data_earliest = bars.get(0)?.time;
-        let data_latest = bars.latest.time;
-        self.find_trade_gap()
-            .and_then(|(last_t_before_gap, first_t_after_gap)| {
-                if last_t_before_gap.is_none() && first_t_after_gap.is_none() {
-                    return None;
-                }
-
-                let gap_start = last_t_before_gap.map_or(data_earliest, |t| t.saturating_add(1));
-
-                let fetch_from = gap_start
-                    .max(visible_earliest)
-                    .floor_to(self.interval)
-                    .max(gap_start);
-
-                let fetch_to = match first_t_after_gap {
-                    Some(t) => t.saturating_sub(1),
-                    None => data_latest.min(visible_latest),
-                };
-
-                if fetch_from < fetch_to {
-                    if gap_start < visible_earliest {
-                        let interval_ms = self.interval.to_milliseconds();
-                        if fetch_to.as_u64().saturating_sub(fetch_from.as_u64()) < interval_ms {
-                            return None;
-                        }
-                    }
-                    Some((fetch_from, fetch_to))
-                } else {
-                    None
-                }
-            })
-    }
-
-    fn find_trade_gap(&self) -> Option<(Option<UnixMs>, Option<UnixMs>)> {
-        let bars = self.candles.as_ref()?;
-        let empty_kline_time = (0..bars.len())
-            .rev()
-            .filter_map(|i| bars.get(i))
-            .map(|bar| bar.time)
-            .find(|time| {
-                self.footprints
-                    .get(time)
-                    .is_none_or(|fp| fp.trades.is_empty())
-            });
-
-        if let Some(target_time) = empty_kline_time {
-            let last_t_before_gap = self
-                .footprints
-                .range(..target_time)
-                .rev()
-                .find_map(|(_, fp)| fp.last_trade_t());
-
-            let first_t_after_gap = self
-                .footprints
-                .range(target_time.saturating_add(1)..)
-                .find_map(|(_, fp)| fp.first_trade_t());
-
-            Some((last_t_before_gap, first_t_after_gap))
-        } else {
-            None
-        }
-    }
-
     fn max_qty_ts_range(
         &self,
         cluster_kind: ClusterKind,
@@ -1380,19 +1310,6 @@ impl KlineSeries {
         match &self.data {
             KlinePlotData::TimeBased(_) => &[],
             KlinePlotData::TickBased(tick) => &tick.trade_log,
-        }
-    }
-
-    pub fn suggest_trade_fetch_range(
-        &self,
-        visible_earliest: UnixMs,
-        visible_latest: UnixMs,
-    ) -> Option<(UnixMs, UnixMs)> {
-        match &self.data {
-            KlinePlotData::TimeBased(series) => {
-                series.suggest_trade_fetch_range(visible_earliest, visible_latest)
-            }
-            KlinePlotData::TickBased(_) => None,
         }
     }
 

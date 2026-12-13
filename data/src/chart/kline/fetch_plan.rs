@@ -227,12 +227,19 @@ impl FetchPlanInput<'_> {
             return None;
         }
 
-        padded_trade_window(
+        let (from, to) = padded_trade_window(
             std::slice::from_ref(target_series),
             self.horizontal_offset,
             timeframe,
             self.visible_points,
-        )
+        )?;
+        let data_earliest = target_series.first_time()?;
+        let data_latest = target_series
+            .latest_time()?
+            .offset_by_timeframe(timeframe, 1);
+        let from = from.max(data_earliest);
+        let to = to.min(data_latest).min(self.now);
+        (from < to).then_some((from, to))
     }
 
     pub fn desired_trade_fetch_range(
@@ -240,14 +247,10 @@ impl FetchPlanInput<'_> {
         target_ticker: TickerInfo,
         (from, to): (UnixMs, UnixMs),
     ) -> Option<FetchRange> {
-        let series = self
-            .series
-            .iter()
-            .find(|series| series.ticker_info == target_ticker)?;
-        let (gap_start, gap_end) = series.suggest_trade_fetch_range(from, to)?;
-        let start = from.max(gap_start);
-        let end = to.min(gap_end);
-        (start < end).then_some(FetchRange::Trades(start, end))
+        let (gap_from, gap_to) =
+            self.ticker_store
+                .first_fetchable_trade_gap(target_ticker, from, to)?;
+        (gap_from < gap_to).then_some(FetchRange::Trades(gap_from, gap_to))
     }
 }
 
