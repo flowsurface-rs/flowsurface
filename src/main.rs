@@ -344,18 +344,22 @@ impl Flowsurface {
             }
             Message::Tick(now) => {
                 let main_window_id = self.main_window.id;
-                let task = self.layout_manager.active_dashboard_mut().map_or_else(
-                    Task::none,
-                    |dashboard| {
-                        dashboard.tick(
-                            now,
-                            &self.data_sources,
-                            &self.ticker_store,
-                            &self.fetch_coordinator,
-                            main_window_id,
-                        )
-                    },
-                );
+                let (task, streams_changed) =
+                    self.layout_manager.active_dashboard_mut().map_or_else(
+                        || (Task::none(), false),
+                        |dashboard| {
+                            dashboard.tick(
+                                now,
+                                &self.ticker_store,
+                                &self.fetch_coordinator,
+                                main_window_id,
+                            )
+                        },
+                    );
+
+                if streams_changed {
+                    self.refresh_store_policy();
+                }
 
                 let store_task = self.maintain_store(now);
                 return Task::batch([store_task, self.map_dashboard_task(task, None)]);
@@ -416,7 +420,6 @@ impl Flowsurface {
                     msg,
                     &main_window,
                     &layout_id,
-                    &self.data_sources,
                     &self.ticker_store,
                 ) else {
                     return Task::none();
@@ -539,7 +542,6 @@ impl Flowsurface {
 
                 match action {
                     Some(modal::layout_manager::Action::Select(layout)) => {
-                        self.refresh_store_policy();
                         let active_popout_keys = self
                             .active_dashboard()
                             .popout
@@ -733,7 +735,6 @@ impl Flowsurface {
 
                         let dashboard_task = if let Some(kind) = content {
                             dashboard.init_focused_pane(
-                                &self.data_sources,
                                 &self.ticker_store,
                                 main_window_id,
                                 ticker_info,
@@ -741,7 +742,6 @@ impl Flowsurface {
                             )
                         } else {
                             dashboard.switch_tickers_in_group(
-                                &self.data_sources,
                                 &self.ticker_store,
                                 main_window_id,
                                 ticker_info,

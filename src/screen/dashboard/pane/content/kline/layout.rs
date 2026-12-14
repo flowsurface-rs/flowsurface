@@ -1014,11 +1014,9 @@ impl IndicatorState {
             }
             let definition = instance.kind.definition();
             if definition.uses(IndicatorInputSource::OpenInterest)
-                && data.series().iter().any(|s| {
-                    fetch.is_pending(FetchKey::OpenInterest {
-                        ticker: s.ticker_info,
-                        timeframe,
-                    })
+                && fetch.is_pending(FetchKey::OpenInterest {
+                    ticker: base_ticker,
+                    timeframe,
                 })
             {
                 return true;
@@ -1030,10 +1028,8 @@ impl IndicatorState {
         };
 
         trades_block
-            && data.series().iter().any(|s| {
-                fetch.is_pending(FetchKey::Trades {
-                    ticker: s.ticker_info,
-                })
+            && fetch.is_pending(FetchKey::Trades {
+                ticker: base_ticker,
             })
     }
 

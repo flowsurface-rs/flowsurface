@@ -224,6 +224,7 @@ enum RangeState {
 #[derive(Default)]
 pub struct FetchCoordinator {
     entries: FxHashMap<FetchKey, Vec<RangeState>>,
+    warned_unsupported_trades: FxHashSet<(Exchange, bool)>,
 }
 
 impl FetchCoordinator {
@@ -422,18 +423,6 @@ impl FetchCoordinator {
             } => Some(*received_trades),
             _ => None,
         })
-    }
-
-    pub fn pending_ranges_for(&self, key: FetchKey) -> impl Iterator<Item = (UnixMs, UnixMs)> + '_ {
-        self.entries
-            .get(&key)
-            .into_iter()
-            .flat_map(|states| states.iter())
-            .flat_map(|s| match s {
-                RangeState::Pending { ranges, .. } => ranges.as_slice(),
-                _ => &[],
-            })
-            .copied()
     }
 
     pub fn defer_ranges(&mut self, key: FetchKey, ranges: Vec<(UnixMs, UnixMs)>) {
@@ -772,40 +761,35 @@ impl FetchCoordinator {
         let data_path = data::data_path(Some("market_data/binance/"));
 
         if server.is_none() {
-            let error = if mode == TradeFetchMode::Server {
-                log::error!(
-                    "Server mode selected but server URL is invalid, check Network Manager settings"
-                );
-                Some("Server mode selected but the server URL is invalid.".to_string())
+            let unsupported = if mode == TradeFetchMode::Server {
+                Some(true)
             } else if !is_binance {
-                log::warn!(
-                    "Trade fetch via exchange API is only supported for Binance, got {}",
-                    ticker.exchange()
-                );
-                Some(format!(
-                    "Trade fetch via exchange API is only supported for Binance, got {}",
-                    ticker.exchange()
-                ))
+                Some(false)
             } else {
                 None
             };
 
-            if let Some(error) = error {
-                self.entries
-                    .entry(key)
-                    .or_default()
-                    .push(RangeState::Failed {
-                        from: span_from,
-                        to: span_to,
-                        failed_at: now,
-                    });
-                tasks.push(Task::done(FetchEvent::Failed {
-                    id: None,
-                    key,
-                    error,
-                }));
+            if let Some(is_server_mode) = unsupported {
+                if self
+                    .warned_unsupported_trades
+                    .insert((ticker.exchange(), is_server_mode))
+                {
+                    if is_server_mode {
+                        log::error!(
+                            "Server mode selected but server URL is invalid, check Network Manager settings"
+                        );
+                    } else {
+                        log::warn!(
+                            "Trade fetch via exchange API is only supported for Binance, got {}",
+                            ticker.exchange()
+                        );
+                    }
+                }
                 return;
             }
+        } else {
+            self.warned_unsupported_trades
+                .retain(|&(_, is_server_mode)| !is_server_mode);
         }
 
         let id = Uuid::new_v4();

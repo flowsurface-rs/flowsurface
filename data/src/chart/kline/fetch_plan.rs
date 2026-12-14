@@ -23,7 +23,6 @@ pub enum FetchRange {
         from: UnixMs,
         to: UnixMs,
     },
-    Trades(UnixMs, UnixMs),
 }
 
 impl FetchRange {
@@ -182,17 +181,6 @@ impl FetchPlanInput<'_> {
                 let Some(kline_latest) = base_series.latest_time() else {
                     return batches;
                 };
-                let visible_window = visible_window(
-                    self.series,
-                    self.horizontal_offset,
-                    timeframe,
-                    self.visible_points,
-                );
-                let visible_earliest = visible_window.map(|(start, _)| start).unwrap_or(window_min);
-                let visible_span = visible_window
-                    .map(|(start, end)| end.as_u64().saturating_sub(start.as_u64()))
-                    .unwrap_or(base_span);
-                let prefetch_earliest = visible_earliest.saturating_sub(visible_span);
 
                 let from = prefetch_earliest.floor_to(timeframe);
                 let to = kline_latest
@@ -244,17 +232,6 @@ impl FetchPlanInput<'_> {
         let from = from.max(data_earliest);
         let to = to.min(data_latest).min(self.now);
         (from < to).then_some((from, to))
-    }
-
-    pub fn desired_trade_fetch_range(
-        self,
-        target_ticker: TickerInfo,
-        (from, to): (UnixMs, UnixMs),
-    ) -> Option<FetchRange> {
-        let (gap_from, gap_to) =
-            self.ticker_store
-                .first_fetchable_trade_gap(target_ticker, from, to)?;
-        (gap_from < gap_to).then_some(FetchRange::Trades(gap_from, gap_to))
     }
 }
 

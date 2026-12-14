@@ -807,8 +807,7 @@ impl KlineSeries {
         if let (KlinePlotData::TickBased(tick), Basis::Tick(interval)) = (&mut self.data, basis) {
             tick.aggr.interval = interval;
             tick.aggr.tick_size = tick_size;
-            let anchor = tick.session.map(|s| s.anchor);
-            self.replay_tick_session(store, anchor, false, 0);
+            self.rebuild_tick_session(store);
         } else {
             self.data = match basis {
                 Basis::Time(interval) => {
@@ -1056,6 +1055,31 @@ impl KlineSeries {
         }
     }
 
+    fn rebuild_tick_session(&mut self, store: &TickerStore) {
+        let KlinePlotData::TickBased(tick) = &mut self.data else {
+            return;
+        };
+        let ticker = self.ticker_info;
+        let was_initialized = tick.session.is_some();
+        let prev_count = tick.session.map_or(0, |s| s.count);
+        let prev_fingerprint = tick.fingerprint;
+        let kept_anchor = tick
+            .session
+            .map(|s| s.anchor)
+            .filter(|&a| store.contains_tick_anchor(ticker, a));
+        let session_replaced = kept_anchor.is_none();
+        let anchor = kept_anchor.or_else(|| store.initial_tick_anchor(ticker));
+
+        let (new_count, prefix_fp) = self.replay_tick_session(store, anchor, true, prev_count);
+
+        if was_initialized
+            && (session_replaced || new_count < prev_count || prefix_fp != prev_fingerprint)
+            && let KlinePlotData::TickBased(tick) = &mut self.data
+        {
+            tick.drawing_sequence = uuid::Uuid::new_v4();
+        }
+    }
+
     fn replay_tick_session(
         &mut self,
         store: &TickerStore,
@@ -1173,25 +1197,7 @@ impl KlineSeries {
             }
             TickSessionChange::Rebuild => {
                 tick.data_revision = tick.data_revision.wrapping_add(1);
-                let was_initialized = tick.session.is_some();
-                let prev_count = tick.session.map_or(0, |s| s.count);
-                let prev_fingerprint = tick.fingerprint;
-                let kept_anchor = tick
-                    .session
-                    .map(|s| s.anchor)
-                    .filter(|&a| store.contains_tick_anchor(ticker, a));
-                let session_replaced = kept_anchor.is_none();
-                let anchor = kept_anchor.or_else(|| store.initial_tick_anchor(ticker));
-
-                let (new_count, prefix_fp) =
-                    self.replay_tick_session(store, anchor, true, prev_count);
-
-                if was_initialized
-                    && (session_replaced || new_count < prev_count || prefix_fp != prev_fingerprint)
-                    && let KlinePlotData::TickBased(tick) = &mut self.data
-                {
-                    tick.drawing_sequence = uuid::Uuid::new_v4();
-                }
+                self.rebuild_tick_session(store);
                 self.visible_profile_cache = None;
                 self.update_footprint_pocs(0..self.point_count());
                 SeriesChanges {

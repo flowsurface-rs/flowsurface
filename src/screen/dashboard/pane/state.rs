@@ -829,7 +829,6 @@ impl State {
                                         }
                                         Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
                                             let saved_config = c.config;
-                                            let saved_subscription = c.depth_subscription();
                                             **c = HeatmapShader::new(
                                                 c.basis,
                                                 tm.multiply_with_min_tick_step(ticker),
@@ -837,8 +836,6 @@ impl State {
                                                 Some(saved_config),
                                                 c.indicator_config().clone(),
                                             );
-                                            c.set_depth_subscription(saved_subscription);
-                                            c.sync_depth_from_store(ticker_store.depth_view());
                                         }
                                         Content::Kline { chart: Some(c), .. } => {
                                             let _ = c.apply_command(
@@ -889,7 +886,6 @@ impl State {
                                 match &mut self.content {
                                     Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
                                         let saved_config = c.config;
-                                        let saved_subscription = c.depth_subscription();
                                         **c = HeatmapShader::new(
                                             new_basis,
                                             c.tick_size(),
@@ -897,7 +893,6 @@ impl State {
                                             Some(saved_config),
                                             c.indicator_config().clone(),
                                         );
-                                        c.set_depth_subscription(saved_subscription);
 
                                         if let Some(stream_type) =
                                             self.streams.ready_iter_mut().and_then(|mut it| {

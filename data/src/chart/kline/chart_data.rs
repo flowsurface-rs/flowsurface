@@ -22,7 +22,6 @@ pub struct ChartChanges {
 /// Worker results remain usable while the captured committed frames are a prefix of the current input.
 pub struct IndicatorCapture {
     pub committed: Arc<[IndicatorFrame]>,
-    pub open: Option<IndicatorFrame>,
 }
 
 impl IndicatorCapture {
@@ -89,7 +88,6 @@ impl KlineData {
     ) -> IndicatorCapture {
         IndicatorCapture {
             committed: self.committed_indicator_frames(basis, trade_data_enabled),
-            open: self.latest_indicator_frame(basis, trade_data_enabled),
         }
     }
 

@@ -693,6 +693,10 @@ impl KlineChart {
         let studies_changed =
             self.studies
                 .reconcile_kline_profiles(self.basis, &self.data, ticker_store);
+        if mode == Refresh::Configure {
+            self.studies
+                .rebuild(self.basis, &self.data, UnixMs::now(), ticker_store);
+        }
         use data::chart::kline::series::{SeriesChanges, TradeUpdate};
         let invalidate_now = mode != Refresh::Market
             || changes.base.historical()
@@ -1236,21 +1240,7 @@ impl KlineChart {
 
     pub(in crate::screen::dashboard) fn trade_fetch_interests(&self) -> Vec<TradeInterest> {
         let Basis::Time(timeframe) = self.basis else {
-            return self
-                .data
-                .series()
-                .iter()
-                .filter_map(|series| {
-                    series.trade_time_range().map(|(from, to)| TradeInterest {
-                        ticker: series.ticker_info,
-                        range: (
-                            from.floor_to(exchange::Timeframe::M1),
-                            to.floor_to(exchange::Timeframe::M1)
-                                .offset_by_timeframe(exchange::Timeframe::M1, 1),
-                        ),
-                    })
-                })
-                .collect();
+            return Vec::new();
         };
         if !self.trade_data_enabled() {
             return Vec::new();
@@ -1306,10 +1296,7 @@ impl KlineChart {
         let ticker = self.data.base_ticker();
         let mut demands = Vec::new();
         let plan = self.fetch_plan_input(store);
-        if let Some(range) = plan.trade_demand(ticker)
-            && let Some(FetchRange::Trades(from, to)) =
-                plan.desired_trade_fetch_range(ticker, range)
-        {
+        if let Some((from, to)) = plan.trade_demand(ticker) {
             demands.push(FetchDemand {
                 key: FetchKey::Trades { ticker },
                 from,
@@ -1331,12 +1318,10 @@ impl KlineChart {
             let now = UnixMs::now();
             for (win_from, win_to) in self.studies.bounded_trade_windows(visible) {
                 let to = win_to.min(now);
-                if win_from < to
-                    && let Some((from, to)) = store.first_fetchable_trade_gap(ticker, win_from, to)
-                {
+                if win_from < to {
                     demands.push(FetchDemand {
                         key: FetchKey::Trades { ticker },
-                        from,
+                        from: win_from,
                         to,
                     });
                 }
@@ -1424,13 +1409,6 @@ impl KlineChart {
                                 to,
                             });
                         }
-                    }
-                    FetchRange::Trades(from, to) => {
-                        demands.push(FetchDemand {
-                            key: FetchKey::Trades { ticker },
-                            from,
-                            to,
-                        });
                     }
                 }
             }
@@ -1711,6 +1689,8 @@ impl KlineChart {
             ChartCommand::StudyInteraction(event) => {
                 self.studies
                     .apply_interaction(event, self.basis, &self.data);
+                self.studies
+                    .rebuild(self.basis, &self.data, UnixMs::now(), ticker_store);
                 Some(UpdatePolicy::Redraw)
             }
             ChartCommand::ToggleComparisonVisibility { ticker_info } => self

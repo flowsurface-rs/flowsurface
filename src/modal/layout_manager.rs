@@ -1,4 +1,3 @@
-use crate::connector::client::DataSources;
 use crate::layout::{Layout, LayoutId, SharedChartResources};
 use crate::screen::dashboard::{self, Dashboard};
 use crate::style::icon_text;
@@ -168,7 +167,6 @@ impl LayoutManager {
         message: dashboard::Message,
         main_window: &crate::window::Window,
         layout_id: &Uuid,
-        data_sources: &DataSources,
         ticker_store: &data::TickerStore,
     ) -> Option<(iced::Task<dashboard::Message>, Option<dashboard::Event>)> {
         let layout_index = self
@@ -177,13 +175,7 @@ impl LayoutManager {
             .position(|layout| layout.id.unique == *layout_id)?;
         let dashboard = &mut self.layouts[layout_index].dashboard;
 
-        Some(dashboard.update(
-            message,
-            main_window,
-            data_sources,
-            ticker_store,
-            &self.chart_resources,
-        ))
+        Some(dashboard.update(message, main_window, ticker_store, &self.chart_resources))
     }
 
     pub fn update_chart_resources(

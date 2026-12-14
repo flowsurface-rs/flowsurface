@@ -18,7 +18,12 @@ use crate::adapter::{KlinePage, TradePage, kline_page_end};
 use csv::ReaderBuilder;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, io::BufReader, path::PathBuf, time::UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    io::BufReader,
+    path::PathBuf,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
 
 #[derive(Deserialize, Debug, Clone)]
 struct FetchedKline(
@@ -721,12 +726,15 @@ async fn get_hist_trades_with_client(
     Ok(trades)
 }
 
+const MISSING_ARCHIVE_TTL: Duration = Duration::from_secs(10 * 60);
+
 pub(super) async fn fetch_trades(
     hub: &mut HttpHub<BinanceLimiter>,
     ticker_info: TickerInfo,
     from: UnixMs,
     to: UnixMs,
     data_path: Option<PathBuf>,
+    missing_archives: &mut HashMap<(TickerInfo, chrono::NaiveDate), Instant>,
 ) -> Result<TradePage, AdapterError> {
     let today = UnixMs::now().as_u64() / DAY_MS * DAY_MS;
     if from.as_u64() >= today {
@@ -746,11 +754,27 @@ pub(super) async fn fetch_trades(
         .ok_or_else(|| AdapterError::InvalidRequest("Invalid trade archive date".into()))?
         .date_naive();
 
+    let yesterday_fallback = day_end.as_u64() == today;
+    if yesterday_fallback && let Some(&cached_at) = missing_archives.get(&(ticker_info, date)) {
+        if cached_at.elapsed() < MISSING_ARCHIVE_TTL {
+            return fetch_intraday_trades(hub, ticker_info, from, to.min(day_end)).await;
+        }
+        missing_archives.remove(&(ticker_info, date));
+    }
+
     let mut trades =
         match get_hist_trades_with_client(hub.client(), ticker_info, date, data_path).await {
-            Ok(trades) => trades,
+            Ok(trades) => {
+                missing_archives.remove(&(ticker_info, date));
+                trades
+            }
             // Yesterday's archive may not be published yet after UTC midnight.
-            Err(AdapterError::FetchError(_)) if day_end.as_u64() == today => {
+            Err(AdapterError::FetchError(_)) if yesterday_fallback => {
+                let now = Instant::now();
+                missing_archives.retain(|_, recorded| {
+                    now.saturating_duration_since(*recorded) < MISSING_ARCHIVE_TTL
+                });
+                missing_archives.insert((ticker_info, date), now);
                 return fetch_intraday_trades(hub, ticker_info, from, to.min(day_end)).await;
             }
             Err(error) => return Err(error),

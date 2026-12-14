@@ -9,7 +9,11 @@ use crate::{
 };
 
 use super::{AdapterError, HttpHub, RequestPort};
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 pub mod fetch;
 pub mod stream;
@@ -239,6 +243,7 @@ struct Worker {
     spot_hub: HttpHub<BinanceLimiter>,
     linear_hub: HttpHub<BinanceLimiter>,
     inverse_hub: HttpHub<BinanceLimiter>,
+    missing_trade_archives: HashMap<(TickerInfo, chrono::NaiveDate), Instant>,
 }
 
 impl Worker {
@@ -262,6 +267,7 @@ impl Worker {
             spot_hub,
             linear_hub,
             inverse_hub,
+            missing_trade_archives: HashMap::new(),
         })
     }
 
@@ -355,15 +361,14 @@ impl super::FetchCommandHandler<BinanceMarketScope> for Worker {
         data_path: Option<PathBuf>,
     ) -> futures::future::BoxFuture<'_, Result<TradePage, AdapterError>> {
         let market = ticker_info.market_type();
+        let hub = match market {
+            MarketKind::Spot => &mut self.spot_hub,
+            MarketKind::LinearPerps => &mut self.linear_hub,
+            MarketKind::InversePerps => &mut self.inverse_hub,
+        };
+        let missing_archives = &mut self.missing_trade_archives;
         Box::pin(async move {
-            fetch::fetch_trades(
-                self.hub_for_market(market),
-                ticker_info,
-                from_time,
-                to,
-                data_path,
-            )
-            .await
+            fetch::fetch_trades(hub, ticker_info, from_time, to, data_path, missing_archives).await
         })
     }
 }

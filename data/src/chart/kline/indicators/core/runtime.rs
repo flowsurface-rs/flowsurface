@@ -17,35 +17,10 @@ struct IndicatorRuntimeEntry {
     id: IndicatorInstanceId,
     kind: IndicatorId,
     config: IndicatorConfig,
-    config_fingerprint: u64,
     source_inputs: Vec<String>,
     source_bindings: BTreeMap<String, IndicatorOutputRef>,
     base_source_selections: BTreeMap<String, BaseSeriesSource>,
     runtime: ScriptIndicatorRuntime,
-}
-
-pub(crate) fn configuration_fingerprint(
-    kind: &IndicatorId,
-    config: &IndicatorConfig,
-    source_bindings: &BTreeMap<String, IndicatorOutputRef>,
-    base_source_selections: &BTreeMap<String, BaseSeriesSource>,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    kind.id().hash(&mut hasher);
-    serde_json::to_string(config.value())
-        .unwrap_or_default()
-        .hash(&mut hasher);
-    for (input_id, reference) in source_bindings {
-        input_id.hash(&mut hasher);
-        reference.instance_id.hash(&mut hasher);
-        reference.channel_id.hash(&mut hasher);
-    }
-    for (input_id, selection) in base_source_selections {
-        input_id.hash(&mut hasher);
-        format!("{selection:?}").hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 impl IndicatorRuntimeEntry {
@@ -54,17 +29,10 @@ impl IndicatorRuntimeEntry {
             return Ok(None);
         };
         let runtime = registration.create_runtime(instance.config.clone())?;
-        let config_fingerprint = configuration_fingerprint(
-            &instance.kind,
-            &instance.config,
-            &instance.source_bindings,
-            &instance.base_source_selections,
-        );
         Ok(Some(Self {
             id: instance.id,
             kind: instance.kind.clone(),
             config: instance.config.clone(),
-            config_fingerprint,
             source_inputs: registration
                 .definition
                 .source_inputs
@@ -146,13 +114,6 @@ impl IndicatorHost {
         self.dependencies
             .get(&id)
             .map_or(&[], |dependencies| dependencies.as_slice())
-    }
-
-    pub fn configuration_fingerprint(&self, id: IndicatorInstanceId) -> Option<u64> {
-        self.entry_indices
-            .get(&id)
-            .and_then(|index| self.entries.get(*index))
-            .map(|entry| entry.config_fingerprint)
     }
 
     pub fn indicator_kind(&self, id: IndicatorInstanceId) -> Option<IndicatorId> {
