@@ -207,10 +207,7 @@ impl DirectKlineSeries {
         match (source, existing.source) {
             (CandleSource::RestClosed, CandleSource::Live) => true,
             (CandleSource::Live, CandleSource::RestClosed) => false,
-            (CandleSource::RestClosed, CandleSource::RestClosed) => {
-                incoming.volume.total() > existing.kline.volume.total()
-            }
-            (CandleSource::Live, CandleSource::Live) => incoming != existing.kline,
+            _ => incoming != existing.kline,
         }
     }
 
@@ -369,7 +366,12 @@ impl TickerStore {
             return Some(direct);
         };
         let trailing = synthesize_trailing(tf_series, m1, timeframe);
-        let (&latest, provisional) = trailing.split_last()?;
+        let Some((&latest, provisional)) = trailing.split_last() else {
+            let mut direct = tf_series?.snapshot()?;
+            direct.historical = direct.revision.max(m1.rev);
+            direct.revision = direct.historical;
+            return Some(direct);
+        };
         let Some(tf) = tf_series else {
             return Some(Candles {
                 generation: m1.generation,
@@ -535,20 +537,27 @@ fn synthesize_trailing(
         .map_or(UnixMs::ZERO, |(last, _)| {
             last.offset_by_timeframe(timeframe, 1)
         });
-    let mut out: Vec<Kline> = Vec::new();
-    for (&time, stored) in m1.bars.range(tail_start..) {
+    let mut out = Vec::new();
+    let mut minutes = m1.bars.range(tail_start..).peekable();
+    while let Some((&time, stored)) = minutes.next() {
         let bucket = time.floor_to(timeframe);
-        let bar = stored.kline;
-        if let Some(current) = out.last_mut().filter(|k| k.time == bucket) {
-            current.high = current.high.max(bar.high);
-            current.low = current.low.min(bar.low);
-            current.close = bar.close;
-            current.volume = add_volume(current.volume, bar.volume);
-        } else {
-            out.push(Kline {
-                time: bucket,
-                ..bar
-            });
+        let end = bucket.offset_by_timeframe(timeframe, 1);
+        let mut combined = stored.kline;
+        let mut contiguous = time == bucket;
+        let mut expected = time.offset_by_timeframe(Timeframe::M1, 1);
+        while let Some((&next, stored)) = minutes.next_if(|&(&next, _)| next < end) {
+            contiguous &= next == expected;
+            expected = next.offset_by_timeframe(Timeframe::M1, 1);
+            let bar = stored.kline;
+            combined.high = combined.high.max(bar.high);
+            combined.low = combined.low.min(bar.low);
+            combined.close = bar.close;
+            combined.volume = add_volume(combined.volume, bar.volume);
+        }
+        // Only the live preview may end early. Never commit a prefix when
+        // the next bucket arrives before the missing minutes are repaired.
+        if contiguous && (expected == end || minutes.peek().is_none()) {
+            out.push(combined);
         }
     }
     out

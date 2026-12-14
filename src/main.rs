@@ -301,6 +301,7 @@ impl Flowsurface {
 
                 match event {
                     connector::fetcher::FetchEvent::TradeBatch {
+                        dispatched,
                         ticker,
                         batch,
                         from,
@@ -308,7 +309,7 @@ impl Flowsurface {
                         ..
                     } => {
                         self.ticker_store
-                            .insert_trade_history(ticker, from, to, batch);
+                            .insert_trade_history(ticker, from, to, batch, dispatched);
                     }
                     connector::fetcher::FetchEvent::OpenInterest {
                         ticker,

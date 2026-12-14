@@ -29,6 +29,7 @@ pub enum TradeChange {
 
 #[derive(Debug, Default)]
 pub(super) struct TradeMinute {
+    last_live_seq: u64,
     pub(super) rows: Vec<Trade>,
     pub(super) attempted: Vec<(UnixMs, UnixMs)>,
     pub(super) live_observed: Vec<(UnixMs, UnixMs)>,
@@ -114,6 +115,7 @@ impl LiveBatch {
 struct LiveTradeBuffer {
     batches: VecDeque<LiveBatch>,
     bytes: usize,
+    evicted_through: u64,
 }
 
 impl LiveTradeBuffer {
@@ -125,6 +127,7 @@ impl LiveTradeBuffer {
             && let Some(oldest) = self.batches.pop_front()
         {
             self.bytes -= oldest.bytes();
+            self.evicted_through = oldest.seq;
         }
         self.batches.push_back(batch);
     }
@@ -187,6 +190,7 @@ impl TradeHistory {
             let minute = trade.time.floor_to(Timeframe::M1);
             let out_of_order = revision.last_time.is_some_and(|last| trade.time < last);
             let block = self.minutes.entry(minute).or_default();
+            block.last_live_seq = generation;
             if out_of_order {
                 let pos = block.rows.partition_point(|row| row.time <= trade.time);
                 block.rows.insert(pos, trade);
@@ -216,7 +220,8 @@ impl TradeHistory {
         if reset {
             self.reset_revision(generation);
             if let Some(to) = max_ooo_time.map(|t| t.saturating_add(1)) {
-                self.tick_edits.record(generation, to);
+                self.tick_edits
+                    .record(generation, batch_bounds.unwrap().0, to);
             }
         } else {
             self.revision = revision;
@@ -350,7 +355,7 @@ impl TradeHistory {
         if reset {
             self.reset_revision(generation);
             if let Some(to) = edited_to_time {
-                self.tick_edits.record(generation, to);
+                self.tick_edits.record(generation, from, to);
             }
         } else {
             self.revision = revision;
@@ -400,7 +405,7 @@ impl TickerStore {
         for (ticker, entry) in &mut self.entries {
             if entry.trades.retain_history && !tickers.contains(ticker) {
                 entry.trades.retain_history = false;
-                entry.trades.history.break_live_coverage();
+                entry.trades.history = TradeHistory::default();
             }
         }
         for ticker in tickers {
@@ -585,18 +590,53 @@ impl TickerStore {
             })
     }
 
+    pub fn live_trade_cursor(&self) -> LiveTradeCursor {
+        LiveTradeCursor(self.seq)
+    }
+
     pub fn insert_trade_history(
         &mut self,
         ticker: TickerInfo,
         from: UnixMs,
         to: UnixMs,
         rows: Vec<Trade>,
+        mut dispatched: LiveTradeCursor,
     ) {
-        // A request dispatched before connection can overlap the still-open first batch.
-        let to = match self.active_live_span(ticker) {
-            Some((first, last)) if first == last => to.min(first),
-            _ => to,
+        let Some(entry) = self
+            .entries
+            .get(&ticker)
+            .filter(|entry| entry.trades.retain_history)
+        else {
+            return;
         };
+        // A page cannot confirm executions that arrived after dispatch. Leave
+        // the conflicting suffix fetchable, including the whole first affected ms.
+        let mut to = self
+            .active_live_span(ticker)
+            .map_or(to, |(_, last)| to.min(last));
+        if from >= to {
+            return;
+        }
+        if let Some((&minute, _)) = entry
+            .trades
+            .history
+            .minutes
+            .range(from.floor_to(Timeframe::M1)..to)
+            .find(|(_, block)| block.last_live_seq > dispatched.0)
+        {
+            let live = &entry.trades.live;
+            if live.evicted_through > dispatched.0 {
+                // The bounded buffer no longer proves which timestamps raced.
+                to = to.min(minute);
+            }
+            for (_, batch) in self.live_trades(ticker, &mut dispatched) {
+                for row in batch {
+                    if row.time >= from {
+                        to = to.min(row.time);
+                    }
+                }
+            }
+        }
         if from < to {
             let (entry, generation) = self.entry_mut(ticker);
             entry.trades.history.initialize(generation);

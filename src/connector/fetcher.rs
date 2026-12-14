@@ -145,6 +145,7 @@ pub enum FetchEvent {
         timeframe: Timeframe,
     },
     TradeBatch {
+        dispatched: data::store::LiveTradeCursor,
         id: Uuid,
         ticker: TickerInfo,
         batch: Vec<Trade>,
@@ -213,6 +214,10 @@ enum RangeState {
         ranges: Vec<(UnixMs, UnixMs)>,
         _handle: Handle,
         received_trades: usize,
+    },
+    NoData {
+        from: UnixMs,
+        to: UnixMs,
     },
     Failed {
         from: UnixMs,
@@ -326,6 +331,34 @@ impl FetchCoordinator {
         }
     }
 
+    fn record_empty(states: &mut Vec<RangeState>, mut from: UnixMs, mut to: UnixMs) {
+        // Give newly closed intervals another chance if publication is delayed.
+        let now = UnixMs::now();
+        if to > now.saturating_sub(Self::RETRY_AFTER_MS) {
+            states.push(RangeState::Failed {
+                from,
+                to,
+                failed_at: now,
+            });
+            return;
+        }
+        states.retain(|state| {
+            if let RangeState::NoData {
+                from: start,
+                to: end,
+            } = *state
+                && start <= to
+                && from <= end
+            {
+                from = from.min(start);
+                to = to.max(end);
+                return false;
+            }
+            true
+        });
+        states.push(RangeState::NoData { from, to });
+    }
+
     pub fn on_event(&mut self, event: &FetchEvent) -> bool {
         let Some(id) = event.id() else {
             return true;
@@ -349,11 +382,7 @@ impl FetchCoordinator {
                     ranges.retain(|&range| range != (*from, *to));
                 }
                 if *empty {
-                    states.push(RangeState::Failed {
-                        from: *from,
-                        to: *to,
-                        failed_at: UnixMs::now(),
-                    });
+                    Self::record_empty(states, *from, *to);
                 }
                 return false;
             }
@@ -362,9 +391,15 @@ impl FetchCoordinator {
             | FetchEvent::TradesFinished { .. } => {
                 states.remove(pos);
             }
-            FetchEvent::OpenInterest { from, to, .. } => {
+            FetchEvent::OpenInterest {
+                from, to, series, ..
+            } => {
                 if let RangeState::Pending { ranges, .. } = &mut states[pos] {
                     ranges.retain(|&range| range != (*from, *to));
+                }
+                if series.is_empty() {
+                    Self::record_empty(states, *from, *to);
+                    return false;
                 }
             }
             FetchEvent::TradeBatch { batch, to, .. } => {
@@ -401,7 +436,7 @@ impl FetchCoordinator {
     pub fn reconcile(&mut self, active: &FxHashSet<FetchKey>) {
         for (key, states) in &mut self.entries {
             if !active.contains(key) {
-                states.retain(|s| !matches!(s, RangeState::Pending { .. }));
+                states.retain(|s| matches!(s, RangeState::Failed { .. }));
             }
         }
         self.entries.retain(|_, states| !states.is_empty());
@@ -493,7 +528,7 @@ impl FetchCoordinator {
             let single;
             let tracked = match state {
                 RangeState::Pending { ranges, .. } => ranges.as_slice(),
-                RangeState::Failed { from, to, .. } => {
+                RangeState::NoData { from, to } | RangeState::Failed { from, to, .. } => {
                     single = [(*from, *to)];
                     &single
                 }
@@ -793,6 +828,7 @@ impl FetchCoordinator {
         }
 
         let id = Uuid::new_v4();
+        let dispatched = store.live_trade_cursor();
         let (task, handle) = Task::sip(
             fetch_trades_paged(
                 server,
@@ -803,6 +839,7 @@ impl FetchCoordinator {
                 data_path,
             ),
             move |(from, page)| FetchEvent::TradeBatch {
+                dispatched,
                 id,
                 ticker,
                 batch: page.trades,

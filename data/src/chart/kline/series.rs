@@ -407,26 +407,61 @@ impl TimeKlineSeries {
         }
     }
 
-    fn rebuild_footprints(&mut self, store: &TickerStore, ticker: TickerInfo) {
-        self.footprints.clear();
-        let Some(bars) = &self.candles else { return };
-        let from = bars.get(0).unwrap().time;
-        let to = bars.latest.time.offset_by_timeframe(self.interval, 1);
-        let mut index = 0;
-        for trade in store.trades_in_range(ticker, from, to) {
-            let time = trade.time.floor_to(self.interval);
-            while bars.get(index).is_some_and(|k| k.time < time) {
-                index += 1;
+    fn rebuild_footprints(
+        &mut self,
+        store: &TickerStore,
+        ticker: TickerInfo,
+        repairs: Option<Vec<(UnixMs, UnixMs)>>,
+    ) {
+        let Some(bars) = &self.candles else {
+            self.footprints.clear();
+            return;
+        };
+        let first = bars.get(0).unwrap().time;
+        let end = bars.latest.time.offset_by_timeframe(self.interval, 1);
+        let mut spans = if let Some(spans) = repairs {
+            spans
+        } else {
+            self.footprints.clear();
+            vec![(first, end)]
+        };
+        spans.sort_unstable();
+        let mut covered = first;
+        for (start, stop) in spans {
+            let from = start.floor_to(self.interval).max(covered);
+            let to = stop
+                .saturating_sub(1)
+                .floor_to(self.interval)
+                .offset_by_timeframe(self.interval, 1)
+                .min(end);
+            if from >= to {
+                continue;
             }
-            if bars.get(index).is_some_and(|k| k.time == time) {
-                self.footprints
-                    .entry(time)
-                    .or_default()
-                    .add_trade_to_nearest_bin(trade, self.tick_size);
+            covered = to;
+            let mut index = bars.before(from);
+            let keys: Vec<_> = self
+                .footprints
+                .range(from..to)
+                .map(|(&time, _)| time)
+                .collect();
+            for key in keys {
+                self.footprints.remove(&key);
             }
-        }
-        for footprint in self.footprints.values_mut() {
-            footprint.calculate_poc();
+            for trade in store.trades_in_range(ticker, from, to) {
+                let time = trade.time.floor_to(self.interval);
+                while bars.get(index).is_some_and(|k| k.time < time) {
+                    index += 1;
+                }
+                if bars.get(index).is_some_and(|k| k.time == time) {
+                    self.footprints
+                        .entry(time)
+                        .or_default()
+                        .add_trade_to_nearest_bin(trade, self.tick_size);
+                }
+            }
+            for (_, footprint) in self.footprints.range_mut(from..to) {
+                footprint.calculate_poc();
+            }
         }
     }
 
@@ -1000,11 +1035,16 @@ impl KlineSeries {
         let rebuild = matches!(delta, TradeChange::Rebuild)
             || (enabled && candles == CandleChange::Reindexed);
 
+        let previous = series.applied_trade_revision;
         series.applied_trade_revision = revision;
 
         if rebuild {
             if enabled {
-                series.rebuild_footprints(store, ticker);
+                let repairs = match candles {
+                    CandleChange::Reindexed | CandleChange::Appended(_) => None,
+                    _ => previous.and_then(|old| store.footprint_repairs(ticker, old)),
+                };
+                series.rebuild_footprints(store, ticker, repairs);
             } else {
                 series.footprints.clear();
             }

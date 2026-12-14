@@ -39,6 +39,7 @@ pub enum TickSessionChange {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TradeEditSpan {
     generation: u64,
+    from_time: UnixMs,
     to_time: UnixMs,
 }
 
@@ -49,7 +50,7 @@ pub(super) struct TickerTradeEdits {
 }
 
 impl TickerTradeEdits {
-    pub(super) fn record(&mut self, generation: u64, to_time: UnixMs) {
+    pub(super) fn record(&mut self, generation: u64, from_time: UnixMs, to_time: UnixMs) {
         if self.edits.len() == MAX_TRACKED_EDITS
             && let Some(popped) = self.edits.pop_front()
         {
@@ -58,12 +59,45 @@ impl TickerTradeEdits {
         }
         self.edits.push_back(TradeEditSpan {
             generation,
+            from_time,
             to_time,
         });
     }
 }
 
 impl TickerStore {
+    /// Historical edits and ordinary tail appends can arrive between the same two
+    /// pane refreshes. Keep the tail separate to avoid scanning the gap between them.
+    pub(crate) fn footprint_repairs(
+        &self,
+        ticker: TickerInfo,
+        previous: TradeRevision,
+    ) -> Option<Vec<(UnixMs, UnixMs)>> {
+        let history = &self.entries.get(&ticker)?.trades.history;
+        let journal = &history.tick_edits;
+        if previous.generation < journal.earliest_tracked_generation {
+            return None;
+        }
+        let mut spans: Vec<_> = journal
+            .edits
+            .iter()
+            .filter(|edit| edit.generation > previous.generation)
+            .map(|edit| (edit.from_time, edit.to_time))
+            .collect();
+        if spans.is_empty() {
+            return None;
+        }
+        let current = self.trade_revision(ticker);
+        if previous.tail != current.tail {
+            let start = previous.last_time?;
+            let end = current.last_time?.saturating_add(1);
+            if start < end {
+                spans.push((start, end));
+            }
+        }
+        Some(spans)
+    }
+
     pub fn initial_tick_anchor(&self, ticker: TickerInfo) -> Option<TradeAnchor> {
         let minutes = &self.entries.get(&ticker)?.trades.history.minutes;
         let (&latest_min, latest_block) = minutes.iter().rev().find(|(_, b)| !b.rows.is_empty())?;
