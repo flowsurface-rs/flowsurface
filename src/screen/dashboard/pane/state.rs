@@ -827,16 +827,6 @@ impl State {
                                         Content::Ladder(Some(p)) => {
                                             p.set_tick_size(tm.multiply_with_min_tick_step(ticker));
                                         }
-                                        Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
-                                            let saved_config = c.config;
-                                            **c = HeatmapShader::new(
-                                                c.basis,
-                                                tm.multiply_with_min_tick_step(ticker),
-                                                c.ticker_info,
-                                                Some(saved_config),
-                                                c.indicator_config().clone(),
-                                            );
-                                        }
                                         Content::Kline { chart: Some(c), .. } => {
                                             let _ = c.apply_command(
                                                 ChartCommand::SetTickMultiplier { multiplier: tm },
@@ -870,8 +860,12 @@ impl State {
                                         panel.sync_depth_from_store(ticker_store);
                                     }
                                     Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                                        chart.set_depth_subscription(subscription);
-                                        chart.sync_depth_from_store(ticker_store);
+                                        chart.reconfigure(
+                                            chart.basis,
+                                            tm.multiply_with_min_tick_step(chart.ticker_info),
+                                            subscription,
+                                            ticker_store,
+                                        );
                                     }
                                     _ => {}
                                 }
@@ -885,15 +879,6 @@ impl State {
 
                                 match &mut self.content {
                                     Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
-                                        let saved_config = c.config;
-                                        **c = HeatmapShader::new(
-                                            new_basis,
-                                            c.tick_size(),
-                                            c.ticker_info,
-                                            Some(saved_config),
-                                            c.indicator_config().clone(),
-                                        );
-
                                         if let Some(stream_type) =
                                             self.streams.ready_iter_mut().and_then(|mut it| {
                                                 it.find(|s| matches!(s, StreamKind::Depth { .. }))
@@ -923,8 +908,12 @@ impl State {
                                             .find_map(|stream| {
                                                 data::store::DepthSubscription::from_stream(stream)
                                             });
-                                        c.set_depth_subscription(subscription);
-                                        c.sync_depth_from_store(ticker_store);
+                                        c.reconfigure(
+                                            new_basis,
+                                            c.tick_size(),
+                                            subscription,
+                                            ticker_store,
+                                        );
 
                                         effect = Some(Effect::RefreshStreams);
                                     }
@@ -1590,7 +1579,7 @@ impl State {
         let action = self.tick_action(now, ticker_store, mode);
         let task = if mode == TickMode::Full {
             self.content
-                .background_task(fetch_coordinator)
+                .background_task(ticker_store, fetch_coordinator)
                 .map(|task| task.map(move |event| Message::PaneEvent(pane, event)))
                 .unwrap_or_else(iced::Task::none)
         } else {

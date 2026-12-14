@@ -223,7 +223,9 @@ impl Content {
                 }
                 None
             }
-            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart.invalidate(Some(now)),
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                chart.invalidate(Some(now), ticker_store)
+            }
             Content::ShaderHeatmap(HeatmapContent::Parked(_)) => None,
         }
     }
@@ -263,6 +265,7 @@ impl Content {
 
     pub(super) fn background_task(
         &mut self,
+        ticker_store: &data::TickerStore,
         fetch_coordinator: &FetchCoordinator,
     ) -> Option<iced::Task<Event>> {
         match self {
@@ -272,7 +275,7 @@ impl Content {
                 .rebuild_indicators(fetch_coordinator)
                 .map(|task| task.map(Event::KlineInteraction)),
             Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart
-                .rebuild_indicators()
+                .rebuild_indicators(ticker_store)
                 .map(|task| task.map(Event::HeatmapBackground)),
             _ => None,
         }

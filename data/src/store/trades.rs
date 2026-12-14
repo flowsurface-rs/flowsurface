@@ -105,6 +105,17 @@ pub(super) struct StoredTrades {
 }
 
 impl StoredTrades {
+    pub(super) fn trim_live_history(&mut self, total: &mut usize, limit: usize) {
+        let target = self
+            .live
+            .bytes
+            .saturating_sub(total.saturating_sub(limit))
+            .max(1 << 20);
+        let before = self.live.bytes;
+        self.live.trim(target, None);
+        *total -= before - self.live.bytes;
+    }
+
     pub(super) fn approx_bytes(&self) -> usize {
         self.live.bytes
             + self
@@ -136,20 +147,36 @@ struct LiveTradeBuffer {
     batches: VecDeque<LiveBatch>,
     bytes: usize,
     evicted_through: u64,
+    heatmap: bool,
 }
 
 impl LiveTradeBuffer {
     fn push(&mut self, batch: LiveBatch) {
-        const MAX_LIVE_BYTES: usize = 1 << 20;
+        let limit = if self.heatmap { 16 << 20 } else { 1 << 20 };
+        let cutoff = batch
+            .rows
+            .last()
+            .filter(|_| self.heatmap)
+            .map(|t| t.time.saturating_sub(super::depth::HORIZON_MS));
         self.bytes += batch.bytes();
+        self.batches.push_back(batch);
+        self.trim(limit, cutoff);
+    }
+
+    fn trim(&mut self, limit: usize, cutoff: Option<UnixMs>) {
         // Always keep the newest batch intact, even if it exceeds the target.
-        while self.bytes > MAX_LIVE_BYTES
+        while self.batches.len() > 1
+            && (self.bytes > limit
+                || self
+                    .batches
+                    .front()
+                    .and_then(|b| b.rows.last())
+                    .is_some_and(|t| Some(t.time) < cutoff))
             && let Some(oldest) = self.batches.pop_front()
         {
             self.bytes -= oldest.bytes();
             self.evicted_through = oldest.seq;
         }
-        self.batches.push_back(batch);
     }
 
     fn batches_after(&self, seq: u64) -> impl Iterator<Item = (u64, &[Trade])> {
@@ -436,6 +463,15 @@ fn subtract_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) {
 }
 
 impl TickerStore {
+    pub fn set_heatmap_tickers(&mut self, tickers: FxHashSet<TickerInfo>) {
+        for (ticker, entry) in &mut self.entries {
+            entry.trades.live.heatmap = tickers.contains(ticker);
+        }
+        for ticker in tickers {
+            self.entries.entry(ticker).or_default().trades.live.heatmap = true;
+        }
+    }
+
     pub fn set_historical_trade_tickers(&mut self, tickers: FxHashSet<TickerInfo>) {
         for (ticker, entry) in &mut self.entries {
             if entry.trades.retain_history && !tickers.contains(ticker) {

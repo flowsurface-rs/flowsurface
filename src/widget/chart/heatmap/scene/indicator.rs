@@ -90,6 +90,12 @@ impl Default for Panel {
 }
 
 impl Panel {
+    pub fn invalidate_data(&mut self) {
+        let range = self.prepared.get_mut().manual_range;
+        *self = Self::default();
+        self.set_range(range);
+    }
+
     pub fn range(
         &self,
         scale: PanelValueScale,

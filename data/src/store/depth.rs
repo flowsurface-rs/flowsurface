@@ -1,9 +1,16 @@
 use super::TickerStore;
 use exchange::{
-    PushFrequency, TickerInfo, UnixMs, adapter::StreamKind, adapter::StreamTicksize, depth::Depth,
+    PushFrequency, TickerInfo, Timeframe, UnixMs,
+    adapter::{StreamKind, StreamTicksize},
+    depth::Depth,
+    unit::{Price, PriceStep, Qty},
 };
-use rustc_hash::FxHashMap;
-use std::sync::Arc;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::ControlFlow,
+    sync::Arc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DepthSubscription {
@@ -24,26 +31,404 @@ impl DepthSubscription {
     }
 }
 
+pub(super) const HORIZON_MS: u64 = 8_192_000;
+const MAX_BYTES: usize = 32 << 20;
+
 #[derive(Debug, Default)]
 pub(super) struct StoredDepths(FxHashMap<(StreamTicksize, PushFrequency), StoredDepth>);
 
-impl StoredDepths {
-    pub(super) fn approx_bytes(&self) -> usize {
-        self.0
-            .values()
-            .map(|stored| {
-                (stored.depth.bids.len() + stored.depth.asks.len())
-                    * std::mem::size_of::<(exchange::unit::Price, exchange::unit::qty::Qty)>()
-            })
-            .sum()
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DepthCursor {
+    generation: u64,
+    seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthChanges {
+    Unchanged,
+    Reset,
+    Incremental { after: u64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DepthUpdate {
+    pub seq: u64,
+    pub time: UnixMs,
+    pub best_bid: Option<Price>,
+    pub best_ask: Option<Price>,
+    pub discontinuity: bool,
+    end: usize,
+}
+
+// A signed change opens a new quantity run and ends the previous one at this update.
+// Every chunk starts from zero, so pruning needs no repair of surviving runs.
+#[derive(Debug, Clone, Copy)]
+struct RunChange {
+    price: Price,
+    delta: Qty,
+    bid: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Chunk {
+    updates: Vec<DepthUpdate>,
+    changes: Vec<RunChange>,
+}
+
+impl Chunk {
+    fn bytes(&self) -> usize {
+        self.updates.capacity() * size_of::<DepthUpdate>()
+            + self.changes.capacity() * size_of::<RunChange>()
+    }
+
+    fn side(&mut self, old: Option<&BTreeMap<Price, Qty>>, new: &BTreeMap<Price, Qty>, bid: bool) {
+        let mut previous = old.into_iter().flatten().peekable();
+        for (&price, &qty) in new {
+            while let Some((&p, &q)) = previous.next_if(|(p, _)| **p < price) {
+                self.changes.push(RunChange {
+                    price: p,
+                    delta: Qty::ZERO - q,
+                    bid,
+                });
+            }
+            let prior = previous
+                .next_if(|(p, _)| **p == price)
+                .map_or(Qty::ZERO, |(_, q)| *q);
+            if prior != qty {
+                self.changes.push(RunChange {
+                    price,
+                    delta: qty - prior,
+                    bid,
+                });
+            }
+        }
+        for (&price, &qty) in previous {
+            self.changes.push(RunChange {
+                price,
+                delta: Qty::ZERO - qty,
+                bid,
+            });
+        }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct StoredDepth {
-    depth: Arc<Depth>,
-    seq: u64,
+    latest: Arc<Depth>,
+    generation: u64,
+    evicted: u64,
+    active: bool,
+    broken: bool,
+    chunks: VecDeque<Arc<Chunk>>,
+    tail: Chunk,
+}
+
+impl StoredDepth {
+    fn last(&self) -> &DepthUpdate {
+        self.tail.updates.last().unwrap()
+    }
+
+    fn bytes(&self) -> usize {
+        let sealed_bytes: usize = self
+            .chunks
+            .iter()
+            .map(|c| c.bytes() + size_of::<Chunk>() + 16)
+            .sum();
+
+        sealed_bytes
+            + self.tail.bytes()
+            + self.chunks.capacity() * size_of::<Arc<Chunk>>()
+            + (self.latest.bids.len() + self.latest.asks.len()) * (size_of::<(Price, Qty)>() + 16)
+            + size_of::<Depth>()
+            + 16
+    }
+
+    fn prune(&mut self) {
+        let chunk = self.chunks.pop_front().unwrap();
+        self.evicted = chunk.updates.last().unwrap().seq;
+    }
+
+    fn push(&mut self, depth: Arc<Depth>, time: UnixMs, seq: u64) {
+        if !self.tail.updates.is_empty()
+            && (self.tail.updates.len() >= 128
+                || self.tail.bytes() >= 512 << 10
+                || self.broken
+                || time.saturating_diff(self.tail.updates[0].time) > HORIZON_MS)
+        {
+            self.tail.changes.shrink_to_fit();
+            self.tail.updates.shrink_to_fit();
+            self.chunks
+                .push_back(Arc::new(std::mem::take(&mut self.tail)));
+        }
+
+        if self.tail.updates.is_empty() {
+            self.tail
+                .changes
+                .reserve(depth.bids.len() + depth.asks.len());
+        }
+
+        let prev = (!self.tail.updates.is_empty()).then_some(&self.latest);
+        self.tail.side(prev.map(|d| &d.bids), &depth.bids, true);
+        self.tail.side(prev.map(|d| &d.asks), &depth.asks, false);
+
+        self.tail.updates.push(DepthUpdate {
+            seq,
+            time,
+            best_bid: depth.bids.keys().next_back().copied(),
+            best_ask: depth.asks.keys().next().copied(),
+            discontinuity: std::mem::take(&mut self.broken),
+            end: self.tail.changes.len(),
+        });
+        self.latest = depth;
+
+        while self.chunks.front().is_some_and(|c| {
+            time.saturating_diff(c.updates.last().unwrap().time) > HORIZON_MS
+                || self.bytes() > MAX_BYTES
+        }) {
+            self.prune();
+        }
+    }
+}
+
+impl StoredDepths {
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<((StreamTicksize, PushFrequency), StoredDepth)>()
+            + self.0.values().map(StoredDepth::bytes).sum::<usize>()
+    }
+
+    pub(super) fn evict_inactive(&mut self, total: &mut usize, limit: usize) {
+        let before = self.approx_bytes();
+        let mut remaining = *total;
+        self.0.retain(|_, d| {
+            if remaining <= limit || d.active {
+                return true;
+            }
+            remaining = remaining.saturating_sub(d.bytes());
+            false
+        });
+        *total -= before - self.approx_bytes();
+    }
+
+    pub(super) fn trim(&mut self, total: &mut usize, limit: usize) {
+        while *total > limit {
+            let Some(d) = self
+                .0
+                .values_mut()
+                .filter(|d| !d.chunks.is_empty())
+                .min_by_key(|d| d.chunks[0].updates[0].seq)
+            else {
+                break;
+            };
+            let before = d.bytes();
+            d.prune();
+            *total -= before - d.bytes();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DepthProjection {
+    pub step: PriceStep,
+    pub interval: Timeframe,
+    pub start: UnixMs,
+    pub end: UnixMs,
+}
+
+#[derive(Clone, Copy)]
+pub struct DepthHistoryView<'a>(&'a StoredDepth);
+
+pub struct DepthHistorySnapshot {
+    chunks: Vec<Arc<Chunk>>,
+    pub projection: DepthProjection,
+    pub generation: u64,
+    pub watermark: u64,
+}
+
+impl<'a> DepthHistoryView<'a> {
+    pub fn approx_bytes(self) -> usize {
+        self.0.bytes()
+    }
+
+    pub fn latest(self) -> (&'a Depth, DepthUpdate) {
+        (&self.0.latest, *self.0.last())
+    }
+    /// Advances the cursor through the latest accepted update. Reset readers rebuild from retained history.
+    pub fn changes(self, cursor: &mut DepthCursor) -> DepthChanges {
+        let d = self.0;
+        let old = *cursor;
+        *cursor = DepthCursor {
+            generation: d.generation,
+            seq: d.last().seq,
+        };
+        if old.generation != d.generation || old.seq < d.evicted {
+            DepthChanges::Reset
+        } else if old.seq == cursor.seq {
+            DepthChanges::Unchanged
+        } else {
+            DepthChanges::Incremental { after: old.seq }
+        }
+    }
+
+    fn chunks(self) -> impl DoubleEndedIterator<Item = &'a Chunk> {
+        self.0
+            .chunks
+            .iter()
+            .map(Arc::as_ref)
+            .chain(std::iter::once(&self.0.tail))
+    }
+
+    pub fn updates_after(self, after: u64) -> impl Iterator<Item = &'a DepthUpdate> {
+        let first = self
+            .0
+            .chunks
+            .partition_point(|c| c.updates.last().unwrap().seq <= after);
+        self.0
+            .chunks
+            .range(first..)
+            .map(Arc::as_ref)
+            .chain(std::iter::once(&self.0.tail))
+            .flat_map(move |c| &c.updates[c.updates.partition_point(|u| u.seq <= after)..])
+    }
+
+    pub fn snapshot(self, projection: DepthProjection) -> DepthHistorySnapshot {
+        let mut chunks: Vec<_> = self
+            .0
+            .chunks
+            .iter()
+            .filter(|c| {
+                c.updates.last().unwrap().time >= projection.start
+                    && c.updates[0].time <= projection.end
+            })
+            .cloned()
+            .collect();
+        if self.0.tail.updates[0].time <= projection.end {
+            chunks.push(Arc::new(self.0.tail.clone()));
+        }
+        DepthHistorySnapshot {
+            chunks,
+            projection,
+            generation: self.0.generation,
+            watermark: self.0.last().seq,
+        }
+    }
+    /// Visits the final observation in each occupied bucket in the inclusive time range.
+    pub fn project(self, p: DepthProjection, mut visit: impl FnMut(DepthUpdate, &Depth)) {
+        let _ = p.run(self.chunks(), |u, d| {
+            visit(u, d);
+            ControlFlow::Continue(())
+        });
+    }
+
+    pub fn at(self, time: UnixMs, step: PriceStep) -> Option<Depth> {
+        at(self.chunks(), time, step)
+    }
+}
+
+fn at<'a>(
+    chunks: impl DoubleEndedIterator<Item = &'a Chunk>,
     time: UnixMs,
+    step: PriceStep,
+) -> Option<Depth> {
+    let mut next = None;
+    for chunk in chunks.rev() {
+        if chunk.updates[0].time > time {
+            next = Some(chunk.updates[0]);
+            continue;
+        }
+        if chunk.updates.last()?.time < time && next.is_some_and(|u| u.discontinuity) {
+            return None;
+        }
+        let end = chunk.updates[chunk.updates.partition_point(|u| u.time <= time) - 1].end;
+        let mut depth = Depth::default();
+        apply(&mut depth, &chunk.changes[..end], step);
+        return Some(depth);
+    }
+    None
+}
+
+impl DepthCursor {
+    pub fn includes(self, generation: u64, watermark: u64) -> bool {
+        self.generation == generation && self.seq >= watermark
+    }
+}
+
+impl DepthHistorySnapshot {
+    pub fn at(&self, time: UnixMs) -> Option<Depth> {
+        if time < self.projection.start || time > self.projection.end {
+            return None;
+        }
+        at(
+            self.chunks.iter().map(Arc::as_ref),
+            time,
+            self.projection.step,
+        )
+    }
+
+    pub fn project(
+        &self,
+        visit: impl FnMut(DepthUpdate, &Depth) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.projection
+            .run(self.chunks.iter().map(Arc::as_ref), visit)
+    }
+}
+
+fn apply(depth: &mut Depth, changes: &[RunChange], step: PriceStep) {
+    for c in changes {
+        let side = if c.bid {
+            &mut depth.bids
+        } else {
+            &mut depth.asks
+        };
+        let price = c.price.round_to_side_step(c.bid, step);
+        let qty = side.entry(price).or_insert(Qty::ZERO);
+        *qty += c.delta;
+        if *qty == Qty::ZERO {
+            side.remove(&price);
+        }
+    }
+}
+
+impl DepthProjection {
+    fn run<'a>(
+        self,
+        chunks: impl Iterator<Item = &'a Chunk>,
+        mut visit: impl FnMut(DepthUpdate, &Depth) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut frames = chunks
+            .filter(|c| c.updates.last().unwrap().time >= self.start)
+            .flat_map(|c| c.updates.iter().enumerate().map(move |(i, u)| (c, i, *u)))
+            .take_while(|(_, _, u)| u.time <= self.end)
+            .peekable();
+
+        let mut depth = Depth::default();
+        let mut offset = 0;
+        let mut broken = false;
+
+        while let Some((c, i, mut u)) = frames.next() {
+            if i == 0 {
+                depth = Depth::default();
+                offset = 0;
+            }
+            if u.time < self.start {
+                continue;
+            }
+
+            broken |= u.discontinuity;
+            if frames.peek().is_some_and(|(_, _, next)| {
+                next.time.floor_to(self.interval) == u.time.floor_to(self.interval)
+            }) {
+                continue;
+            }
+
+            apply(&mut depth, &c.changes[offset..u.end], self.step);
+            offset = u.end;
+            u.discontinuity = std::mem::take(&mut broken);
+            visit(u, &depth)?;
+        }
+
+        ControlFlow::Continue(())
+    }
 }
 
 impl TickerStore {
@@ -51,35 +436,70 @@ impl TickerStore {
         &mut self,
         subscription: DepthSubscription,
         depth: Arc<Depth>,
-        update_t: UnixMs,
+        time: UnixMs,
     ) -> Option<u64> {
         let (entry, seq) = self.entry_mut(subscription.ticker_info);
-        let key = (subscription.depth_aggr, subscription.push_freq);
-        if let Some(existing) = entry.depths.0.get(&key)
-            && update_t < existing.time
-        {
+        let stored = entry
+            .depths
+            .0
+            .entry((subscription.depth_aggr, subscription.push_freq))
+            .or_insert_with(|| StoredDepth {
+                latest: depth.clone(),
+                generation: seq,
+                evicted: 0,
+                active: true,
+                broken: false,
+                chunks: Default::default(),
+                tail: Default::default(),
+            });
+        if stored.tail.updates.last().is_some_and(|u| time < u.time) {
             return None;
         }
-        // The store-wide sequence is the cursor: recreating an evicted
-        // entry can never reuse a sequence a retained pane already applied.
-        entry.depths.0.insert(
-            key,
-            StoredDepth {
-                depth,
-                seq,
-                time: update_t,
-            },
-        );
+        stored.push(depth, time, seq);
         Some(seq)
     }
 
-    pub fn depth(&self, subscription: DepthSubscription) -> Option<(Arc<Depth>, u64, UnixMs)> {
-        let stored = self
-            .entries
+    pub fn depth_history(&self, subscription: DepthSubscription) -> Option<DepthHistoryView<'_>> {
+        self.entries
             .get(&subscription.ticker_info)?
             .depths
             .0
-            .get(&(subscription.depth_aggr, subscription.push_freq))?;
-        Some((Arc::clone(&stored.depth), stored.seq, stored.time))
+            .get(&(subscription.depth_aggr, subscription.push_freq))
+            .map(DepthHistoryView)
+    }
+
+    pub fn depth(&self, subscription: DepthSubscription) -> Option<(Arc<Depth>, u64, UnixMs)> {
+        let stored = self.depth_history(subscription)?.0;
+        Some((stored.latest.clone(), stored.last().seq, stored.last().time))
+    }
+
+    pub fn break_depth_coverage(&mut self, subscription: DepthSubscription) {
+        if let Some(stored) = self
+            .entries
+            .get_mut(&subscription.ticker_info)
+            .and_then(|e| {
+                e.depths
+                    .0
+                    .get_mut(&(subscription.depth_aggr, subscription.push_freq))
+            })
+        {
+            stored.broken = true;
+        }
+    }
+
+    pub fn set_depth_subscriptions(&mut self, active: FxHashSet<DepthSubscription>) {
+        for (&ticker_info, entry) in &mut self.entries {
+            for (&(depth_aggr, push_freq), stored) in &mut entry.depths.0 {
+                let is_active = active.contains(&DepthSubscription {
+                    ticker_info,
+                    depth_aggr,
+                    push_freq,
+                });
+                if stored.active && !is_active {
+                    stored.broken = true;
+                }
+                stored.active = is_active;
+            }
+        }
     }
 }

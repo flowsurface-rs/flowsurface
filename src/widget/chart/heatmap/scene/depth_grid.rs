@@ -1,5 +1,5 @@
-use data::chart::heatmap::HistoricalDepth;
-use exchange::UnixMs;
+use data::store::{DepthHistoryView, DepthProjection};
+
 use exchange::adapter::MarketKind;
 use exchange::depth::Depth;
 use exchange::unit::{Price, PriceStep, Qty};
@@ -28,6 +28,7 @@ pub struct GridRing {
     tex_h: u32,
     aggr_time_ms: u64,
     last_bucket: Option<i64>,
+    gap_origin: Option<i64>,
     y_anchor: Option<Price>,
     bid: Vec<u32>,
     ask: Vec<u32>,
@@ -54,6 +55,7 @@ impl GridRing {
             tex_h: GRID_TEX_H,
             aggr_time_ms: 0,
             last_bucket: None,
+            gap_origin: None,
             y_anchor: None,
             bid: Vec::new(),
             ask: Vec::new(),
@@ -122,137 +124,52 @@ impl GridRing {
         self.steps_per_y_bin.max(1)
     }
 
-    /// Rebuild the entire ring grid from `HistoricalDepth` for the time window
-    /// [oldest_time, latest_time] (bucketed by `aggr_time_ms`) using the current view binning.
-    ///
-    /// This is intended for interaction spikes (zoom/pan changes), not per-frame.
-    pub fn rebuild_from_historical(
-        &mut self,
-        hist: &HistoricalDepth,
-        oldest_time: u64,
-        latest_time: u64,
-        base_price: Price,
-        step: PriceStep,
-        steps_per_y_bin: i64,
-        qty_scale: f32,
-        highest: Price,
-        lowest: Price,
-        market_type: &MarketKind,
-        size_in_quote_ccy: bool,
-        order_size_filter: f32,
-    ) {
-        if self.aggr_time_ms == 0 || self.tex_w == 0 || self.tex_h == 0 {
-            return;
-        }
-
-        self.steps_per_y_bin = steps_per_y_bin.max(1);
-        self.y_anchor = Some(base_price);
-
+    pub fn reset(&mut self) {
         self.clear_all();
         self.last_bucket = None;
+        self.gap_origin = None;
+        self.y_anchor = None;
+    }
 
-        let step_units = step.units.max(1);
-        let half_h = (self.tex_h as i64) / 2;
-
-        // Clamp time window to bucket boundaries.
-        let aggr = self.aggr_time_ms.max(1);
-        let oldest_time = (oldest_time / aggr) * aggr;
-        let latest_time = (latest_time / aggr) * aggr;
-        let oldest_time_unix = UnixMs::new(oldest_time);
-        let latest_time_unix = UnixMs::new(latest_time);
-
-        let oldest_bucket: i64 = (oldest_time / aggr) as i64;
-        let latest_bucket: i64 = (latest_time / aggr) as i64;
-
-        if latest_bucket < oldest_bucket {
-            return;
-        }
-
-        let w = self.tex_w as i64;
-
-        for (price, runs) in hist.iter_time_filtered(
-            oldest_time_unix,
-            latest_time_unix.saturating_add(aggr),
-            highest,
-            lowest,
-        ) {
-            // Map price -> y bin (view-relative around base_price).
-            let dy_bins: i64 = self.price_delta_y_bins(*price, base_price, step_units);
-
-            let Some(y) = Self::texture_y_index(half_h, dy_bins, self.tex_h) else {
-                continue;
-            };
-            let y = y as usize;
-
-            for run in runs.iter() {
-                // Overlap run with [oldest_time, latest_time+aggr)
-                let run_start = run.start_time.max(oldest_time_unix).as_u64();
-                let run_end_excl = run
-                    .until_time
-                    .min(latest_time_unix.saturating_add(aggr))
-                    .as_u64();
-                if run_end_excl <= run_start {
-                    continue;
-                }
-
-                let b0 = (run_start / aggr) as i64;
-                // run_end_excl is exclusive; last bucket touched is (end_excl-1)/aggr
-                let b1 = ((run_end_excl - 1) / aggr) as i64;
-
-                let b0 = b0.max(oldest_bucket);
-                let b1 = b1.min(latest_bucket);
-                if b1 < b0 {
-                    continue;
-                }
-
-                let q = run.qty;
-                if q <= Qty::ZERO {
-                    continue;
-                }
-                if order_size_filter > 0.0 {
-                    let order_size = market_type.qty_in_quote_value(q, *price, size_in_quote_ccy);
-                    if order_size as f32 <= order_size_filter {
-                        continue;
-                    }
-                }
-
-                let q_u32 = (q.to_f32_lossy() * qty_scale)
-                    .round()
-                    .clamp(0.0, u32::MAX as f32) as u32;
-                if q_u32 == 0 {
-                    continue;
-                }
-
-                // Fill each bucket column this run covers.
-                for bucket in b0..=b1 {
-                    let x = (bucket.rem_euclid(w)) as usize;
-                    let idx = y * (self.tex_w as usize) + x;
-
-                    if run.is_bid {
-                        self.bid[idx] = self.bid[idx].max(q_u32);
-                        self.col_max_bid[x] = self.col_max_bid[x].max(q_u32);
-                        let by = (y as u32) / Y_MAX_BLOCK_HEIGHT_BINS;
-                        let bidx = (by as usize) * (self.tex_w as usize) + x;
-                        if bidx < self.block_max_bid.len() {
-                            self.block_max_bid[bidx] = self.block_max_bid[bidx].max(q_u32);
-                        }
-                    } else {
-                        self.ask[idx] = self.ask[idx].max(q_u32);
-                        self.col_max_ask[x] = self.col_max_ask[x].max(q_u32);
-                        let by = (y as u32) / Y_MAX_BLOCK_HEIGHT_BINS;
-                        let bidx = (by as usize) * (self.tex_w as usize) + x;
-                        if bidx < self.block_max_ask.len() {
-                            self.block_max_ask[bidx] = self.block_max_ask[bidx].max(q_u32);
-                        }
-                    }
+    pub fn break_coverage(&mut self, bucket: i64) {
+        if let Some(prev) = self.last_bucket {
+            if bucket - prev >= self.tex_w as i64 {
+                self.clear_all();
+            } else {
+                for missing in prev + 1..bucket {
+                    self.clear_column(self.ring_x_for_bucket(missing));
                 }
             }
         }
+        self.last_bucket = None;
+        self.gap_origin = None;
+    }
 
-        self.last_bucket = Some(latest_bucket);
-
-        // After rebuild, renderer must reupload full texture.
-        self.mark_full_dirty();
+    pub fn rebuild_from_historical(
+        &mut self,
+        history: DepthHistoryView<'_>,
+        p: DepthProjection,
+        anchor: Price,
+        steps: i64,
+        scale: f32,
+        market: &MarketKind,
+        quote: bool,
+        filter: f32,
+    ) {
+        self.clear_all();
+        self.last_bucket = None;
+        self.gap_origin = None;
+        self.y_anchor = Some(anchor);
+        self.steps_per_y_bin = steps;
+        history.project(p, |u, depth| {
+            let rounded = u.time.floor_to(p.interval).as_u64();
+            if u.discontinuity {
+                self.break_coverage((rounded / p.interval.to_milliseconds()) as i64);
+            }
+            self.ingest_snapshot(
+                depth, rounded, p.step, scale, anchor, steps, market, quote, filter,
+            );
+        });
     }
 
     pub fn ensure_layout(&mut self, aggr_time_ms: u64) {
@@ -268,6 +185,7 @@ impl GridRing {
         self.aggr_time_ms = aggr_time_ms;
         self.tex_w = tex_w;
         self.last_bucket = None;
+        self.gap_origin = None;
 
         let len = (self.tex_w as usize) * (self.tex_h as usize);
         self.bid.clear();
@@ -308,6 +226,7 @@ impl GridRing {
             self.steps_per_y_bin = steps_per_y_bin;
             self.clear_all();
             self.last_bucket = None;
+            self.gap_origin = None;
             self.y_anchor = None;
 
             // Binning change => full upload required.
@@ -330,6 +249,7 @@ impl GridRing {
                     self.y_anchor = Some(recenter_target);
                     self.clear_all();
                     self.last_bucket = None;
+                    self.gap_origin = None;
 
                     // Recentering => full upload required.
                     self.mark_full_dirty();
@@ -344,6 +264,12 @@ impl GridRing {
         let w = self.tex_w as i64;
         let x: u32 = (bucket.rem_euclid(w)) as u32;
         let prev_bucket_opt = self.last_bucket;
+        if let Some(prev) = prev_bucket_opt
+            && bucket > prev
+        {
+            self.gap_origin =
+                (bucket - prev > 1 && bucket - prev < self.tex_w as i64).then_some(prev);
+        }
 
         if let Some(prev) = self.last_bucket
             && bucket < prev
@@ -352,6 +278,11 @@ impl GridRing {
             return;
         }
 
+        if prev_bucket_opt == Some(bucket)
+            && let Some(origin) = self.gap_origin
+        {
+            self.last_bucket = Some(origin);
+        }
         self.advance_and_fill_columns(bucket);
 
         self.clear_column(x);
@@ -380,7 +311,7 @@ impl GridRing {
             order_size_filter,
         );
 
-        if let Some(prev_bucket) = prev_bucket_opt {
+        if let Some(prev_bucket) = self.gap_origin {
             let jump = bucket - prev_bucket;
             if jump > 1 && jump <= self.tex_w as i64 {
                 self.retain_current_presence_in_carried_gap(prev_bucket, bucket, x);
@@ -486,34 +417,9 @@ impl GridRing {
     #[inline]
     pub fn horizon_time_window_ms(&self, latest_time_ms: u64, aggr_time_ms: u64) -> (u64, u64) {
         let aggr_time_ms = aggr_time_ms.max(1);
-        let horizon_ms = (self.horizon_buckets as u64).saturating_mul(aggr_time_ms);
+        let horizon_ms = (self.tex_w.saturating_sub(1) as u64).saturating_mul(aggr_time_ms);
         let oldest = latest_time_ms.saturating_sub(horizon_ms);
         (oldest, latest_time_ms)
-    }
-
-    /// Compute rebuild bounds (highest/lowest prices) for the current texture height.
-    ///
-    /// These bounds are centered around `anchor` and span half the texture height in bins.
-    #[inline]
-    pub fn rebuild_price_bounds(
-        &self,
-        anchor: Price,
-        step: PriceStep,
-        steps_per_y_bin: i64,
-    ) -> (Price, Price) {
-        let tex_h_i64 = (self.tex_h.max(1)) as i64;
-        let half_bins = tex_h_i64 / 2;
-
-        let step_units = step.units.max(1);
-        let steps_per = steps_per_y_bin.max(1);
-
-        let half_steps = half_bins.saturating_mul(steps_per);
-        let delta_units = half_steps.saturating_mul(step_units);
-
-        let anchor_u = anchor.units;
-        let highest = Price::from_units(anchor_u.saturating_add(delta_units));
-        let lowest = Price::from_units(anchor_u.saturating_sub(delta_units));
-        (highest, lowest)
     }
 
     fn y_block_count(&self) -> u32 {
@@ -799,7 +705,10 @@ impl GridRing {
     fn clear_column(&mut self, x: u32) {
         let w = self.tex_w as usize;
         let x_usize = x as usize;
-
+        if self.col_max_bid[x_usize] == 0 && self.col_max_ask[x_usize] == 0 {
+            self.mark_dirty(x);
+            return;
+        }
         for y in 0..(self.tex_h as usize) {
             let idx = y * w + x_usize;
             self.bid[idx] = 0;
@@ -827,8 +736,12 @@ impl GridRing {
     }
 
     fn clear_all(&mut self) {
-        self.bid.fill(0);
-        self.ask.fill(0);
+        if self.col_max_bid.iter().any(|q| *q != 0) {
+            self.bid.fill(0);
+        }
+        if self.col_max_ask.iter().any(|q| *q != 0) {
+            self.ask.fill(0);
+        }
         self.col_max_bid.fill(0);
         self.col_max_ask.fill(0);
 
@@ -880,8 +793,6 @@ impl GridRing {
 
         // Missing buckets between two observed updates are carried forward from the
         // previous observation.
-        // TODO: Stream-level stall/disconnect should be handled above
-        // this layer and force a state reset when continuity is not trustworthy.
         let mut from_x = (prev.rem_euclid(w)) as u32;
 
         let end_excl = new_bucket; // IMPORTANT: exclude new_bucket itself

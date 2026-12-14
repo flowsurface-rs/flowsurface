@@ -240,56 +240,48 @@ impl Flowsurface {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::MarketWsEvent(event) => {
-                let main_window_id = self.main_window.id;
-                let Some(dashboard) = self.layout_manager.active_dashboard_mut() else {
-                    return Task::none();
-                };
-
-                match event {
-                    exchange::Event::Connected(_) => {}
-                    exchange::Event::Disconnected(streams, reason) => {
-                        log::info!("a stream disconnected from WS: {reason:?}");
-                        for stream in streams.iter() {
-                            if let exchange::adapter::StreamKind::Trades { ticker_info } = *stream {
-                                self.ticker_store.break_live_trade_coverage(ticker_info);
-                            }
-                        }
-                    }
-                    exchange::Event::DepthReceived(stream, update_t, depth) => {
-                        if let Some(subscription) =
-                            data::store::DepthSubscription::from_stream(&stream)
-                            && self
-                                .ticker_store
-                                .insert_depth(subscription, depth, update_t)
-                                .is_some()
+            Message::MarketWsEvent(event) => match event {
+                exchange::Event::Connected(_) => {}
+                exchange::Event::Disconnected(streams, reason) => {
+                    log::info!("a stream disconnected from WS: {reason:?}");
+                    for stream in streams.iter() {
+                        if let exchange::adapter::StreamKind::Trades { ticker_info } = *stream {
+                            self.ticker_store.break_live_trade_coverage(ticker_info);
+                        } else if let Some(s) = data::store::DepthSubscription::from_stream(stream)
                         {
-                            dashboard.sync_live_depth(&stream, &self.ticker_store, main_window_id);
+                            self.ticker_store.break_depth_coverage(s);
                         }
-                        return Task::none();
-                    }
-                    exchange::Event::TradesReceived(stream, _update_t, buffer) => {
-                        let ticker = stream.ticker_info();
-                        if let Some(msg) = self.audio_stream.try_play_sound(&stream, &buffer) {
-                            self.notifications.push(Toast::error(msg));
-                        }
-                        self.ticker_store.push_trades(ticker, buffer);
-                        return Task::none();
-                    }
-                    exchange::Event::KlineReceived(stream, kline) => {
-                        if let exchange::adapter::StreamKind::Kline {
-                            ticker_info,
-                            timeframe,
-                        } = stream
-                        {
-                            self.ticker_store
-                                .upsert_live_kline(ticker_info, timeframe, kline);
-                        }
-
-                        return Task::none();
                     }
                 }
-            }
+                exchange::Event::DepthReceived(stream, update_t, depth) => {
+                    if let Some(subscription) = data::store::DepthSubscription::from_stream(&stream)
+                    {
+                        self.ticker_store
+                            .insert_depth(subscription, depth, update_t);
+                    }
+                    return Task::none();
+                }
+                exchange::Event::TradesReceived(stream, _update_t, buffer) => {
+                    let ticker = stream.ticker_info();
+                    if let Some(msg) = self.audio_stream.try_play_sound(&stream, &buffer) {
+                        self.notifications.push(Toast::error(msg));
+                    }
+                    self.ticker_store.push_trades(ticker, buffer);
+                    return Task::none();
+                }
+                exchange::Event::KlineReceived(stream, kline) => {
+                    if let exchange::adapter::StreamKind::Kline {
+                        ticker_info,
+                        timeframe,
+                    } = stream
+                    {
+                        self.ticker_store
+                            .upsert_live_kline(ticker_info, timeframe, kline);
+                    }
+
+                    return Task::none();
+                }
+            },
             Message::FetchEvent(event) => {
                 if !self.fetch_coordinator.on_event(&event) {
                     return Task::none();
@@ -1090,7 +1082,7 @@ impl Flowsurface {
 
     fn refresh_store_policy(&mut self) {
         let main_window = self.main_window.id;
-        let (tickers, trade_tickers, active_keys) = self
+        let (tickers, trade_tickers, active_keys, depths, heatmaps) = self
             .layout_manager
             .active_dashboard_mut()
             .map_or_else(Default::default, |dashboard| {
@@ -1098,10 +1090,14 @@ impl Flowsurface {
                     dashboard.active_tickers(main_window),
                     dashboard.historical_trade_tickers(main_window),
                     dashboard.active_fetch_keys(main_window),
+                    dashboard.active_depths(main_window),
+                    dashboard.heatmap_tickers(main_window),
                 )
             });
         self.fetch_coordinator.reconcile(&active_keys);
         self.ticker_store.set_pinned(tickers);
+        self.ticker_store.set_depth_subscriptions(depths);
+        self.ticker_store.set_heatmap_tickers(heatmaps);
         self.ticker_store
             .set_historical_trade_tickers(trade_tickers);
         self.ticker_store.enforce_budget(None);

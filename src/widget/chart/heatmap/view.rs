@@ -2,7 +2,7 @@ use crate::widget::chart::heatmap::scene::{
     camera::Camera,
     cell::{Cell, MIN_ROW_PX},
 };
-use data::chart::heatmap::HistoricalDepth;
+use data::store::{DepthHistoryView, DepthProjection};
 use exchange::UnixMs;
 use exchange::adapter::MarketKind;
 use exchange::unit::{Price, PriceStep};
@@ -842,7 +842,8 @@ impl DepthNormCache {
 
     pub fn compute_throttled(
         &mut self,
-        hist: &HistoricalDepth,
+        hist: DepthHistoryView<'_>,
+        projection: DepthProjection,
         w: &ViewWindow,
         latest_incl: u64,
         step: PriceStep,
@@ -873,6 +874,7 @@ impl DepthNormCache {
         self.last_recompute = Some(now);
         self.compute_with_key(
             hist,
+            projection,
             w,
             latest_incl,
             key,
@@ -884,7 +886,8 @@ impl DepthNormCache {
 
     fn compute_with_key(
         &mut self,
-        hist: &HistoricalDepth,
+        hist: DepthHistoryView<'_>,
+        projection: DepthProjection,
         w: &ViewWindow,
         latest_incl: u64,
         key: NormKey,
@@ -896,24 +899,28 @@ impl DepthNormCache {
             return self.value.max(1e-6);
         }
 
-        let max_qty = if order_size_filter > 0.0 {
-            hist.max_depth_qty_in_range(
-                UnixMs::new(w.earliest),
-                UnixMs::new(latest_incl),
-                w.highest,
-                w.lowest,
-                *market_type,
-                order_size_filter,
-            )
-        } else {
-            hist.max_qty_in_range_raw(
-                UnixMs::new(w.earliest),
-                UnixMs::new(latest_incl),
-                w.highest,
-                w.lowest,
-            )
-        };
-
+        let mut max_qty = exchange::unit::Qty::ZERO;
+        let quote = exchange::unit::qty::volume_size_unit() == exchange::SizeUnit::Quote;
+        hist.project(
+            DepthProjection {
+                start: UnixMs::new(w.earliest).floor_to(projection.interval),
+                end: UnixMs::new(latest_incl).min(projection.end),
+                ..projection
+            },
+            |_, depth| {
+                for side in [&depth.bids, &depth.asks] {
+                    for (&price, &qty) in side.range(w.lowest..=w.highest) {
+                        if qty > max_qty
+                            && (order_size_filter <= 0.0
+                                || market_type.qty_in_quote_value(qty, price, quote) as f32
+                                    > order_size_filter)
+                        {
+                            max_qty = qty;
+                        }
+                    }
+                }
+            },
+        );
         let max_qty = max_qty.to_scale_or_one() as f32;
 
         self.key = Some(key);

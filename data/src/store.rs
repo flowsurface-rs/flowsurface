@@ -3,7 +3,10 @@ mod klines;
 mod tick_cursor;
 mod trades;
 
-pub use depth::DepthSubscription;
+pub use depth::{
+    DepthChanges, DepthCursor, DepthHistorySnapshot, DepthHistoryView, DepthProjection,
+    DepthSubscription, DepthUpdate,
+};
 pub use klines::{CandleChange, Candles};
 pub(crate) use tick_cursor::TickSessionCursor;
 pub(crate) use trades::TradeChange;
@@ -44,8 +47,12 @@ impl TickerStore {
     }
 
     pub fn enforce_budget(&mut self, keep: Option<TickerInfo>) {
+        self.enforce_limit(keep, MAX_STORE_BYTES);
+    }
+
+    fn enforce_limit(&mut self, keep: Option<TickerInfo>, limit: usize) {
         let mut total: usize = self.entries.values().map(TickerEntry::approx_bytes).sum();
-        if total <= MAX_STORE_BYTES {
+        if total <= limit {
             return;
         }
 
@@ -57,12 +64,27 @@ impl TickerStore {
             .collect();
         candidates.sort_unstable();
         for (_, ticker) in candidates {
-            if total <= MAX_STORE_BYTES {
+            if total <= limit {
                 break;
             }
             if let Some(entry) = self.entries.remove(&ticker) {
                 total -= entry.approx_bytes();
             }
+        }
+        for entry in self.entries.values_mut() {
+            if total <= limit {
+                return;
+            }
+            entry.depths.evict_inactive(&mut total, limit);
+        }
+        for entry in self.entries.values_mut() {
+            entry.depths.trim(&mut total, limit);
+        }
+        for entry in self.entries.values_mut() {
+            if total <= limit {
+                break;
+            }
+            entry.trades.trim_live_history(&mut total, limit);
         }
     }
 }

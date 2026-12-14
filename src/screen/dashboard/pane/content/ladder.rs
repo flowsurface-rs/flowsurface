@@ -81,7 +81,7 @@ impl Ladder {
 pub struct Ladder {
     ticker_info: TickerInfo,
     depth_subscription: Option<data::store::DepthSubscription>,
-    depth_cursor: u64,
+    depth_cursor: data::store::DepthCursor,
     pub config: Config,
     cache: canvas::Cache,
     last_tick: Instant,
@@ -103,7 +103,7 @@ impl Ladder {
             config: config.unwrap_or_default(),
             ticker_info,
             depth_subscription: None,
-            depth_cursor: 0,
+            depth_cursor: Default::default(),
             cache: canvas::Cache::default(),
             last_tick: Instant::now(),
             step,
@@ -122,18 +122,76 @@ impl Ladder {
     pub fn set_depth_subscription(&mut self, subscription: Option<data::store::DepthSubscription>) {
         if self.depth_subscription != subscription {
             self.depth_subscription = subscription;
-            self.depth_cursor = 0;
+            self.clear_book();
         }
     }
 
-    pub fn sync_depth_from_store(&mut self, store: &data::TickerStore) {
-        if let Some(subscription) = self.depth_subscription
-            && let Some((depth, seq, update_t)) = store.depth(subscription)
-            && seq != self.depth_cursor
-        {
-            self.depth_cursor = seq;
-            self.insert_depth(&depth, update_t);
+    fn clear_book(&mut self) {
+        self.depth_cursor = Default::default();
+        self.last_exchange_ts_ms = None;
+        self.reset_chase();
+        self.raw_price_spread = None;
+        for side in &mut self.orderbook {
+            side.orders.clear();
         }
+        self.cache.clear();
+    }
+
+    pub fn sync_depth_from_store(&mut self, store: &data::TickerStore) {
+        use data::store::DepthChanges;
+
+        let Some(history) = self.depth_subscription.and_then(|s| store.depth_history(s)) else {
+            if self.last_exchange_ts_ms.is_some() {
+                self.clear_book();
+            }
+            return;
+        };
+
+        let (depth, latest) = history.latest();
+        let changes = history.changes(&mut self.depth_cursor);
+        if matches!(changes, DepthChanges::Unchanged) && self.pending_tick_size.is_none() {
+            return;
+        }
+
+        if self.config.show_chase_tracker {
+            match changes {
+                DepthChanges::Reset => {
+                    self.reset_chase();
+                    self.record_chase(&latest);
+                }
+                DepthChanges::Incremental { after } => {
+                    for u in history.updates_after(after) {
+                        if u.discontinuity {
+                            self.reset_chase();
+                        }
+                        self.record_chase(u);
+                    }
+                }
+                DepthChanges::Unchanged => {}
+            }
+        }
+
+        self.insert_depth(depth, latest.time);
+    }
+
+    fn record_chase(&mut self, update: &data::store::DepthUpdate) {
+        self.chase_tracker_mut(Side::Bid).update(
+            update.best_bid,
+            true,
+            update.time,
+            CHASE_MIN_INTERVAL,
+        );
+        self.chase_tracker_mut(Side::Ask).update(
+            update.best_ask,
+            false,
+            update.time,
+            CHASE_MIN_INTERVAL,
+        );
+    }
+
+    fn reset_chase(&mut self) {
+        self.chase_tracker_mut(Side::Bid).reset();
+        self.chase_tracker_mut(Side::Ask).reset();
     }
 
     pub(super) fn sync_trades(&mut self, store: &data::TickerStore) {
@@ -146,7 +204,7 @@ impl Ladder {
         }
     }
 
-    pub fn insert_depth(&mut self, depth: &Depth, update_t: UnixMs) {
+    fn insert_depth(&mut self, depth: &Depth, update_t: UnixMs) {
         if let Some(next) = self.pending_tick_size.take() {
             self.step = next;
             self.trades.rebuild_grouped(self.step);
@@ -158,17 +216,6 @@ impl Ladder {
             (Some(bid), Some(ask)) => Some(ask - bid),
             _ => None,
         };
-
-        if self.config.show_chase_tracker {
-            let max_int = CHASE_MIN_INTERVAL;
-            self.chase_tracker_mut(Side::Bid)
-                .update(raw_best_bid, true, update_t, max_int);
-            self.chase_tracker_mut(Side::Ask)
-                .update(raw_best_ask, false, update_t, max_int);
-        } else {
-            self.chase_tracker_mut(Side::Bid).reset();
-            self.chase_tracker_mut(Side::Ask).reset();
-        }
 
         if self
             .trades

@@ -907,17 +907,32 @@ impl Dashboard {
         tickers
     }
 
-    pub fn sync_live_depth(
-        &mut self,
-        stream: &StreamKind,
-        ticker_store: &data::TickerStore,
+    pub fn active_depths(
+        &self,
         main_window: window::Id,
-    ) {
-        for (_, _, pane_state) in self.iter_all_panes_mut(main_window) {
-            if pane_state.matches_stream(stream) {
-                pane_state.content.sync_depth_from_store(ticker_store);
-            }
-        }
+    ) -> rustc_hash::FxHashSet<data::store::DepthSubscription> {
+        self.iter_all_panes(main_window)
+            .flat_map(|(_, _, pane)| {
+                pane.streams
+                    .ready_iter()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(data::store::DepthSubscription::from_stream)
+            })
+            .collect()
+    }
+
+    pub fn heatmap_tickers(&self, main_window: window::Id) -> rustc_hash::FxHashSet<TickerInfo> {
+        self.iter_all_panes(main_window)
+            .filter(|(_, _, pane)| matches!(pane.content, pane::Content::ShaderHeatmap(_)))
+            .flat_map(|(_, _, pane)| {
+                pane.streams
+                    .ready_iter()
+                    .into_iter()
+                    .flatten()
+                    .map(StreamKind::ticker_info)
+            })
+            .collect()
     }
 
     pub fn park_for_inactive_layout(&mut self, main_window: window::Id) {
