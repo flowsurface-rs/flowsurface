@@ -343,20 +343,22 @@ impl TickerStore {
         if timeframe == Timeframe::M1 {
             return (direct, None);
         }
-        let tail = series(Timeframe::M1).filter(|m1| {
-            direct.is_none_or(|tf| {
+        let tail = series(Timeframe::M1).filter(|m1| match direct {
+            Some(tf) => {
                 let last = tf.bars.last_key_value().unwrap().0;
                 m1.bars
                     .range(last.offset_by_timeframe(timeframe, 1)..)
                     .next()
                     .is_some()
-            })
+            }
+            None => has_synthesizable_trailing(m1, timeframe),
         });
         (direct, tail)
     }
 
     pub fn candles(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<Candles> {
         let (tf_series, tail) = self.candle_sources(ticker, timeframe);
+        let (generation, revision) = candle_version(tf_series, tail)?;
         let Some(m1) = tail else {
             let mut direct = tf_series?.snapshot()?;
             // Closed REST bars can replace several previously synthesized buckets.
@@ -368,14 +370,14 @@ impl TickerStore {
         let trailing = synthesize_trailing(tf_series, m1, timeframe);
         let Some((&latest, provisional)) = trailing.split_last() else {
             let mut direct = tf_series?.snapshot()?;
-            direct.historical = direct.revision.max(m1.rev);
-            direct.revision = direct.historical;
+            direct.historical = revision;
+            direct.revision = revision;
             return Some(direct);
         };
         let Some(tf) = tf_series else {
             return Some(Candles {
-                generation: m1.generation,
-                revision: m1.rev,
+                generation,
+                revision,
                 historical: m1.historical,
                 history: Arc::from(provisional),
                 latest,
@@ -393,8 +395,8 @@ impl TickerStore {
             (history, tf.rev.max(m1.historical))
         };
         Some(Candles {
-            generation: tf.generation,
-            revision: tf.rev.max(m1.rev),
+            generation,
+            revision,
             historical,
             history,
             latest,
@@ -411,11 +413,7 @@ impl TickerStore {
 
     pub fn kline_version(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<(u64, u64)> {
         let (direct, tail) = self.candle_sources(ticker, timeframe);
-        let base = direct.or(tail)?;
-        Some((
-            base.generation,
-            tail.map_or(base.rev, |m1| base.rev.max(m1.rev)),
-        ))
+        candle_version(direct, tail)
     }
 
     pub fn missing_kline_ranges(
@@ -525,6 +523,35 @@ impl TickerStore {
             .or_insert_with(|| DirectKlineSeries::new(seq))
             .write_kline(kline, CandleSource::Live, seq);
     }
+}
+
+fn candle_version(
+    direct: Option<&DirectKlineSeries>,
+    tail: Option<&DirectKlineSeries>,
+) -> Option<(u64, u64)> {
+    let base = direct.or(tail)?;
+    Some((
+        base.generation,
+        tail.map_or(base.rev, |m1| base.rev.max(m1.rev)),
+    ))
+}
+
+fn has_synthesizable_trailing(m1: &DirectKlineSeries, timeframe: Timeframe) -> bool {
+    let mut minutes = m1.bars.keys().copied().peekable();
+    while let Some(time) = minutes.next() {
+        let bucket = time.floor_to(timeframe);
+        let end = bucket.offset_by_timeframe(timeframe, 1);
+        let mut contiguous = time == bucket;
+        let mut expected = time.offset_by_timeframe(Timeframe::M1, 1);
+        while let Some(next) = minutes.next_if(|&next| next < end) {
+            contiguous &= next == expected;
+            expected = next.offset_by_timeframe(Timeframe::M1, 1);
+        }
+        if contiguous && (expected == end || minutes.peek().is_none()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn synthesize_trailing(

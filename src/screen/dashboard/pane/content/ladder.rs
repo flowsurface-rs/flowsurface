@@ -126,9 +126,9 @@ impl Ladder {
         }
     }
 
-    pub fn sync_depth_from_store(&mut self, depth: data::store::DepthView<'_>) {
+    pub fn sync_depth_from_store(&mut self, store: &data::TickerStore) {
         if let Some(subscription) = self.depth_subscription
-            && let Some((depth, seq, update_t)) = depth.depth(subscription)
+            && let Some((depth, seq, update_t)) = store.depth(subscription)
             && seq != self.depth_cursor
         {
             self.depth_cursor = seq;

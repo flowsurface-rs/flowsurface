@@ -264,11 +264,7 @@ impl Flowsurface {
                                 .insert_depth(subscription, depth, update_t)
                                 .is_some()
                         {
-                            dashboard.sync_live_depth(
-                                &stream,
-                                self.ticker_store.depth_view(),
-                                main_window_id,
-                            );
+                            dashboard.sync_live_depth(&stream, &self.ticker_store, main_window_id);
                         }
                         return Task::none();
                     }

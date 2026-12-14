@@ -43,15 +43,8 @@ impl TradeMinute {
     ) -> UnixMs {
         loop {
             let mut next = cur;
-            for (s, e) in self
-                .attempted
-                .iter()
-                .copied()
-                .chain(self.live_observed.iter().copied())
-                // Tick sessions can use the provisional first millisecond before REST confirms it.
-                .chain(live.map(|(first, _)| (first, first.saturating_add(1))))
-                .chain(live.map(|(_, last)| (last, UnixMs::new(u64::MAX))))
-            {
+            // Tick sessions can use the provisional first millisecond before REST confirms it.
+            for (s, e) in covered_spans(Some(self), live, true) {
                 if s < next && e >= cur {
                     next = s;
                 }
@@ -131,6 +124,13 @@ impl LiveTradeBuffer {
         }
         self.batches.push_back(batch);
     }
+
+    fn batches_after(&self, seq: u64) -> impl Iterator<Item = (u64, &[Trade])> {
+        let start = self.batches.partition_point(|batch| batch.seq <= seq);
+        self.batches
+            .range(start..)
+            .map(|batch| (batch.seq, batch.rows.as_ref()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +170,27 @@ impl TradeHistory {
         self.minutes
             .get(&minute)
             .map_or(&[][..], |block| block.attempted.as_slice())
+    }
+
+    fn unconfirmed_spans(&self, minute: UnixMs, from: UnixMs, to: UnixMs) -> Vec<(UnixMs, UnixMs)> {
+        let mut cursor = from;
+        let mut spans = Vec::new();
+        for &(att_start, att_end) in self.attempted_spans(minute) {
+            if att_end <= cursor {
+                continue;
+            }
+            if att_start >= to {
+                break;
+            }
+            if cursor < att_start {
+                spans.push((cursor, att_start));
+            }
+            cursor = cursor.max(att_end);
+        }
+        if cursor < to {
+            spans.push((cursor, to));
+        }
+        spans
     }
 
     fn append_trades(&mut self, generation: u64, trades: impl IntoIterator<Item = Trade>) {
@@ -288,25 +309,7 @@ impl TradeHistory {
 
             let has_later_rows = revision.tail.is_some_and(|(tail, _)| tail > minute);
 
-            let mut sub_cursor = cursor;
-            let mut unconfirmed: Vec<(UnixMs, UnixMs)> = Vec::new();
-            for &(att_start, att_end) in self.attempted_spans(minute) {
-                if att_end <= sub_cursor {
-                    continue;
-                }
-                if att_start >= end {
-                    break;
-                }
-                if sub_cursor < att_start {
-                    unconfirmed.push((sub_cursor, att_start));
-                }
-                sub_cursor = sub_cursor.max(att_end);
-            }
-            if sub_cursor < end {
-                unconfirmed.push((sub_cursor, end));
-            }
-
-            for (sub_from, sub_to) in unconfirmed {
+            for (sub_from, sub_to) in self.unconfirmed_spans(minute, cursor, end) {
                 let inc_lo = minute_rows.partition_point(|row| row.time < sub_from);
                 let inc_hi = minute_rows.partition_point(|row| row.time < sub_to);
                 let incoming_slice = &minute_rows[inc_lo..inc_hi];
@@ -361,6 +364,23 @@ impl TradeHistory {
             self.revision = revision;
         }
     }
+}
+
+fn covered_spans(
+    block: Option<&TradeMinute>,
+    live: Option<(UnixMs, UnixMs)>,
+    include_provisional_first: bool,
+) -> impl Iterator<Item = (UnixMs, UnixMs)> + '_ {
+    block
+        .into_iter()
+        .flat_map(|b| b.attempted.iter().chain(&b.live_observed).copied())
+        .chain(
+            include_provisional_first
+                .then_some(live)
+                .flatten()
+                .map(|(first, _)| (first, first.saturating_add(1))),
+        )
+        .chain(live.map(|(_, last)| (last, UnixMs::new(u64::MAX))))
 }
 
 fn merge_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) {
@@ -426,14 +446,11 @@ impl TickerStore {
         self.entries
             .get(&ticker)
             .map(|entry| {
-                let batches = &entry.trades.live.batches;
-                let start = batches.partition_point(|batch| batch.seq <= cursor.0);
-                if let Some(latest) = batches.back() {
+                let prev = cursor.0;
+                if let Some(latest) = entry.trades.live.batches.back() {
                     cursor.0 = cursor.0.max(latest.seq);
                 }
-                batches
-                    .range(start..)
-                    .map(|batch| (batch.seq, batch.rows.as_ref()))
+                entry.trades.live.batches_after(prev)
             })
             .into_iter()
             .flatten()
@@ -502,7 +519,7 @@ impl TickerStore {
             return (from < to).then_some((from, to));
         };
         // The open millisecond stays covered until a later execution makes it repairable.
-        let live_tail = self.active_live_span(ticker).map(|(_, last)| last);
+        let live = self.active_live_span(ticker);
 
         let mut cursor = from;
         let mut missing = None;
@@ -512,29 +529,16 @@ impl TickerStore {
 
             let (stop, covered) = {
                 let block = entry.trades.history.minutes.get(&minute);
-                let att = block.and_then(|b| {
-                    b.attempted
-                        .iter()
-                        .find(|&&(_, stop)| stop > cursor)
-                        .copied()
-                });
-                let live = block.and_then(|b| {
-                    b.live_observed
-                        .iter()
-                        .find(|&&(_, stop)| stop > cursor)
-                        .copied()
-                });
-                let tail = live_tail
-                    .filter(|_| end > cursor)
-                    .map(|t| (t, UnixMs::new(u64::MAX)));
-
                 let mut next_uncovered_stop = end;
                 let mut covered_stop = None;
-                for span in [att, live, tail].into_iter().flatten() {
-                    if span.0 <= cursor {
-                        covered_stop = Some(covered_stop.map_or(span.1, |c: UnixMs| c.max(span.1)));
+                for (start, stop) in covered_spans(block, live, false) {
+                    if stop <= cursor {
+                        continue;
+                    }
+                    if start <= cursor {
+                        covered_stop = Some(covered_stop.map_or(stop, |c: UnixMs| c.max(stop)));
                     } else {
-                        next_uncovered_stop = next_uncovered_stop.min(span.0);
+                        next_uncovered_stop = next_uncovered_stop.min(start);
                     }
                 }
                 match covered_stop {
@@ -600,7 +604,7 @@ impl TickerStore {
         from: UnixMs,
         to: UnixMs,
         rows: Vec<Trade>,
-        mut dispatched: LiveTradeCursor,
+        dispatched: LiveTradeCursor,
     ) {
         let Some(entry) = self
             .entries
@@ -629,7 +633,7 @@ impl TickerStore {
                 // The bounded buffer no longer proves which timestamps raced.
                 to = to.min(minute);
             }
-            for (_, batch) in self.live_trades(ticker, &mut dispatched) {
+            for (_, batch) in live.batches_after(dispatched.0) {
                 for row in batch {
                     if row.time >= from {
                         to = to.min(row.time);

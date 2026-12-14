@@ -285,7 +285,7 @@ impl Content {
     }
 
     fn sync_from_store(&mut self, ticker_store: &data::TickerStore, now: Instant) {
-        self.sync_depth_from_store(ticker_store.depth_view());
+        self.sync_depth_from_store(ticker_store);
         match self {
             Content::Kline {
                 chart: Some(chart), ..
@@ -303,11 +303,11 @@ impl Content {
         }
     }
 
-    pub fn sync_depth_from_store(&mut self, depth: data::store::DepthView<'_>) {
+    pub fn sync_depth_from_store(&mut self, ticker_store: &data::TickerStore) {
         match self {
-            Self::Ladder(Some(panel)) => panel.sync_depth_from_store(depth),
+            Self::Ladder(Some(panel)) => panel.sync_depth_from_store(ticker_store),
             Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
-                chart.sync_depth_from_store(depth)
+                chart.sync_depth_from_store(ticker_store)
             }
             _ => {}
         }

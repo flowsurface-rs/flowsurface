@@ -910,12 +910,12 @@ impl Dashboard {
     pub fn sync_live_depth(
         &mut self,
         stream: &StreamKind,
-        depth: data::store::DepthView<'_>,
+        ticker_store: &data::TickerStore,
         main_window: window::Id,
     ) {
         for (_, _, pane_state) in self.iter_all_panes_mut(main_window) {
             if pane_state.matches_stream(stream) {
-                pane_state.content.sync_depth_from_store(depth);
+                pane_state.content.sync_depth_from_store(ticker_store);
             }
         }
     }

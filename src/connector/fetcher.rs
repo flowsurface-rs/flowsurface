@@ -226,10 +226,16 @@ enum RangeState {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum UnsupportedTradeFetch {
+    MissingServer,
+    UnsupportedExchange(Exchange),
+}
+
 #[derive(Default)]
 pub struct FetchCoordinator {
     entries: FxHashMap<FetchKey, Vec<RangeState>>,
-    warned_unsupported_trades: FxHashSet<(Exchange, bool)>,
+    warned_unsupported_trades: FxHashSet<UnsupportedTradeFetch>,
 }
 
 impl FetchCoordinator {
@@ -787,46 +793,12 @@ impl FetchCoordinator {
             return;
         };
 
-        let is_binance = matches!(
-            ticker.exchange(),
-            Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
-        );
-        let mode = trade_fetch_mode();
-        let server = sources.server.clone();
-        let data_path = data::data_path(Some("market_data/binance/"));
-
-        if server.is_none() {
-            let unsupported = if mode == TradeFetchMode::Server {
-                Some(true)
-            } else if !is_binance {
-                Some(false)
-            } else {
-                None
-            };
-
-            if let Some(is_server_mode) = unsupported {
-                if self
-                    .warned_unsupported_trades
-                    .insert((ticker.exchange(), is_server_mode))
-                {
-                    if is_server_mode {
-                        log::error!(
-                            "Server mode selected but server URL is invalid, check Network Manager settings"
-                        );
-                    } else {
-                        log::warn!(
-                            "Trade fetch via exchange API is only supported for Binance, got {}",
-                            ticker.exchange()
-                        );
-                    }
-                }
-                return;
-            }
-        } else {
-            self.warned_unsupported_trades
-                .retain(|&(_, is_server_mode)| !is_server_mode);
+        if !self.check_trade_fetch_support(ticker, sources.server.is_some()) {
+            return;
         }
 
+        let server = sources.server.clone();
+        let data_path = data::data_path(Some("market_data/binance/"));
         let id = Uuid::new_v4();
         let dispatched = store.live_trade_cursor();
         let (task, handle) = Task::sip(
@@ -862,6 +834,41 @@ impl FetchCoordinator {
 
         self.push_pending(key, id, vec![(span_from, span_to)], handle);
         tasks.push(task);
+    }
+
+    fn check_trade_fetch_support(&mut self, ticker: TickerInfo, has_server: bool) -> bool {
+        if has_server {
+            self.warned_unsupported_trades
+                .remove(&UnsupportedTradeFetch::MissingServer);
+            return true;
+        }
+        let is_binance = matches!(
+            ticker.exchange(),
+            Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
+        );
+        let reason = if trade_fetch_mode() == TradeFetchMode::Server {
+            Some(UnsupportedTradeFetch::MissingServer)
+        } else if !is_binance {
+            Some(UnsupportedTradeFetch::UnsupportedExchange(
+                ticker.exchange(),
+            ))
+        } else {
+            None
+        };
+        let Some(reason) = reason else {
+            return true;
+        };
+        if self.warned_unsupported_trades.insert(reason) {
+            match reason {
+                UnsupportedTradeFetch::MissingServer => log::error!(
+                    "Server mode selected but server URL is invalid, check Network Manager settings"
+                ),
+                UnsupportedTradeFetch::UnsupportedExchange(exchange) => log::warn!(
+                    "Trade fetch via exchange API is only supported for Binance, got {exchange}"
+                ),
+            }
+        }
+        false
     }
 }
 

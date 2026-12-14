@@ -46,21 +46,6 @@ struct StoredDepth {
     time: UnixMs,
 }
 
-#[derive(Clone, Copy)]
-pub struct DepthView<'a> {
-    store: &'a TickerStore,
-}
-
-impl<'a> DepthView<'a> {
-    pub fn new(store: &'a TickerStore) -> Self {
-        Self { store }
-    }
-
-    pub fn depth(&self, subscription: DepthSubscription) -> Option<(Arc<Depth>, u64, UnixMs)> {
-        self.store.depth(subscription)
-    }
-}
-
 impl TickerStore {
     pub fn insert_depth(
         &mut self,
@@ -96,9 +81,5 @@ impl TickerStore {
             .0
             .get(&(subscription.depth_aggr, subscription.push_freq))?;
         Some((Arc::clone(&stored.depth), stored.seq, stored.time))
-    }
-
-    pub fn depth_view(&self) -> DepthView<'_> {
-        DepthView::new(self)
     }
 }

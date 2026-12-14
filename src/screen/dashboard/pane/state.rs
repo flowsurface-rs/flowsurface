@@ -282,7 +282,7 @@ impl State {
                     panel.set_depth_subscription(data::store::DepthSubscription::from_stream(
                         &depth,
                     ));
-                    panel.sync_depth_from_store(ticker_store.depth_view());
+                    panel.sync_depth_from_store(ticker_store);
                     let content = Content::Ladder(Some(Box::new(panel)));
 
                     let streams = vec![depth, trades_stream(&derived_plan)];
@@ -316,7 +316,7 @@ impl State {
                     chart.set_depth_subscription(data::store::DepthSubscription::from_stream(
                         &depth,
                     ));
-                    chart.sync_depth_from_store(ticker_store.depth_view());
+                    chart.sync_depth_from_store(ticker_store);
                     let content = Content::ShaderHeatmap(HeatmapContent::Active(Box::new(chart)));
 
                     let streams = vec![depth, trades_stream(&derived_plan)];
@@ -867,11 +867,11 @@ impl State {
                                 match &mut self.content {
                                     Content::Ladder(Some(panel)) => {
                                         panel.set_depth_subscription(subscription);
-                                        panel.sync_depth_from_store(ticker_store.depth_view());
+                                        panel.sync_depth_from_store(ticker_store);
                                     }
                                     Content::ShaderHeatmap(HeatmapContent::Active(chart)) => {
                                         chart.set_depth_subscription(subscription);
-                                        chart.sync_depth_from_store(ticker_store.depth_view());
+                                        chart.sync_depth_from_store(ticker_store);
                                     }
                                     _ => {}
                                 }
@@ -924,7 +924,7 @@ impl State {
                                                 data::store::DepthSubscription::from_stream(stream)
                                             });
                                         c.set_depth_subscription(subscription);
-                                        c.sync_depth_from_store(ticker_store.depth_view());
+                                        c.sync_depth_from_store(ticker_store);
 
                                         effect = Some(Effect::RefreshStreams);
                                     }
