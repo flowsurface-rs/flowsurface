@@ -63,43 +63,33 @@ struct StoredKline {
 pub struct Candles {
     pub generation: u64,
     pub revision: u64,
-    historical: u64,
+    corrected: u64,
+    direct_len: usize,
     history: Arc<[Kline]>,
     pub latest: Kline,
 }
 
 impl Candles {
-    pub fn change(current: Option<&Self>, previous: Option<&Self>) -> CandleChange {
+    fn change_from(&self, old: &Self) -> CandleChange {
         use CandleChange::*;
-        let (Some(new), Some(old)) = (current, previous) else {
-            return if current.is_none() && previous.is_none() {
-                Unchanged
-            } else {
-                Reindexed
-            };
-        };
-        if new.generation != old.generation {
+        if self.generation != old.generation {
             return Reindexed;
-        }
-        if new.revision == old.revision {
-            return Unchanged;
         }
         let last = old.history.len();
-        if new.get(last).is_none_or(|bar| bar.time != old.latest.time) {
+        if self.get(last).is_none_or(|bar| bar.time != old.latest.time) {
             return Reindexed;
         }
-        if new.historical > old.revision && new.history[..last] != *old.history {
-            return if new.history[..last]
-                .iter()
-                .zip(old.history.iter())
-                .all(|(a, b)| a.time == b.time)
-            {
-                Corrected
-            } else {
-                Reindexed
-            };
+        // Direct bars can replace multiple previously synthesized buckets.
+        if old.direct_len < last && self.direct_len != old.direct_len {
+            return Reindexed;
         }
-        if new.len() > old.len() {
+        // A direct update just before rollover may also revise the bar behind the preview.
+        if self.corrected > old.revision
+            || (old.direct_len == last && last > 0 && self.get(last - 1) != old.get(last - 1))
+        {
+            return Corrected;
+        }
+        if self.len() > old.len() {
             Appended(last)
         } else {
             Open
@@ -149,7 +139,7 @@ struct DirectKlineSeries {
     history: OnceLock<Arc<[Kline]>>,
     all_bars: OnceLock<Arc<[Kline]>>,
     generation: u64,
-    historical: u64,
+    corrected: u64,
     rev: u64,
 }
 
@@ -160,7 +150,7 @@ impl DirectKlineSeries {
             history: OnceLock::new(),
             all_bars: OnceLock::new(),
             generation,
-            historical: 0,
+            corrected: 0,
             rev: 0,
         }
     }
@@ -185,7 +175,8 @@ impl DirectKlineSeries {
             latest,
             generation: self.generation,
             revision: self.rev,
-            historical: self.historical,
+            corrected: self.corrected,
+            direct_len: self.bars.len(),
         })
     }
 
@@ -238,7 +229,11 @@ impl DirectKlineSeries {
         }
         self.rev = rev;
         if self.bars.keys().next_back() != Some(&kline.time) {
-            self.historical = rev;
+            if previous.is_none() {
+                self.generation = rev;
+            } else {
+                self.corrected = rev;
+            }
         }
         true
     }
@@ -314,7 +309,7 @@ impl TickerStore {
             .copied()
     }
 
-    pub(crate) fn refresh_candles(
+    pub fn refresh_candles(
         &self,
         ticker: TickerInfo,
         timeframe: Timeframe,
@@ -325,7 +320,10 @@ impl TickerStore {
             return CandleChange::Unchanged;
         }
         let current = self.candles(ticker, timeframe);
-        let change = Candles::change(current.as_ref(), cached.as_ref());
+        let change = match (&current, &*cached) {
+            (Some(new), Some(old)) => new.change_from(old),
+            _ => CandleChange::Reindexed,
+        };
         *cached = current;
         change
     }
@@ -360,44 +358,40 @@ impl TickerStore {
         let (tf_series, tail) = self.candle_sources(ticker, timeframe);
         let (generation, revision) = candle_version(tf_series, tail)?;
         let Some(m1) = tail else {
-            let mut direct = tf_series?.snapshot()?;
-            // Closed REST bars can replace several previously synthesized buckets.
-            if timeframe != Timeframe::M1 {
-                direct.historical = direct.revision;
-            }
-            return Some(direct);
+            return tf_series?.snapshot();
         };
         let trailing = synthesize_trailing(tf_series, m1, timeframe);
         let Some((&latest, provisional)) = trailing.split_last() else {
             let mut direct = tf_series?.snapshot()?;
-            direct.historical = revision;
             direct.revision = revision;
+            direct.corrected = direct.corrected.max(m1.corrected);
+            direct.generation = generation;
             return Some(direct);
         };
         let Some(tf) = tf_series else {
             return Some(Candles {
                 generation,
                 revision,
-                historical: m1.historical,
+                corrected: m1.corrected,
+                direct_len: 0,
                 history: Arc::from(provisional),
                 latest,
             });
         };
-        let (history, historical) = if provisional.is_empty() {
-            (tf.all_bars_slice(), tf.rev)
+        let history = if provisional.is_empty() {
+            tf.all_bars_slice()
         } else {
-            let history = tf
-                .bars
+            tf.bars
                 .values()
                 .map(|bar| bar.kline)
                 .chain(provisional.iter().copied())
-                .collect();
-            (history, tf.rev.max(m1.historical))
+                .collect()
         };
         Some(Candles {
             generation,
             revision,
-            historical,
+            corrected: tf.rev.max(m1.corrected),
+            direct_len: tf.bars.len(),
             history,
             latest,
         })
@@ -411,7 +405,7 @@ impl TickerStore {
         self.entries.get(&ticker)?.oi.0.get(&timeframe).cloned()
     }
 
-    pub fn kline_version(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<(u64, u64)> {
+    fn kline_version(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<(u64, u64)> {
         let (direct, tail) = self.candle_sources(ticker, timeframe);
         candle_version(direct, tail)
     }
@@ -531,7 +525,7 @@ fn candle_version(
 ) -> Option<(u64, u64)> {
     let base = direct.or(tail)?;
     Some((
-        base.generation,
+        tail.map_or(base.generation, |m1| base.generation.max(m1.generation)),
         tail.map_or(base.rev, |m1| base.rev.max(m1.rev)),
     ))
 }

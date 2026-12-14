@@ -350,10 +350,6 @@ impl StudyState {
         )
     }
 
-    pub(super) fn apply_tick_trades(&mut self, trades: &[exchange::Trade]) {
-        self.profiles.apply_trade_update(trades);
-    }
-
     pub(super) fn apply_interaction(
         &mut self,
         event: StudyObjectEvent,

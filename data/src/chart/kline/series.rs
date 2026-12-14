@@ -11,9 +11,7 @@ use crate::chart::kline::studies::volume_profile::{
 };
 use crate::chart::kline::{LineStrokeStyle, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
-use crate::store::{
-    CandleChange, Candles, TickSessionChange, TickSessionCursor, TradeAnchor, TradeChange,
-};
+use crate::store::{CandleChange, Candles, TickSessionCursor, TradeAnchor, TradeChange};
 use exchange::{
     Kline, TickerInfo, Timeframe, Trade, UnixMs,
     unit::{Price, PriceStep, qty::Qty},
@@ -337,7 +335,6 @@ pub enum TradeUpdate {
     Unchanged,
     Live,
     Historical,
-    TickAppended(TradeAnchor),
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -407,61 +404,54 @@ impl TimeKlineSeries {
         }
     }
 
-    fn rebuild_footprints(
-        &mut self,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        repairs: Option<Vec<(UnixMs, UnixMs)>>,
-    ) {
+    fn rebuild_footprints(&mut self, store: &TickerStore, ticker: TickerInfo, reindex: bool) {
         let Some(bars) = &self.candles else {
             self.footprints.clear();
             return;
         };
-        let first = bars.get(0).unwrap().time;
-        let end = bars.latest.time.offset_by_timeframe(self.interval, 1);
-        let mut spans = if let Some(spans) = repairs {
-            spans
+        let edits = self
+            .applied_trade_revision
+            .filter(|_| !reindex && self.interval >= Timeframe::M1)
+            .and_then(|previous| store.changed_trade_minutes_since(ticker, previous));
+        if let Some(minutes) = edits {
+            let mut previous = None;
+            for minute in minutes {
+                let time = minute.floor_to(self.interval);
+                if previous.replace(time) != Some(time) && bars.at(time).is_some() {
+                    self.footprints.remove(&time);
+                    self.footprints
+                        .extend(self.footprint_for_bar(store, ticker, time));
+                }
+            }
         } else {
             self.footprints.clear();
-            vec![(first, end)]
-        };
-        spans.sort_unstable();
-        let mut covered = first;
-        for (start, stop) in spans {
-            let from = start.floor_to(self.interval).max(covered);
-            let to = stop
-                .saturating_sub(1)
-                .floor_to(self.interval)
-                .offset_by_timeframe(self.interval, 1)
-                .min(end);
-            if from >= to {
-                continue;
-            }
-            covered = to;
-            let mut index = bars.before(from);
-            let keys: Vec<_> = self
-                .footprints
-                .range(from..to)
-                .map(|(&time, _)| time)
-                .collect();
-            for key in keys {
-                self.footprints.remove(&key);
-            }
-            for trade in store.trades_in_range(ticker, from, to) {
-                let time = trade.time.floor_to(self.interval);
-                while bars.get(index).is_some_and(|k| k.time < time) {
-                    index += 1;
-                }
-                if bars.get(index).is_some_and(|k| k.time == time) {
-                    self.footprints
-                        .entry(time)
-                        .or_default()
-                        .add_trade_to_nearest_bin(trade, self.tick_size);
-                }
-            }
-            for (_, footprint) in self.footprints.range_mut(from..to) {
-                footprint.calculate_poc();
-            }
+            self.load_bars(store, ticker, 0);
+        }
+    }
+
+    fn footprint_for_bar(
+        &self,
+        store: &TickerStore,
+        ticker: TickerInfo,
+        time: UnixMs,
+    ) -> Option<(UnixMs, KlineTrades)> {
+        let end = time.offset_by_timeframe(self.interval, 1);
+        let mut rows = store.trades_in_range(ticker, time, end).peekable();
+        rows.peek()?;
+        let mut footprint = KlineTrades::new();
+        for trade in rows {
+            footprint.add_trade_to_nearest_bin(trade, self.tick_size);
+        }
+        footprint.calculate_poc();
+        Some((time, footprint))
+    }
+
+    fn load_bars(&mut self, store: &TickerStore, ticker: TickerInfo, start: usize) {
+        let Some(bars) = &self.candles else { return };
+        for index in start..bars.len() {
+            let time = bars.get(index).unwrap().time;
+            self.footprints
+                .extend(self.footprint_for_bar(store, ticker, time));
         }
     }
 
@@ -706,7 +696,7 @@ impl KlineSeries {
     pub fn trade_revision(&self) -> Option<crate::store::TradeRevision> {
         match &self.data {
             KlinePlotData::TimeBased(s) => s.applied_trade_revision,
-            KlinePlotData::TickBased(_) => None,
+            KlinePlotData::TickBased(tick) => tick.session.map(|s| s.revision),
         }
     }
     pub fn first_time(&self) -> Option<UnixMs> {
@@ -1013,16 +1003,8 @@ impl KlineSeries {
         let start = series.candles.as_ref().map_or(0, |c| c.len() - 1);
         let candles = store.refresh_candles(ticker, interval, &mut series.candles);
 
-        let (revision, delta) = if enabled {
-            let (revision, delta) =
-                store.trade_changes_since(ticker, series.applied_trade_revision);
-            (Some(revision), delta)
-        } else if series.applied_trade_revision.is_some() {
-            (None, TradeChange::Rebuild)
-        } else {
-            (None, TradeChange::Unchanged)
-        };
-
+        let revision = enabled.then(|| store.trade_revision(ticker));
+        let delta = TradeChange::between(series.applied_trade_revision, revision);
         if candles == CandleChange::Unchanged && matches!(delta, TradeChange::Unchanged) {
             return SeriesChanges::default();
         }
@@ -1030,69 +1012,67 @@ impl KlineSeries {
         let narrowed = old
             .zip(series.candles.as_ref().and_then(|bars| bars.get(start)))
             .is_some_and(|(a, b)| b.low > a.low || b.high < a.high);
-        let late = matches!(&delta, TradeChange::Appended(rows)
-            if rows.first().zip(old).is_some_and(|(trade, bar)| trade.time < bar.time));
-        let rebuild = matches!(delta, TradeChange::Rebuild)
-            || (enabled && candles == CandleChange::Reindexed);
-
-        let previous = series.applied_trade_revision;
-        series.applied_trade_revision = revision;
-
-        if rebuild {
-            if enabled {
-                let repairs = match candles {
-                    CandleChange::Reindexed | CandleChange::Appended(_) => None,
-                    _ => previous.and_then(|old| store.footprint_repairs(ticker, old)),
-                };
-                series.rebuild_footprints(store, ticker, repairs);
-            } else {
-                series.footprints.clear();
-            }
-
+        let reindex = candles == CandleChange::Reindexed;
+        let first_new = series
+            .candles
+            .as_ref()
+            .and_then(|bars| bars.get(start + 1))
+            .map(|bar| bar.time);
+        let rebuild = matches!(delta, TradeChange::Rebuild);
+        let mut trades = TradeUpdate::Unchanged;
+        if !enabled {
+            series.footprints.clear();
+        } else if reindex || rebuild {
+            series.rebuild_footprints(store, ticker, reindex || first_new.is_some());
+        }
+        if reindex || rebuild {
             self.visible_profile_cache = None;
-            self.rebuild_trade_study_caches(store, ticker, interval, enabled);
-        } else if enabled {
-            let appended = match &delta {
-                TradeChange::Appended(rows) => rows.as_slice(),
-                _ => &[],
-            };
-            if let Some(bars) = &series.candles
-                && let Some(first_new) = bars.get(start + 1)
-            {
-                let from = first_new.time;
-                let to = bars.latest.time.offset_by_timeframe(interval, 1);
-                let split = appended.partition_point(|trade| trade.time < from);
-                let new_bars: Vec<_> = store.trades_in_range(ticker, from, to).copied().collect();
-                series.append_footprints(&appended[..split], &mut self.visible_profile_cache);
-                series.append_footprints(&new_bars, &mut self.visible_profile_cache);
-            } else {
-                series.append_footprints(appended, &mut self.visible_profile_cache);
-            }
-            for cache in self.recurring_profile_caches.values_mut() {
-                cache.append(appended);
-            }
-            if let Some(cache) = &mut self.big_trades_cache {
-                cache.append(appended, &ticker, Basis::Time(interval));
+        }
+        if let TradeChange::Appended(from) = delta {
+            trades = TradeUpdate::Live;
+            for rows in store.trade_slices_from(ticker, from) {
+                if old.is_some_and(|bar| rows[0].time < bar.time) {
+                    trades = TradeUpdate::Historical;
+                }
+                if !reindex {
+                    let split = first_new.map_or(rows.len(), |from| {
+                        rows.partition_point(|trade| trade.time < from)
+                    });
+                    series.append_footprints(&rows[..split], &mut self.visible_profile_cache);
+                }
+                for cache in self.recurring_profile_caches.values_mut() {
+                    cache.append(rows);
+                }
+                if let Some(cache) = &mut self.big_trades_cache {
+                    cache.append(rows, &ticker, Basis::Time(interval));
+                }
             }
         }
-
+        if enabled
+            && !rebuild
+            && !reindex
+            && let Some(from) = first_new
+        {
+            // A trade can arrive before its candle. Read the complete new buckets once.
+            series.load_bars(store, ticker, start + 1);
+            if let Some(cache) = &mut self.visible_profile_cache {
+                cache.apply_range(series, from.max(cache.earliest), cache.latest, 1);
+            }
+        }
+        series.applied_trade_revision = revision;
+        if rebuild {
+            trades = TradeUpdate::Historical;
+            self.rebuild_trade_study_caches(store, ticker, interval, enabled);
+        }
+        let changes = SeriesChanges { candles, trades };
         if !enabled {
             self.naked_pocs.clear();
-        } else if rebuild || late || narrowed || candles == CandleChange::Corrected {
+        } else if changes.historical() || narrowed {
             self.rebuild_footprint_pocs();
         } else if candles != CandleChange::Unchanged {
             self.update_footprint_pocs(start..self.point_count());
         }
-        SeriesChanges {
-            candles,
-            trades: if rebuild || late {
-                TradeUpdate::Historical
-            } else if matches!(delta, TradeChange::Appended(_)) {
-                TradeUpdate::Live
-            } else {
-                TradeUpdate::Unchanged
-            },
-        }
+        changes
     }
 
     fn rebuild_tick_session(&mut self, store: &TickerStore) {
@@ -1110,77 +1090,50 @@ impl KlineSeries {
         let session_replaced = kept_anchor.is_none();
         let anchor = kept_anchor.or_else(|| store.initial_tick_anchor(ticker));
 
-        let (new_count, prefix_fp) = self.replay_tick_session(store, anchor, true, prev_count);
+        let basis = Basis::Tick(tick.aggr.interval);
+        tick.aggr.datapoints.clear();
+        tick.fingerprint = TimestampFingerprint::default();
+        self.naked_pocs.clear();
+        for cache in self.recurring_profile_caches.values_mut() {
+            cache.clear();
+        }
+        if let Some(cache) = &mut self.big_trades_cache {
+            cache.clear();
+        }
 
-        if was_initialized
-            && (session_replaced || new_count < prev_count || prefix_fp != prev_fingerprint)
-            && let KlinePlotData::TickBased(tick) = &mut self.data
+        let mut seen = 0;
+        let mut prefix = TimestampFingerprint::default();
+        if let Some(anchor) = anchor {
+            for slice in store.trade_slices_from(ticker, anchor) {
+                for trade in slice {
+                    tick.fingerprint.push(trade.time);
+                    seen += 1;
+                    if seen == prev_count {
+                        prefix = tick.fingerprint;
+                    }
+                }
+                tick.aggr.insert_trades_raw(slice);
+                for cache in self.recurring_profile_caches.values_mut() {
+                    cache.push_slice(slice);
+                }
+                if let Some(cache) = &mut self.big_trades_cache {
+                    cache.append(slice, &ticker, basis);
+                }
+            }
+        }
+        tick.aggr.finalize_pocs(0);
+        for cache in self.recurring_profile_caches.values_mut() {
+            cache.finalize_poc_lines();
+        }
+        tick.session = anchor.map(|anchor| TickSessionCursor {
+            anchor,
+            revision: store.trade_revision(ticker),
+            count: seen,
+        });
+        if was_initialized && (session_replaced || seen < prev_count || prefix != prev_fingerprint)
         {
             tick.drawing_sequence = uuid::Uuid::new_v4();
         }
-    }
-
-    fn replay_tick_session(
-        &mut self,
-        store: &TickerStore,
-        anchor: Option<TradeAnchor>,
-        rebuild_studies: bool,
-        prefix_limit: usize,
-    ) -> (usize, TimestampFingerprint) {
-        let KlinePlotData::TickBased(tick) = &mut self.data else {
-            return (0, TimestampFingerprint::default());
-        };
-        let ticker = self.ticker_info;
-        let basis = Basis::Tick(tick.aggr.interval);
-
-        tick.aggr = TickAggr::new(tick.aggr.interval, tick.aggr.tick_size);
-        tick.fingerprint = TimestampFingerprint::default();
-        self.naked_pocs.clear();
-        if rebuild_studies {
-            for cache in self.recurring_profile_caches.values_mut() {
-                cache.clear();
-            }
-            if let Some(cache) = &mut self.big_trades_cache {
-                cache.clear();
-            }
-        }
-
-        let mut first_updated = None;
-        let mut seen = 0usize;
-        let mut prefix_fp = TimestampFingerprint::default();
-        if let Some(anchor) = anchor {
-            store.for_each_trade_slice_from(ticker, anchor, |slice| {
-                for trade in slice {
-                    tick.fingerprint.push(trade.time);
-                    if seen < prefix_limit {
-                        prefix_fp.push(trade.time);
-                    }
-                    seen += 1;
-                }
-                let updated = tick.aggr.insert_trades_raw(slice);
-                if first_updated.is_none() {
-                    first_updated = updated;
-                }
-                if rebuild_studies {
-                    for cache in self.recurring_profile_caches.values_mut() {
-                        cache.push_slice(slice);
-                    }
-                    if let Some(cache) = &mut self.big_trades_cache {
-                        cache.append(slice, &ticker, basis);
-                    }
-                }
-            });
-        }
-        if let Some(first) = first_updated {
-            tick.aggr.finalize_pocs(first);
-        }
-        if rebuild_studies {
-            for cache in self.recurring_profile_caches.values_mut() {
-                cache.finalize_poc_lines();
-            }
-        }
-        tick.session = anchor.and_then(|a| store.tick_cursor_with_count(ticker, a, seen));
-        (tick.session.map_or(0, |s| s.count), prefix_fp)
     }
 
     pub(super) fn refresh_ticks(&mut self, store: &TickerStore) -> SeriesChanges {
@@ -1190,40 +1143,31 @@ impl KlineSeries {
         let ticker = self.ticker_info;
         let basis = Basis::Tick(tick.aggr.interval);
 
-        match store.tick_session_change(ticker, tick.session) {
-            TickSessionChange::Unchanged => SeriesChanges::default(),
-            TickSessionChange::Acknowledge(rev) => {
-                if let Some(session) = &mut tick.session {
-                    session.revision = rev;
-                }
-                SeriesChanges::default()
-            }
-            TickSessionChange::Appended { from, next } => {
+        match store.tick_session_change(ticker, &mut tick.session) {
+            TradeChange::Unchanged => SeriesChanges::default(),
+            TradeChange::Appended(from) => {
+                let session = tick
+                    .session
+                    .as_mut()
+                    .expect("append requires an active session");
                 let old_len = tick.aggr.datapoints.len();
                 let mut first_updated = None;
-                store.for_each_trade_slice_from(ticker, from, |slice| {
+                for slice in store.trade_slices_from(ticker, from) {
+                    session.count += slice.len();
                     for trade in slice {
                         tick.fingerprint.push(trade.time);
                     }
                     let updated = tick.aggr.insert_trades_raw(slice);
-                    if first_updated.is_none() {
-                        first_updated = updated;
-                    }
+                    first_updated = first_updated.or(updated);
                     for cache in self.recurring_profile_caches.values_mut() {
                         cache.append(slice);
                     }
                     if let Some(cache) = &mut self.big_trades_cache {
                         cache.append(slice, &ticker, basis);
                     }
-                });
-                let start = match first_updated {
-                    Some(first) => {
-                        tick.aggr.finalize_pocs(first);
-                        first
-                    }
-                    None => tick.aggr.datapoints.len(),
-                };
-                tick.session = Some(next);
+                }
+                let start = first_updated.unwrap_or(old_len);
+                tick.aggr.finalize_pocs(start);
                 self.visible_profile_cache = None;
                 self.update_footprint_pocs(start..self.point_count());
                 SeriesChanges {
@@ -1232,10 +1176,10 @@ impl KlineSeries {
                     } else {
                         CandleChange::Open
                     },
-                    trades: TradeUpdate::TickAppended(from),
+                    trades: TradeUpdate::Live,
                 }
             }
-            TickSessionChange::Rebuild => {
+            TradeChange::Rebuild => {
                 tick.data_revision = tick.data_revision.wrapping_add(1);
                 self.rebuild_tick_session(store);
                 self.visible_profile_cache = None;
@@ -1263,14 +1207,14 @@ impl KlineSeries {
         }
         if enabled && (!self.recurring_profile_caches.is_empty() || self.big_trades_cache.is_some())
         {
-            store.for_each_trade_slice(ticker, |trades| {
+            for trades in store.trade_slices_from(ticker, TradeAnchor::default()) {
                 for cache in self.recurring_profile_caches.values_mut() {
                     cache.push_slice(trades);
                 }
                 if let Some(cache) = &mut self.big_trades_cache {
                     cache.append(trades, &ticker, Basis::Time(interval));
                 }
-            });
+            }
         }
         for cache in self.recurring_profile_caches.values_mut() {
             cache.finalize_poc_lines();
@@ -1457,7 +1401,9 @@ impl KlineSeries {
     pub fn trade_time_range(&self) -> Option<(UnixMs, UnixMs)> {
         match &self.data {
             KlinePlotData::TimeBased(_) => None,
-            KlinePlotData::TickBased(tick) => tick.session.map(|s| (s.anchor.time, s.last_time())),
+            KlinePlotData::TickBased(tick) => tick
+                .session
+                .and_then(|s| Some((s.anchor.time, s.revision.tail()?.time))),
         }
     }
 
@@ -1606,10 +1552,12 @@ fn stream_series_trades(
     f: impl FnMut(&[Trade]),
 ) {
     match data {
-        KlinePlotData::TimeBased(_) => store.for_each_trade_slice(ticker, f),
+        KlinePlotData::TimeBased(_) => store
+            .trade_slices_from(ticker, TradeAnchor::default())
+            .for_each(f),
         KlinePlotData::TickBased(tick) => {
             if let Some(session) = tick.session {
-                store.for_each_trade_slice_from(ticker, session.anchor, f);
+                store.trade_slices_from(ticker, session.anchor).for_each(f);
             }
         }
     }

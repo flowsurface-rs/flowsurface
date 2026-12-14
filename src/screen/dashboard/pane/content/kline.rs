@@ -697,23 +697,11 @@ impl KlineChart {
             self.studies
                 .rebuild(self.basis, &self.data, UnixMs::now(), ticker_store);
         }
-        use data::chart::kline::series::{SeriesChanges, TradeUpdate};
-        let invalidate_now = mode != Refresh::Market
-            || changes.base.historical()
-            || changes.comparisons.historical()
-            || changes.oi;
-        if !invalidate_now
-            && !studies_changed
-            && changes.base == SeriesChanges::default()
-            && changes.comparisons == SeriesChanges::default()
-        {
+
+        if mode == Refresh::Market && !studies_changed && changes == Default::default() {
             return;
         }
-        if let TradeUpdate::TickAppended(from) = changes.base.trades {
-            ticker_store.for_each_trade_slice_from(self.data.base_ticker(), from, |slice| {
-                self.studies.apply_tick_trades(slice);
-            });
-        }
+        let invalidate_now = mode != Refresh::Market || changes.historical();
         self.indicators
             .refresh_inputs(&mut self.data, self.basis, requirements.trades, changes);
         if invalidate_now {

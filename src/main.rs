@@ -299,13 +299,20 @@ impl Flowsurface {
                     connector::fetcher::FetchEvent::TradeBatch {
                         dispatched,
                         ticker,
-                        batch,
-                        from,
-                        to,
+                        pages,
+                        mut from,
                         ..
                     } => {
-                        self.ticker_store
-                            .insert_trade_history(ticker, from, to, batch, dispatched);
+                        for page in pages {
+                            self.ticker_store.insert_trade_history(
+                                ticker,
+                                from,
+                                page.next_from,
+                                page.trades,
+                                dispatched,
+                            );
+                            from = page.next_from;
+                        }
                     }
                     connector::fetcher::FetchEvent::OpenInterest {
                         ticker,

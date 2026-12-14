@@ -12,11 +12,17 @@ use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct ChartChanges {
     pub base: SeriesChanges,
     pub comparisons: SeriesChanges,
     pub oi: bool,
+}
+
+impl ChartChanges {
+    pub fn historical(&self) -> bool {
+        self.base.historical() || self.comparisons.historical() || self.oi
+    }
 }
 
 /// Worker results remain usable while the captured committed frames are a prefix of the current input.

@@ -6,10 +6,10 @@ use data::chart::kline::{
     KlineData, RecurringKlineProfileIndex, StudyDataSource, VolumeProfileSchedule,
 };
 use data::chart::kline::{KlineStudy, TpoAnchor, TpoBoundaryEdits, TpoProfile, TpoProfileStatus};
-use data::store::{CandleChange, Candles};
+use data::store::CandleChange;
 use exchange::adapter::Exchange;
 use exchange::unit::price::PriceStep;
-use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
+use exchange::{TickerInfo, Timeframe, UnixMs};
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::source::ProfileKlineSource;
@@ -167,22 +167,19 @@ impl ProfileState {
         let Some((start, end)) = self.source.retained(timeframe) else {
             return false;
         };
-        let version = ticker_store.kline_version(ticker, timeframe);
-        if self.source.applied_version() == Some((ticker, version)) {
+        let previous_latest = self.source.bars().map(|bars| bars.latest.time);
+        let change = self.source.refresh(ticker_store, ticker, timeframe);
+        if change == CandleChange::Unchanged {
             return false;
         }
-        let current = ticker_store.candles(ticker, timeframe);
-        let previous = self.source.bars();
+        let current = self.source.bars();
         let kline_tpo = plan
             .tpo_study
             .is_some_and(|study| study.source() == StudyDataSource::Kline);
-        if let (Some(old), Some(new)) = (previous, current.as_ref())
-            && matches!(
-                Candles::change(Some(new), Some(old)),
-                CandleChange::Open | CandleChange::Appended(_)
-            )
+        if let (Some(old_latest), Some(new)) = (previous_latest, current)
+            && matches!(change, CandleChange::Open | CandleChange::Appended(_))
         {
-            let from = old.latest.time.max(start);
+            let from = old_latest.max(start);
             let tail = new.range(from, end).collect::<Vec<_>>();
             for profile in self.recurring.values_mut() {
                 profile.upsert_bars(&tail);
@@ -197,7 +194,6 @@ impl ProfileState {
                 self.tpo.invalidate();
             }
         }
-        self.source.advance_to(ticker, current);
         self.configure_recurring_profiles(plan, basis, data);
         true
     }
@@ -431,10 +427,6 @@ impl ProfileState {
 
     pub(super) fn clear_tpo_source(&mut self) -> bool {
         self.tpo.clear_source()
-    }
-
-    pub(super) fn apply_trade_update(&mut self, trades: &[Trade]) {
-        self.tpo.append_trades(trades);
     }
 
     pub(super) fn invalidate_tpo(&mut self) {

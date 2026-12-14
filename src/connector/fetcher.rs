@@ -2,7 +2,7 @@ use data::TickerStore;
 use data::chart::kline::OpenInterestSeries;
 use data::chart::kline::fetch_plan::supports_open_interest;
 use exchange::adapter::{AdapterError, AdapterHandles, Exchange, KlinePage, TradePage};
-use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs};
+use exchange::{Kline, TickerInfo, Timeframe, UnixMs};
 use iced::{
     Task,
     task::{Handle, Straw, sipper},
@@ -148,9 +148,8 @@ pub enum FetchEvent {
         dispatched: data::store::LiveTradeCursor,
         id: Uuid,
         ticker: TickerInfo,
-        batch: Vec<Trade>,
         from: UnixMs,
-        to: UnixMs,
+        pages: Vec<TradePage>,
     },
     TradesFinished {
         id: Uuid,
@@ -408,16 +407,18 @@ impl FetchCoordinator {
                     return false;
                 }
             }
-            FetchEvent::TradeBatch { batch, to, .. } => {
+            FetchEvent::TradeBatch { pages, .. } => {
                 if let RangeState::Pending {
                     ranges,
                     received_trades,
                     ..
                 } = &mut states[pos]
                 {
-                    *received_trades = received_trades.saturating_add(batch.len());
-                    for (start, _) in ranges {
-                        *start = *to;
+                    for page in pages {
+                        *received_trades = received_trades.saturating_add(page.trades.len());
+                        for (start, _) in &mut *ranges {
+                            *start = page.next_from;
+                        }
                     }
                 }
             }
@@ -810,13 +811,12 @@ impl FetchCoordinator {
                 span_to,
                 data_path,
             ),
-            move |(from, page)| FetchEvent::TradeBatch {
+            move |(from, pages)| FetchEvent::TradeBatch {
                 dispatched,
                 id,
                 ticker,
-                batch: page.trades,
                 from,
-                to: page.next_from,
+                pages,
             },
             move |result| match result {
                 Ok(()) => FetchEvent::TradesFinished { id, ticker },
@@ -935,7 +935,7 @@ fn advance_kline_page(
     Ok(page.next_from)
 }
 
-/// Stream each confirmed half-open interval before requesting the next page.
+/// Publish bursts together, retaining each page boundary for live-trade race checks.
 fn fetch_trades_paged(
     server: Option<ServerClient>,
     handles: AdapterHandles,
@@ -943,10 +943,14 @@ fn fetch_trades_paged(
     from: UnixMs,
     to: UnixMs,
     data_path: PathBuf,
-) -> impl Straw<(), (UnixMs, TradePage), AdapterError> {
+) -> impl Straw<(), (UnixMs, Vec<TradePage>), AdapterError> {
+    use tokio::time::{Duration, Instant, timeout_at};
+
+    const BATCH_WINDOW: Duration = Duration::from_millis(100);
+    const MAX_BATCH_TRADES: usize = 32_000;
+
     sipper(async move |mut progress| {
-        let mut cursor = from;
-        while cursor < to {
+        let fetch_page = async |cursor| {
             let page = if let Some(client) = &server {
                 client
                     .fetch_trades_arrow(ticker_info, cursor, to, ARROW_LIMIT)
@@ -956,15 +960,53 @@ fn fetch_trades_paged(
                     .fetch_trades(ticker_info, cursor, to, Some(data_path.clone()))
                     .await?
             };
-
-            let next_from = page.next_from;
-            if next_from <= cursor || next_from > to {
+            if page.next_from <= cursor || page.next_from > to {
                 return Err(AdapterError::ParseError(
                     "Trade page could not confirm coverage past its starting timestamp".into(),
                 ));
             }
-            progress.send((cursor, page)).await;
-            cursor = next_from;
+            Ok(page)
+        };
+
+        let mut cursor = from;
+        let mut start = from;
+        let mut pages = Vec::new();
+        let mut count = 0;
+        let mut deadline = Instant::now();
+        while cursor < to {
+            let mut request = std::pin::pin!(fetch_page(cursor));
+            let page = if pages.is_empty() {
+                request.await?
+            } else {
+                match timeout_at(deadline, &mut request).await {
+                    Ok(Ok(page)) => page,
+                    Ok(Err(error)) => {
+                        progress.send((start, pages)).await;
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        progress.send((start, std::mem::take(&mut pages))).await;
+                        start = cursor;
+                        count = 0;
+                        request.await?
+                    }
+                }
+            };
+            if pages.is_empty() {
+                deadline = Instant::now() + BATCH_WINDOW;
+            }
+            count += page.trades.len();
+            cursor = page.next_from;
+            pages.push(page);
+            if cursor == to
+                || count >= MAX_BATCH_TRADES
+                || pages.len() >= 64
+                || Instant::now() >= deadline
+            {
+                progress.send((start, std::mem::take(&mut pages))).await;
+                start = cursor;
+                count = 0;
+            }
         }
         Ok(())
     })

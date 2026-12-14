@@ -470,7 +470,6 @@ pub struct TradeTpoCache {
     anchor: TpoAnchor,
     letter_period: Timeframe,
     edits: TpoBoundaryEdits,
-    trade_count: usize,
     profiles: BTreeMap<UnixMs, TradeTpoProfileCache>,
 }
 
@@ -500,34 +499,10 @@ impl TradeTpoCache {
             anchor: settings.anchor,
             letter_period: settings.letter_period,
             edits,
-            trade_count: 0,
             profiles: BTreeMap::new(),
         })
     }
 
-    pub fn new(
-        trades: &[Trade],
-        settings: TpoProfileSettings,
-        edits: TpoBoundaryEdits,
-    ) -> Result<Self, TpoCalculationError> {
-        let mut cache = Self::empty(settings, edits)?;
-        if !cache.sync(trades) {
-            unreachable!("trade cache ranges cover all source trades");
-        }
-        Ok(cache)
-    }
-
-    pub fn trade_count(&self) -> usize {
-        self.trade_count
-    }
-
-    pub fn sync(&mut self, trades: &[Trade]) -> bool {
-        if trades.len() < self.trade_count {
-            return false;
-        }
-        self.append(&trades[self.trade_count..]);
-        true
-    }
     pub fn append(&mut self, new_trades: &[Trade]) {
         if let Some((first, last)) = new_trades.iter().map(|trade| trade.time).fold(
             None,
@@ -548,7 +523,6 @@ impl TradeTpoCache {
                 .1
                 .add_trade(trade, self.letter_period);
         }
-        self.trade_count += new_trades.len();
     }
 
     pub fn build_profile(

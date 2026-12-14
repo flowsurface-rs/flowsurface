@@ -1,41 +1,68 @@
 use super::TickerStore;
-use super::tick_cursor::TickerTradeEdits;
 use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
 use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const DISCONNECT_REPAIR_OVERLAP_MS: u64 = 2_000;
-const TRADE_MINUTE_BYTES: usize = 64;
+
+/// Position between executions, stable across edits to earlier milliseconds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TradeAnchor {
+    pub time: UnixMs,
+    pub offset_in_ms: usize,
+}
 
 /// Identity of the retained rows for one ticker.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TradeRevision {
     pub(super) generation: u64,
-    pub(super) tail: Option<(UnixMs, usize)>,
-    pub(super) last_time: Option<UnixMs>,
+    pub(super) tail: Option<TradeAnchor>,
 }
 
 impl TradeRevision {
+    pub fn tail(self) -> Option<TradeAnchor> {
+        self.tail
+    }
+
     pub fn is_same_generation(self, other: Self) -> bool {
         self.generation == other.generation
     }
 }
 
-pub enum TradeChange {
+pub(crate) enum TradeChange {
     Unchanged,
-    Appended(Vec<Trade>),
+    Appended(TradeAnchor),
     Rebuild,
+}
+
+impl TradeChange {
+    pub(crate) fn between(previous: Option<TradeRevision>, current: Option<TradeRevision>) -> Self {
+        match (previous, current) {
+            (old, new) if old == new => Self::Unchanged,
+            (Some(old), Some(new)) if old.is_same_generation(new) => {
+                Self::Appended(old.tail.unwrap_or_default())
+            }
+            _ => Self::Rebuild,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct TradeMinute {
     last_live_seq: u64,
+    pub(super) last_edit_generation: u64,
     pub(super) rows: Vec<Trade>,
     pub(super) attempted: Vec<(UnixMs, UnixMs)>,
     pub(super) live_observed: Vec<(UnixMs, UnixMs)>,
 }
 
 impl TradeMinute {
+    fn tail(&self) -> Option<TradeAnchor> {
+        let time = self.rows.last()?.time;
+        let offset_in_ms = self.rows.len() - self.rows.partition_point(|row| row.time < time);
+        Some(TradeAnchor { time, offset_in_ms })
+    }
+
     pub(super) fn covered_segment_start(
         &self,
         live: Option<(UnixMs, UnixMs)>,
@@ -57,7 +84,7 @@ impl TradeMinute {
     }
 
     fn byte_size(&self) -> usize {
-        TRADE_MINUTE_BYTES
+        std::mem::size_of::<Self>()
             + self.rows.capacity() * std::mem::size_of::<Trade>()
             + self.attempted.capacity() * std::mem::size_of::<(UnixMs, UnixMs)>()
             + self.live_observed.capacity() * std::mem::size_of::<(UnixMs, UnixMs)>()
@@ -138,7 +165,7 @@ pub(super) struct TradeHistory {
     pub(super) minutes: BTreeMap<UnixMs, TradeMinute>,
     session: LiveTradeSession,
     revision: TradeRevision,
-    pub(super) tick_edits: TickerTradeEdits,
+    pub(super) initial_generation: u64,
 }
 
 impl TradeHistory {
@@ -146,16 +173,14 @@ impl TradeHistory {
         // A recreated ticker must invalidate cursors from its previous lifetime.
         if self.revision.generation == 0 {
             self.revision.generation = generation;
-            self.tick_edits.earliest_tracked_generation = generation;
+            self.initial_generation = generation;
         }
     }
 
     fn reset_revision(&mut self, generation: u64) {
-        let tail = self.minutes.iter().rev().find(|(_, m)| !m.rows.is_empty());
         self.revision = TradeRevision {
             generation,
-            tail: tail.map(|(&minute, block)| (minute, block.rows.len())),
-            last_time: tail.and_then(|(_, block)| block.rows.last().map(|row| row.time)),
+            tail: self.minutes.values().rev().find_map(TradeMinute::tail),
         };
     }
 
@@ -196,7 +221,6 @@ impl TradeHistory {
     fn append_trades(&mut self, generation: u64, trades: impl IntoIterator<Item = Trade>) {
         let mut revision = self.revision;
         let mut reset = false;
-        let mut max_ooo_time: Option<UnixMs> = None;
         let mut batch_bounds: Option<(UnixMs, UnixMs)> = None;
 
         for trade in trades {
@@ -209,18 +233,24 @@ impl TradeHistory {
                 continue;
             }
             let minute = trade.time.floor_to(Timeframe::M1);
-            let out_of_order = revision.last_time.is_some_and(|last| trade.time < last);
+            let out_of_order = revision.tail.is_some_and(|last| trade.time < last.time);
             let block = self.minutes.entry(minute).or_default();
             block.last_live_seq = generation;
             if out_of_order {
                 let pos = block.rows.partition_point(|row| row.time <= trade.time);
                 block.rows.insert(pos, trade);
+                block.last_edit_generation = generation;
                 reset = true;
-                max_ooo_time = Some(max_ooo_time.map_or(trade.time, |m| m.max(trade.time)));
             } else {
                 block.rows.push(trade);
-                revision.tail = Some((minute, block.rows.len()));
-                revision.last_time = Some(trade.time);
+                let offset_in_ms = revision
+                    .tail
+                    .filter(|last| last.time == trade.time)
+                    .map_or(1, |last| last.offset_in_ms + 1);
+                revision.tail = Some(TradeAnchor {
+                    time: trade.time,
+                    offset_in_ms,
+                });
             }
         }
 
@@ -240,10 +270,6 @@ impl TradeHistory {
 
         if reset {
             self.reset_revision(generation);
-            if let Some(to) = max_ooo_time.map(|t| t.saturating_add(1)) {
-                self.tick_edits
-                    .record(generation, batch_bounds.unwrap().0, to);
-            }
         } else {
             self.revision = revision;
         }
@@ -291,7 +317,6 @@ impl TradeHistory {
 
         let mut revision = self.revision;
         let mut reset = false;
-        let mut edited_to_time: Option<UnixMs> = None;
         let mut cursor = from;
         let mut inc_idx = 0;
 
@@ -306,8 +331,6 @@ impl TradeHistory {
                 inc_idx += 1;
             }
             let minute_rows = &rows[minute_inc_start..inc_idx];
-
-            let has_later_rows = revision.tail.is_some_and(|(tail, _)| tail > minute);
 
             for (sub_from, sub_to) in self.unconfirmed_spans(minute, cursor, end) {
                 let inc_lo = minute_rows.partition_point(|row| row.time < sub_from);
@@ -332,21 +355,16 @@ impl TradeHistory {
                 }
 
                 let pure_tail_append = !reset
-                    && !has_later_rows
-                    && hi == rows.len()
-                    && lo == hi
-                    && incoming_slice.first().is_some_and(|first| {
-                        revision.last_time.is_none_or(|prev| first.time >= prev)
-                    });
+                    && lo == rows.len()
+                    && revision.tail.is_none_or(|tail| tail.time < sub_from);
 
                 let block = self.minutes.entry(minute).or_default();
                 block.rows.splice(lo..hi, incoming_slice.iter().copied());
                 if pure_tail_append {
-                    revision.tail = Some((minute, block.rows.len()));
-                    revision.last_time = block.rows.last().map(|row| row.time);
+                    revision.tail = block.tail();
                 } else {
                     reset = true;
-                    edited_to_time = Some(edited_to_time.map_or(sub_to, |t| t.max(sub_to)));
+                    block.last_edit_generation = generation;
                 }
             }
 
@@ -357,9 +375,6 @@ impl TradeHistory {
 
         if reset {
             self.reset_revision(generation);
-            if let Some(to) = edited_to_time {
-                self.tick_edits.record(generation, from, to);
-            }
         } else {
             self.revision = revision;
         }
@@ -462,39 +477,42 @@ impl TickerStore {
         }
     }
 
-    pub fn trade_changes_since(
+    pub(crate) fn changed_trade_minutes_since(
         &self,
         ticker: TickerInfo,
-        previous: Option<TradeRevision>,
-    ) -> (TradeRevision, TradeChange) {
-        let current = self.trade_revision(ticker);
-        let Some(old) = previous.filter(|old| old.generation == current.generation) else {
-            return (current, TradeChange::Rebuild);
-        };
-        if old == current {
-            return (current, TradeChange::Unchanged);
+        previous: TradeRevision,
+    ) -> Option<impl Iterator<Item = UnixMs> + '_> {
+        let history = &self.entries.get(&ticker)?.trades.history;
+        let tail = previous.tail?.time.floor_to(Timeframe::M1);
+        if history.initial_generation == 0 || previous.generation < history.initial_generation {
+            return None;
         }
-        let mut rows = Vec::new();
-        if let Some(minutes) = self
-            .entries
+        // The same refresh can observe both a backfill and new live executions.
+        let appended = previous.tail != history.revision.tail;
+        Some(history.minutes.iter().filter_map(move |(&minute, block)| {
+            (block.last_edit_generation > previous.generation || (appended && minute >= tail))
+                .then_some(minute)
+        }))
+    }
+
+    pub fn trade_slices_from(
+        &self,
+        ticker: TickerInfo,
+        from: TradeAnchor,
+    ) -> impl Iterator<Item = &[Trade]> {
+        let first = from.time.floor_to(Timeframe::M1);
+        self.entries
             .get(&ticker)
-            .map(|entry| &entry.trades.history.minutes)
-        {
-            match old.tail {
-                Some((from_minute, offset)) => {
-                    for (&minute, block) in minutes.range(from_minute..) {
-                        let start = if minute == from_minute { offset } else { 0 };
-                        rows.extend_from_slice(&block.rows[start..]);
-                    }
-                }
-                None => {
-                    for block in minutes.values() {
-                        rows.extend_from_slice(&block.rows);
-                    }
-                }
-            }
-        }
-        (current, TradeChange::Appended(rows))
+            .into_iter()
+            .flat_map(move |entry| entry.trades.history.minutes.range(first..))
+            .filter_map(move |(&minute, block)| {
+                let start = if minute == first {
+                    block.rows.partition_point(|row| row.time < from.time) + from.offset_in_ms
+                } else {
+                    0
+                };
+                block.rows.get(start..).filter(|rows| !rows.is_empty())
+            })
     }
 
     pub fn trade_revision(&self, ticker: TickerInfo) -> TradeRevision {
@@ -558,21 +576,6 @@ impl TickerStore {
             cursor = stop;
         }
         missing.map(|start| (start, to))
-    }
-
-    pub fn for_each_trade_slice(&self, ticker: TickerInfo, mut f: impl FnMut(&[Trade])) {
-        let Some(minutes) = self
-            .entries
-            .get(&ticker)
-            .map(|entry| &entry.trades.history.minutes)
-        else {
-            return;
-        };
-        for block in minutes.values() {
-            if !block.rows.is_empty() {
-                f(&block.rows);
-            }
-        }
     }
 
     pub(crate) fn trades_in_range(

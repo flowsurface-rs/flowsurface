@@ -5,8 +5,9 @@ mod trades;
 
 pub use depth::DepthSubscription;
 pub use klines::{CandleChange, Candles};
-pub use tick_cursor::{TickSessionChange, TickSessionCursor, TradeAnchor};
-pub use trades::{LiveTradeCursor, TradeChange, TradeRevision};
+pub(crate) use tick_cursor::TickSessionCursor;
+pub(crate) use trades::TradeChange;
+pub use trades::{LiveTradeCursor, TradeAnchor, TradeRevision};
 
 use depth::StoredDepths;
 use exchange::TickerInfo;
