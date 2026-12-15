@@ -35,7 +35,7 @@ impl TimeView<'_> {
     }
 }
 
-use iced::time::Instant;
+use iced::time::{Duration, Instant};
 
 /// Throttle depth denom recompute while interacting (keeps zoom smooth)
 const NORM_RECOMPUTE_THROTTLE_MS: u64 = 100;
@@ -211,13 +211,13 @@ impl Anchor {
     /// immediately align Live timing to the current bucket/phase.
     pub fn tick_live_and_auto_follow(
         &mut self,
-        exchange_now_ms: u64,
+        frame_time: Duration,
         aggr_time: u64,
         x0_visible: bool,
         current_base_price: Option<Price>,
     ) -> FollowStateChange {
         let (bucketed_time, render_latest_time, phase_bucket) =
-            self.live_timing(exchange_now_ms, aggr_time);
+            self.live_timing(frame_time, aggr_time);
 
         self.update_live_timing(bucketed_time, phase_bucket);
 
@@ -285,15 +285,15 @@ impl Anchor {
         (scroll_ref_bucket, origin_x)
     }
 
-    /// Computes "live" render timing from an exchange clock
+    /// Computes "live" render timing from the frame timestamp
     ///
     /// Returns:
     /// - `bucketed`: exchange_now rounded down to bucket start
     /// - `live_render_latest_time`: monotonic render latest time while live (paused stays frozen)
     /// - `live_phase_bucket`: fractional phase within the current bucket [0, 1)
-    fn live_timing(&self, exchange_now_ms: u64, aggr_time: u64) -> (u64, u64, f32) {
+    fn live_timing(&self, frame_time: Duration, aggr_time: u64) -> (u64, u64, f32) {
         let aggr_time = aggr_time.max(1);
-        let bucketed = round_time_to_bucket(exchange_now_ms, aggr_time);
+        let bucketed = round_time_to_bucket(frame_time.as_millis() as u64, aggr_time);
 
         let live_render_latest_time = match &self {
             Anchor::Live {
@@ -304,8 +304,9 @@ impl Anchor {
             } => render_latest_time,
         };
 
-        let live_phase_ms = exchange_now_ms.saturating_sub(*live_render_latest_time);
-        let live_phase_bucket = (live_phase_ms as f32 / aggr_time as f32).clamp(0.0, 0.999_999);
+        let phase = frame_time.saturating_sub(Duration::from_millis(*live_render_latest_time));
+        let live_phase_bucket =
+            (phase.as_secs_f32() * 1000.0 / aggr_time as f32).clamp(0.0, 0.999_999);
 
         (bucketed, *live_render_latest_time, live_phase_bucket)
     }
@@ -436,57 +437,21 @@ impl RebuildPolicy {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum ExchangeClock {
-    Uninit,
-    Anchored {
-        anchor_exchange_ms: u64,
-        anchor_instant: Instant,
-        monotonic_estimate_ms: u64,
-    },
+pub struct FrameClock {
+    origin: Instant,
+    origin_time: Duration,
 }
 
-impl ExchangeClock {
-    pub fn anchor_with_update(self, depth_update_t: u64) -> Self {
-        let now = Instant::now();
-
-        let predicted = match self {
-            ExchangeClock::Anchored {
-                anchor_exchange_ms,
-                anchor_instant,
-                monotonic_estimate_ms,
-            } => {
-                let elapsed_ms = now.saturating_duration_since(anchor_instant).as_millis() as u64;
-                let p = anchor_exchange_ms.saturating_add(elapsed_ms);
-                p.max(monotonic_estimate_ms)
-            }
-            ExchangeClock::Uninit => 0,
-        };
-
-        let monotonic = depth_update_t.max(predicted);
-
-        ExchangeClock::Anchored {
-            anchor_exchange_ms: monotonic,
-            anchor_instant: now,
-            monotonic_estimate_ms: monotonic,
+impl FrameClock {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            origin_time: Duration::from_millis(UnixMs::now().as_u64()),
         }
     }
 
-    pub fn estimate_now_ms(self, now: Instant) -> Option<u64> {
-        match self {
-            ExchangeClock::Uninit => None,
-            ExchangeClock::Anchored {
-                anchor_exchange_ms,
-                anchor_instant,
-                monotonic_estimate_ms,
-            } => {
-                let elapsed_ms = now.saturating_duration_since(anchor_instant).as_millis() as u64;
-                Some(
-                    anchor_exchange_ms
-                        .saturating_add(elapsed_ms)
-                        .max(monotonic_estimate_ms),
-                )
-            }
-        }
+    pub fn time_at(&self, frame: Instant) -> Duration {
+        self.origin_time + frame.saturating_duration_since(self.origin)
     }
 }
 

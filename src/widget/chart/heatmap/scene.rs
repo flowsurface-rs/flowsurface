@@ -9,10 +9,10 @@ use super::Message;
 use crate::window::PixelRatio;
 use cell::Cell;
 use exchange::unit::{Price, PriceStep};
+use pipeline::DrawItem;
 use pipeline::Pipeline;
 use pipeline::circle::CircleInstance;
 use pipeline::rectangle::RectInstance;
-use pipeline::{DrawItem, DrawLayer, DrawOp};
 use uniform::ParamsUniform;
 
 use iced::Rectangle;
@@ -124,10 +124,14 @@ impl Scene {
         }
     }
 
+    pub(crate) fn has_depth_upload(&self) -> bool {
+        self.heatmap_upload.is_some()
+    }
+
     pub fn clear(&mut self) {
         self.set_rectangles(vec![]);
         self.set_circles(vec![]);
-        self.set_draw_list(vec![DrawItem::new(DrawLayer::HEATMAP, DrawOp::Heatmap)]);
+        self.set_draw_list(vec![]);
         self.heatmap_upload = None;
     }
 

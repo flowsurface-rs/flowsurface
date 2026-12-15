@@ -26,7 +26,7 @@ use data::store::{
 use enum_map::EnumMap;
 use exchange::depth::Depth;
 use exchange::unit::{Price, PriceStep};
-use exchange::{TickerInfo, Trade, UnixMs};
+use exchange::{TickerInfo, UnixMs};
 
 use std::time::Instant;
 
@@ -97,7 +97,7 @@ pub struct HeatmapShader {
     latest_levels: Vec<(Price, exchange::unit::Qty, bool)>,
 
     base_price: Option<Price>,
-    clock: view::ExchangeClock,
+    clock: view::FrameClock,
     anchor: view::Anchor,
     y_axis_gutter: iced::Length,
 
@@ -153,7 +153,7 @@ impl HeatmapShader {
             trades,
             trade_cursor: Default::default(),
             base_price: None,
-            clock: view::ExchangeClock::Uninit,
+            clock: view::FrameClock::new(),
             y_axis_gutter: DEFAULT_Y_AXIS_GUTTER,
             instances: InstanceBuilder::default(),
             canvas_caches: CanvasCaches::default(),
@@ -438,12 +438,12 @@ impl HeatmapShader {
         }
         let viewport_size = self.viewport_size_px()?;
 
-        if let Some(exchange_now_ms) = self.clock.estimate_now_ms(now_i) {
+        if self.latest_time.is_some() {
             let aggr_time = self.trades.interval.to_milliseconds();
             let x0_visible = self.scene.profile_start_visible_x0(viewport_size);
 
             let state_change = self.anchor.tick_live_and_auto_follow(
-                exchange_now_ms,
+                self.clock.time_at(now_i),
                 aggr_time,
                 x0_visible,
                 self.base_price,
@@ -451,11 +451,7 @@ impl HeatmapShader {
 
             self.auto_update_anchor(state_change);
 
-            if let Some(w) = self.compute_view_window(viewport_size)
-                && let Some(history) = self.depth_subscription.and_then(|s| store.depth_history(s))
-            {
-                self.invalidate_with_view_window(now_i, aggr_time, &w, history);
-            }
+            self.prepare_scene(now_i, store, viewport_size);
 
             if !self.anchor.is_paused() {
                 self.canvas_invalidation.mark_axis_x();
@@ -527,7 +523,33 @@ impl HeatmapShader {
             self.scene.camera.offset[1] += (new.units - old.units) as f32 / self.step.units as f32
                 * self.scene.cell.height_world();
         }
-        self.sync_trades(store);
+
+        self.ingest_trades_from_store(store);
+
+        if let Some(viewport_size) = self.viewport_size_px() {
+            self.prepare_scene(Instant::now(), store, viewport_size);
+        }
+
+        self.canvas_invalidation.apply(&self.canvas_caches);
+    }
+
+    fn prepare_scene(
+        &mut self,
+        now: Instant,
+        store: &data::TickerStore,
+        viewport_size: iced::Size<f32>,
+    ) {
+        if self.palette.is_none() {
+            return;
+        }
+
+        let aggr_time = self.trades.interval.to_milliseconds();
+
+        if let Some(w) = self.compute_view_window(viewport_size)
+            && let Some(history) = self.depth_subscription.and_then(|s| store.depth_history(s))
+        {
+            self.invalidate_with_view_window(now, aggr_time, &w, history);
+        }
     }
 
     fn reset_market(&mut self) {
@@ -544,7 +566,6 @@ impl HeatmapShader {
         self.trade_cursor = Default::default();
         self.latest_time = None;
         self.latest_levels.clear();
-        self.clock = view::ExchangeClock::Uninit;
         self.base_price = None;
         self.depth_norm = view::DepthNormCache::new();
         self.scene.clear();
@@ -674,7 +695,6 @@ impl HeatmapShader {
 
         let aggr_interval = self.trades.interval;
         let aggr_time = aggr_interval.to_milliseconds();
-        let update_t_ms = update_t.as_u64();
         let rounded_t = update_t.floor_to(aggr_interval);
         let rounded_t_ms = rounded_t.as_u64();
 
@@ -684,8 +704,6 @@ impl HeatmapShader {
             self.anchor
                 .apply_mid_price(mid_rounded, &mut self.base_price);
         }
-
-        self.clock = self.clock.anchor_with_update(update_t_ms);
 
         self.anchor
             .set_scroll_ref_bucket_if_zero((rounded_t_ms / aggr_time) as i64);
@@ -726,26 +744,28 @@ impl HeatmapShader {
         }
     }
 
-    pub(super) fn insert_trades<'a>(&mut self, trades: impl Iterator<Item = &'a Trade>) {
-        let mut trades = trades.peekable();
+    fn ingest_trades_from_store(&mut self, store: &data::TickerStore) -> bool {
+        let cutoff = self.history_cutoff();
+        let mut trades = store
+            .live_trades(self.ticker_info, &mut self.trade_cursor)
+            .flat_map(|(_, rows)| rows)
+            .filter(|trade| cutoff.is_none_or(|start| trade.time >= start))
+            .peekable();
         if trades.peek().is_none() {
-            return;
+            return false;
         }
 
         self.trades.ingest_trades(trades);
 
         self.canvas_invalidation.mark_overlay_tooltip();
         self.canvas_invalidation.mark_overlay_scale_labels();
-        self.try_rebuild_instances();
+        true
     }
 
     pub(super) fn sync_trades(&mut self, store: &data::TickerStore) {
-        let cutoff = self.history_cutoff();
-        let trades = store
-            .live_trades(self.ticker_info, &mut self.trade_cursor)
-            .flat_map(|(_, rows)| rows)
-            .filter(|trade| cutoff.is_none_or(|start| trade.time >= start));
-        self.insert_trades(trades);
+        if self.ingest_trades_from_store(store) {
+            self.try_rebuild_instances();
+        }
     }
 
     pub fn indicator_config(&self) -> &HeatmapIndicatorConfig {
@@ -966,6 +986,10 @@ impl HeatmapShader {
     /// Rebuild only CPU overlay instances (profile/volume/trades). This is intended to be
     /// cheap enough to run during interaction, unlike [`GridRing::rebuild_from_historical()`].
     fn rebuild_instances(&mut self, w: &ViewWindow) {
+        if !self.scene.has_depth_upload() {
+            return;
+        }
+
         let Some(palette) = &self.palette else {
             return;
         };
@@ -1035,7 +1059,12 @@ impl HeatmapShader {
         self.rebuild_instances(&w);
     }
 
-    fn rebuild_all(&mut self, w: ViewWindow, history: DepthHistoryView<'_>) {
+    fn rebuild_all(
+        &mut self,
+        w: ViewWindow,
+        history: DepthHistoryView<'_>,
+        recenter_target: Price,
+    ) {
         let latest_time = match self.latest_time.map(UnixMs::as_u64) {
             Some(time) => time,
             None => return,
@@ -1050,10 +1079,6 @@ impl HeatmapShader {
         let size_in_quote_ccy =
             exchange::unit::qty::volume_size_unit() == exchange::SizeUnit::Quote;
         let order_size_filter = self.config.order_size_filter.max(0.0);
-
-        let Some(recenter_target) = self.scene.price_at_center(base_price, self.step) else {
-            return;
-        };
 
         let prev_steps_per_y_bin: i64 = self.scene.params.steps_per_y_bin();
         let new_steps_per_y_bin: i64 = w.steps_per_y_bin.max(1);
@@ -1177,11 +1202,12 @@ impl HeatmapShader {
         };
 
         self.scene.params.set_trade_fade(w);
-        if let Some(recenter_target) = self.scene.price_at_center(base_price, self.step)
-            && self.depth_grid.should_recenter(recenter_target, self.step)
+        let Some(recenter_target) = self.scene.price_at_center(base_price, self.step) else {
+            return;
+        };
+        if !self.scene.has_depth_upload()
+            || self.depth_grid.should_recenter(recenter_target, self.step)
         {
-            // Recenter implies a y-mapping change: force rebuild-from-historical so older cols
-            // get repopulated under the new anchor
             self.rebuild_policy = self
                 .rebuild_policy
                 .request_rebuild_from_historical()
@@ -1218,7 +1244,7 @@ impl HeatmapShader {
             self.rebuild_instances(w);
         }
         if do_full {
-            self.rebuild_all(*w, history);
+            self.rebuild_all(*w, history, recenter_target);
         }
 
         self.scene
