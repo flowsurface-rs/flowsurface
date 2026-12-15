@@ -571,9 +571,11 @@ impl HeatmapShader {
             return;
         };
         let (depth, latest) = history.latest();
+        let mut follows = self.depth_norm.peaks.follows(self.latest_time);
         match history.changes(&mut self.depth_cursor) {
             DepthChanges::Unchanged => return,
             DepthChanges::Reset => {
+                follows = false;
                 self.reset_market();
                 self.depth_grid
                     .ensure_layout(self.trades.interval.to_milliseconds());
@@ -606,6 +608,9 @@ impl HeatmapShader {
                             ..self.projection()
                         },
                         |update, book| {
+                            if follows {
+                                self.depth_norm.peaks.record(update.time, book);
+                            }
                             self.insert_depth(book, update, DepthSource::Reconstructed);
                         },
                     );
@@ -627,6 +632,16 @@ impl HeatmapShader {
                 }
             }
         }
+        if follows {
+            self.depth_norm
+                .peaks
+                .append(latest.time, &self.latest_levels);
+        }
+        self.depth_norm.peaks.trim(
+            history
+                .oldest_time()
+                .max(self.history_cutoff().unwrap_or_default()),
+        );
     }
 
     fn observe(&mut self, u: DepthUpdate) {
@@ -1077,7 +1092,18 @@ impl HeatmapShader {
                     .saturating_add(aggr_time - 1),
                 ..self.projection()
             };
+            let norm = view::norm_projection(
+                self.projection(),
+                &w,
+                w.latest_vis.saturating_add(w.aggr_time),
+            );
+            self.depth_norm.peaks.reset(
+                view::NormRange::new(&w, norm, market_type, order_size_filter),
+                norm,
+            );
             self.depth_grid.rebuild_from_historical(
+                &mut self.depth_norm.peaks,
+                norm,
                 history,
                 p,
                 recenter_target,

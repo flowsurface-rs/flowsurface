@@ -3,9 +3,9 @@ use crate::widget::chart::heatmap::scene::{
     cell::{Cell, MIN_ROW_PX},
 };
 use data::store::{DepthHistoryView, DepthProjection};
-use exchange::UnixMs;
 use exchange::adapter::MarketKind;
 use exchange::unit::{Price, PriceStep};
+use exchange::{UnixMs, depth::Depth, unit::Qty};
 
 #[derive(Clone, Copy)]
 pub struct TimeView<'a> {
@@ -792,9 +792,189 @@ struct NormKey {
     order_filter_bits: u32,
 }
 
+pub fn passes_filter(market: MarketKind, quote: bool, filter: f32, price: Price, qty: Qty) -> bool {
+    filter <= 0. || market.qty_in_quote_value(qty, price, quote) as f32 > filter
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormRange {
+    low: Price,
+    high: Price,
+    market: MarketKind,
+    quote: bool,
+    filter: f32,
+    step: PriceStep,
+    interval: exchange::Timeframe,
+}
+
+impl NormRange {
+    pub fn new(w: &ViewWindow, p: DepthProjection, market: MarketKind, filter: f32) -> Self {
+        Self {
+            low: w.lowest,
+            high: w.highest,
+            market,
+            quote: exchange::unit::qty::volume_size_unit() == exchange::SizeUnit::Quote,
+            filter: filter.max(0.),
+            step: p.step,
+            interval: p.interval,
+        }
+    }
+
+    fn peak(self, book: &Depth) -> Qty {
+        let mut max = Qty::ZERO;
+        for side in [&book.bids, &book.asks] {
+            for (&price, &qty) in side.range(self.low..=self.high) {
+                if qty > max && passes_filter(self.market, self.quote, self.filter, price, qty) {
+                    max = qty;
+                }
+            }
+        }
+        max
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Peaks {
+    range: Option<NormRange>,
+    coverage: Option<(UnixMs, UnixMs)>,
+    // Bucket start -> final observation time and exact filtered quantity.
+    values: std::collections::BTreeMap<UnixMs, (UnixMs, Qty)>,
+}
+
+impl Peaks {
+    pub fn reset(&mut self, r: NormRange, p: DepthProjection) {
+        self.range = Some(r);
+        self.coverage = Some((p.start, p.end));
+        self.values.clear();
+    }
+
+    pub fn record(&mut self, time: UnixMs, book: &Depth) {
+        if let Some(r) = self.range {
+            self.values
+                .insert(time.floor_to(r.interval), (time, r.peak(book)));
+        }
+    }
+
+    pub fn follows(&self, previous: Option<UnixMs>) -> bool {
+        self.coverage.is_some_and(|(_, end)| Some(end) == previous)
+    }
+
+    pub fn append(&mut self, time: UnixMs, levels: &[(Price, Qty, bool)]) {
+        let (Some(r), Some((_, end))) = (self.range, self.coverage.as_mut()) else {
+            return;
+        };
+        let mut peak = Qty::ZERO;
+        for &(price, qty, _) in levels {
+            if price >= r.low
+                && price <= r.high
+                && qty > peak
+                && passes_filter(r.market, r.quote, r.filter, price, qty)
+            {
+                peak = qty;
+            }
+        }
+        self.values.insert(time.floor_to(r.interval), (time, peak));
+        *end = time;
+    }
+
+    pub fn trim(&mut self, oldest: UnixMs) {
+        let (Some(r), Some((start, end))) = (self.range, self.coverage.as_mut()) else {
+            return;
+        };
+        while self
+            .values
+            .first_key_value()
+            .is_some_and(|(_, (t, _))| *t < oldest)
+        {
+            self.values.pop_first();
+        }
+        *start = (*start).max(oldest.floor_to(r.interval));
+        if *start > *end {
+            self.coverage = None;
+        }
+    }
+
+    fn fill(&mut self, hist: DepthHistoryView<'_>, p: DepthProjection, r: NormRange) {
+        hist.project_prices(p, r.low, r.high, |u, d| self.record(u.time, d));
+    }
+
+    fn query(&mut self, hist: DepthHistoryView<'_>, mut p: DepthProjection, r: NormRange) -> f32 {
+        p.start = p.start.max(hist.oldest_time().floor_to(p.interval));
+        if p.start > p.end {
+            return 1.;
+        }
+        if let Some((start, end)) = self
+            .coverage
+            .filter(|&(a, b)| self.range == Some(r) && a <= p.end && b >= p.start)
+        {
+            if p.start < start {
+                self.fill(
+                    hist,
+                    DepthProjection {
+                        end: start.saturating_sub(1),
+                        ..p
+                    },
+                    r,
+                );
+            }
+            if p.end > end {
+                self.fill(
+                    hist,
+                    DepthProjection {
+                        start: end.saturating_add(1),
+                        ..p
+                    },
+                    r,
+                );
+            }
+            self.coverage = Some((start.min(p.start), end.max(p.end)));
+        } else {
+            self.reset(r, p);
+            self.fill(hist, p, r);
+        }
+        // A historical viewport can end before the cached final update of its last bucket.
+        let last = p.end.floor_to(p.interval);
+        if self
+            .values
+            .get(&last)
+            .is_some_and(|(time, _)| *time > p.end)
+        {
+            let mut peak = Qty::ZERO;
+            hist.project_prices(
+                DepthProjection { start: last, ..p },
+                r.low,
+                r.high,
+                |_, book| peak = r.peak(book),
+            );
+            let prior = self
+                .values
+                .range(p.start..last)
+                .map(|(_, (_, q))| *q)
+                .max()
+                .unwrap_or_default();
+            return peak.max(prior).to_scale_or_one() as f32;
+        }
+        self.max(p)
+    }
+
+    fn max(&self, p: DepthProjection) -> f32 {
+        if p.start > p.end {
+            return 1.;
+        }
+        self.values
+            .range(p.start..=p.end)
+            .map(|(_, (_, q))| *q)
+            .max()
+            .unwrap_or_default()
+            .to_scale_or_one() as f32
+    }
+}
+
 #[derive(Debug)]
 /// Cache for depth normalization denom (max qty) to avoid per-frame scans.
 pub struct DepthNormCache {
+    pub peaks: Peaks,
+    computed_range: Option<NormRange>,
     key: Option<NormKey>,
     value: f32,
     generation: u64,
@@ -804,6 +984,8 @@ pub struct DepthNormCache {
 impl DepthNormCache {
     pub fn new() -> Self {
         Self {
+            peaks: Peaks::default(),
+            computed_range: None,
             key: None,
             value: 1.0,
             generation: 0,
@@ -854,6 +1036,16 @@ impl DepthNormCache {
         is_interacting: bool,
     ) -> f32 {
         let key = self.make_key(w, latest_incl, step, order_size_filter);
+        if self.computed_range
+            != Some(NormRange::new(
+                w,
+                projection,
+                *market_type,
+                order_size_filter,
+            ))
+        {
+            self.key = None;
+        }
         let key_changed = self.key != Some(key);
 
         let throttle_ms = if is_interacting {
@@ -899,30 +1091,10 @@ impl DepthNormCache {
             return self.value.max(1e-6);
         }
 
-        let mut max_qty = exchange::unit::Qty::ZERO;
-        let quote = exchange::unit::qty::volume_size_unit() == exchange::SizeUnit::Quote;
-        hist.project(
-            DepthProjection {
-                start: UnixMs::new(w.earliest).floor_to(projection.interval),
-                end: UnixMs::new(latest_incl).min(projection.end),
-                ..projection
-            },
-            |_, depth| {
-                for side in [&depth.bids, &depth.asks] {
-                    for (&price, &qty) in side.range(w.lowest..=w.highest) {
-                        if qty > max_qty
-                            && (order_size_filter <= 0.0
-                                || market_type.qty_in_quote_value(qty, price, quote) as f32
-                                    > order_size_filter)
-                        {
-                            max_qty = qty;
-                        }
-                    }
-                }
-            },
-        );
-        let max_qty = max_qty.to_scale_or_one() as f32;
-
+        let p = norm_projection(projection, w, latest_incl);
+        let range = NormRange::new(w, p, *market_type, order_size_filter);
+        let max_qty = self.peaks.query(hist, p, range);
+        self.computed_range = Some(range);
         self.key = Some(key);
         self.value = max_qty;
         self.generation = data_gen;
@@ -935,4 +1107,16 @@ impl DepthNormCache {
 pub fn round_time_to_bucket(t_ms: u64, aggr_time: u64) -> u64 {
     let aggr_time = aggr_time.max(1);
     (t_ms / aggr_time) * aggr_time
+}
+
+pub fn norm_projection(
+    projection: DepthProjection,
+    w: &ViewWindow,
+    latest: u64,
+) -> DepthProjection {
+    DepthProjection {
+        start: UnixMs::new(w.earliest).floor_to(projection.interval),
+        end: UnixMs::new(latest).min(projection.end),
+        ..projection
+    }
 }

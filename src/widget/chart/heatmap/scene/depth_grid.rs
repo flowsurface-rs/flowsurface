@@ -1,3 +1,4 @@
+use crate::widget::chart::heatmap::view::{Peaks, passes_filter};
 use data::store::{DepthHistoryView, DepthProjection};
 
 use exchange::adapter::MarketKind;
@@ -147,6 +148,8 @@ impl GridRing {
 
     pub fn rebuild_from_historical(
         &mut self,
+        peaks: &mut Peaks,
+        norm: DepthProjection,
         history: DepthHistoryView<'_>,
         p: DepthProjection,
         anchor: Price,
@@ -161,15 +164,20 @@ impl GridRing {
         self.gap_origin = None;
         self.y_anchor = Some(anchor);
         self.steps_per_y_bin = steps;
-        history.project(p, |u, depth| {
-            let rounded = u.time.floor_to(p.interval).as_u64();
-            if u.discontinuity {
-                self.break_coverage((rounded / p.interval.to_milliseconds()) as i64);
-            }
-            self.ingest_snapshot(
-                depth, rounded, p.step, scale, anchor, steps, market, quote, filter,
-            );
-        });
+        history.project_pair(
+            p,
+            norm,
+            |u, depth| {
+                let rounded = u.time.floor_to(p.interval).as_u64();
+                if u.discontinuity {
+                    self.break_coverage((rounded / p.interval.to_milliseconds()) as i64);
+                }
+                self.ingest_snapshot(
+                    depth, rounded, p.step, scale, anchor, steps, market, quote, filter,
+                );
+            },
+            |u, d| peaks.record(u.time, d),
+        );
     }
 
     pub fn ensure_layout(&mut self, aggr_time_ms: u64) {
@@ -493,14 +501,15 @@ impl GridRing {
                 return;
             }
 
-            if order_size_filter > 0.0 {
-                let order_size =
-                    market_type.qty_in_quote_value(qty_sum, rounded_price, size_in_quote_ccy);
-                if order_size as f32 <= order_size_filter {
-                    return;
-                }
+            if !passes_filter(
+                *market_type,
+                size_in_quote_ccy,
+                order_size_filter,
+                rounded_price,
+                qty_sum,
+            ) {
+                return;
             }
-
             let q = qty_sum.to_f32_lossy();
             let dy_bins = self.price_delta_y_bins(rounded_price, anchor, step_units);
 

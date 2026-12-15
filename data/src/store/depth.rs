@@ -319,6 +319,42 @@ impl<'a> DepthHistoryView<'a> {
         });
     }
 
+    pub fn oldest_time(self) -> UnixMs {
+        self.chunks().next().unwrap().updates[0].time
+    }
+
+    pub fn project_prices(
+        self,
+        p: DepthProjection,
+        low: Price,
+        high: Price,
+        mut visit: impl FnMut(DepthUpdate, &Depth),
+    ) {
+        let _ = p.run_windows(self.chunks(), None, Some((low, high)), |u, d, _, _| {
+            visit(u, d);
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Visit two inclusive windows with a common step and interval in one replay.
+    pub fn project_pair(
+        self,
+        grid: DepthProjection,
+        norm: DepthProjection,
+        mut render: impl FnMut(DepthUpdate, &Depth),
+        mut measure: impl FnMut(DepthUpdate, &Depth),
+    ) {
+        let _ = grid.run_windows(self.chunks(), Some(norm), None, |u, book, a, b| {
+            if a {
+                render(u, book);
+            }
+            if b {
+                measure(u, book);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
     pub fn at(self, time: UnixMs, step: PriceStep) -> Option<Depth> {
         at(self.chunks(), time, step)
     }
@@ -340,7 +376,7 @@ fn at<'a>(
         }
         let end = chunk.updates[chunk.updates.partition_point(|u| u.time <= time) - 1].end;
         let mut depth = Depth::default();
-        apply(&mut depth, &chunk.changes[..end], step);
+        apply(&mut depth, &chunk.changes[..end], step, None);
         return Some(depth);
     }
     None
@@ -373,7 +409,12 @@ impl DepthHistorySnapshot {
     }
 }
 
-fn apply(depth: &mut Depth, changes: &[RunChange], step: PriceStep) {
+fn apply(
+    depth: &mut Depth,
+    changes: &[RunChange],
+    step: PriceStep,
+    bounds: Option<(Price, Price)>,
+) {
     for c in changes {
         let side = if c.bid {
             &mut depth.bids
@@ -381,6 +422,9 @@ fn apply(depth: &mut Depth, changes: &[RunChange], step: PriceStep) {
             &mut depth.asks
         };
         let price = c.price.round_to_side_step(c.bid, step);
+        if bounds.is_some_and(|(lo, hi)| price < lo || price > hi) {
+            continue;
+        }
         let qty = side.entry(price).or_insert(Qty::ZERO);
         *qty += c.delta;
         if *qty == Qty::ZERO {
@@ -395,10 +439,23 @@ impl DepthProjection {
         chunks: impl Iterator<Item = &'a Chunk>,
         mut visit: impl FnMut(DepthUpdate, &Depth) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
+        self.run_windows(chunks, None, None, |u, d, _, _| visit(u, d))
+    }
+
+    fn run_windows<'a>(
+        self,
+        chunks: impl Iterator<Item = &'a Chunk>,
+        other: Option<Self>,
+        bounds: Option<(Price, Price)>,
+        mut visit: impl FnMut(DepthUpdate, &Depth, bool, bool) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let start = other.map_or(self.start, |p| p.start.min(self.start));
+        let end = other.map_or(self.end, |p| p.end.max(self.end));
+
         let mut frames = chunks
-            .filter(|c| c.updates.last().unwrap().time >= self.start)
+            .filter(|c| c.updates.last().unwrap().time >= start)
             .flat_map(|c| c.updates.iter().enumerate().map(move |(i, u)| (c, i, *u)))
-            .take_while(|(_, _, u)| u.time <= self.end)
+            .take_while(|(_, _, u)| u.time <= end)
             .peekable();
 
         let mut depth = Depth::default();
@@ -410,21 +467,35 @@ impl DepthProjection {
                 depth = Depth::default();
                 offset = 0;
             }
-            if u.time < self.start {
+            if u.time < start {
                 continue;
             }
 
-            broken |= u.discontinuity;
-            if frames.peek().is_some_and(|(_, _, next)| {
-                next.time.floor_to(self.interval) == u.time.floor_to(self.interval)
-            }) {
+            let next = frames.peek().map(|(_, _, n)| n.time);
+            let final_in = |p: Self| {
+                u.time >= p.start
+                    && u.time <= p.end
+                    && !next.is_some_and(|t| {
+                        t <= p.end && t.floor_to(p.interval) == u.time.floor_to(p.interval)
+                    })
+            };
+
+            if u.time >= self.start && u.time <= self.end {
+                broken |= u.discontinuity;
+            }
+
+            let primary = final_in(self);
+            let secondary = other.is_some_and(final_in);
+            if !primary && !secondary {
                 continue;
             }
 
-            apply(&mut depth, &c.changes[offset..u.end], self.step);
+            apply(&mut depth, &c.changes[offset..u.end], self.step, bounds);
             offset = u.end;
-            u.discontinuity = std::mem::take(&mut broken);
-            visit(u, &depth)?;
+            if primary {
+                u.discontinuity = std::mem::take(&mut broken);
+            }
+            visit(u, &depth, primary, secondary)?;
         }
 
         ControlFlow::Continue(())
