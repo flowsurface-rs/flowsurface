@@ -286,17 +286,7 @@ impl TradeHistory {
         }
 
         if let Some((batch_min, batch_max)) = batch_bounds {
-            let session = &mut self.session;
-            let span_from = match session.last_time {
-                Some(prev) if batch_max >= prev => prev.min(batch_min),
-                _ => batch_min,
-            };
-            let span_to = batch_max.saturating_add(1);
-            // The stream may have joined partway through its first millisecond.
-            let first = *session.active_from.get_or_insert(batch_min);
-            let span_from = span_from.max(first.saturating_add(1));
-            session.last_time = Some(session.last_time.map_or(batch_max, |p| p.max(batch_max)));
-            self.record_live_observed(span_from, span_to);
+            self.advance_live_coverage(batch_min, batch_max);
         }
 
         if reset {
@@ -306,8 +296,33 @@ impl TradeHistory {
         }
     }
 
-    fn record_live_observed(&mut self, from: UnixMs, to: UnixMs) {
-        let mut cursor = from;
+    fn advance_live_coverage(&mut self, batch_min: UnixMs, batch_max: UnixMs) {
+        const MAX_LIVE_GAP_MS: u64 = 60 * 60 * 1_000;
+
+        if let Some(last) = self.session.last_time {
+            if batch_max <= last {
+                return;
+            }
+            if batch_max.saturating_diff(last) > MAX_LIVE_GAP_MS {
+                self.break_live_coverage();
+            }
+        }
+
+        // Keep the executions, but leave long gaps within a batch open for backfill.
+        let start = if batch_max.saturating_diff(batch_min) > MAX_LIVE_GAP_MS {
+            batch_max
+        } else {
+            batch_min
+        };
+        let session = &mut self.session;
+        let first = *session.active_from.get_or_insert(start);
+        // The stream may have joined partway through its first millisecond.
+        let mut cursor = session
+            .last_time
+            .replace(batch_max)
+            .unwrap_or(start)
+            .max(first.saturating_add(1));
+        let to = batch_max.saturating_add(1);
         while cursor < to {
             let minute = cursor.floor_to(Timeframe::M1);
             let end = minute.saturating_add(60_000).min(to);
@@ -699,15 +714,24 @@ impl TickerStore {
     }
 
     pub fn push_trades(&mut self, ticker: TickerInfo, batch: Box<[Trade]>) {
+        const MAX_LIVE_SKEW_MS: u64 = 24 * 60 * 60 * 1_000;
+
+        let now = UnixMs::now().as_u64();
+        let mut batch = batch.into_vec();
+        batch.retain(|trade| trade.time.as_u64().abs_diff(now) <= MAX_LIVE_SKEW_MS);
         if batch.is_empty() {
             return;
         }
+
         let (entry, seq) = self.entry_mut(ticker);
         let trades = &mut entry.trades;
         if trades.retain_history {
             trades.history.initialize(seq);
             trades.history.append_trades(seq, batch.iter().copied());
         }
-        trades.live.push(LiveBatch { seq, rows: batch });
+        trades.live.push(LiveBatch {
+            seq,
+            rows: batch.into_boxed_slice(),
+        });
     }
 }
