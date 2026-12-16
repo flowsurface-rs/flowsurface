@@ -79,20 +79,27 @@ impl Candles {
         if self.get(last).is_none_or(|bar| bar.time != old.latest.time) {
             return Reindexed;
         }
-        // Direct bars can replace multiple previously synthesized buckets.
-        if old.direct_len < last && self.direct_len != old.direct_len {
-            return Reindexed;
+        // REST may replace synthesized history without moving any candle.
+        let mut corrected = self.corrected > old.revision;
+        for i in old.direct_len.saturating_sub(1)..last {
+            let previous = &old.history[i];
+            let Some(current) = self.get(i) else {
+                return Reindexed;
+            };
+            if current.time != previous.time {
+                return Reindexed;
+            }
+            corrected |= current != previous;
         }
-        // A direct update just before rollover may also revise the bar behind the preview.
-        if self.corrected > old.revision
-            || (old.direct_len == last && last > 0 && self.get(last - 1) != old.get(last - 1))
-        {
+        if corrected {
             return Corrected;
         }
         if self.len() > old.len() {
             Appended(last)
-        } else {
+        } else if self.latest != old.latest {
             Open
+        } else {
+            Unchanged
         }
     }
 
@@ -367,7 +374,6 @@ impl TickerStore {
         let Some((&latest, provisional)) = trailing.split_last() else {
             let mut direct = tf_series?.snapshot()?;
             direct.revision = revision;
-            direct.corrected = direct.corrected.max(m1.corrected);
             direct.generation = generation;
             return Some(direct);
         };
@@ -375,7 +381,7 @@ impl TickerStore {
             return Some(Candles {
                 generation,
                 revision,
-                corrected: m1.corrected,
+                corrected: 0,
                 direct_len: 0,
                 history: Arc::from(provisional),
                 latest,
@@ -393,7 +399,7 @@ impl TickerStore {
         Some(Candles {
             generation,
             revision,
-            corrected: tf.rev.max(m1.corrected),
+            corrected: tf.corrected,
             direct_len: tf.bars.len(),
             history,
             latest,
