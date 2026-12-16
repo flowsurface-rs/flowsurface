@@ -215,10 +215,13 @@ impl Anchor {
         aggr_time: u64,
         x0_visible: bool,
         current_base_price: Option<Price>,
+        clock_jumped: bool,
     ) -> FollowStateChange {
+        if clock_jumped {
+            self.snap_live_timing(frame_time, aggr_time);
+        }
         let (bucketed_time, render_latest_time, phase_bucket) =
             self.live_timing(frame_time, aggr_time);
-
         self.update_live_timing(bucketed_time, phase_bucket);
 
         let changed = self.update_auto_follow(
@@ -239,10 +242,22 @@ impl Anchor {
         };
 
         if state_change == FollowStateChange::ResumedToLive {
-            self.update_live_timing(bucketed_time, phase_bucket);
+            self.snap_live_timing(frame_time, aggr_time);
         }
 
         state_change
+    }
+
+    pub fn snap_live_timing(&mut self, frame_time: Duration, aggr_time: u64) {
+        let aggr_time = aggr_time.max(1);
+        let millis = frame_time.as_millis() as u64;
+        if !self.is_paused() {
+            *self = Anchor::Live {
+                scroll_ref_bucket: (millis / aggr_time) as i64,
+                render_latest_time: round_time_to_bucket(millis, aggr_time),
+                x_phase_bucket: (millis % aggr_time) as f32 / aggr_time as f32,
+            };
+        }
     }
 
     /// Explicitly resume from paused state (used by pause/resume button).
@@ -450,8 +465,21 @@ impl FrameClock {
         }
     }
 
-    pub fn time_at(&self, frame: Instant) -> Duration {
-        self.origin_time + frame.saturating_duration_since(self.origin)
+    pub fn time_at(&mut self, frame: Instant) -> (Duration, bool) {
+        let estimated = self.origin_time + frame.saturating_duration_since(self.origin);
+        let now = Instant::now();
+        let wall = Duration::from_millis(UnixMs::now().as_u64());
+        let estimated_now = self.origin_time + now.saturating_duration_since(self.origin);
+        if estimated_now.abs_diff(wall) > Duration::from_secs(2) {
+            self.origin = now;
+            self.origin_time = wall;
+            (
+                wall.saturating_sub(now.saturating_duration_since(frame)),
+                true,
+            )
+        } else {
+            (estimated, false)
+        }
     }
 }
 

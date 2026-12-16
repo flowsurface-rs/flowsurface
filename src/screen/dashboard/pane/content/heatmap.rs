@@ -442,13 +442,20 @@ impl HeatmapShader {
             let aggr_time = self.trades.interval.to_milliseconds();
             let x0_visible = self.scene.profile_start_visible_x0(viewport_size);
 
+            let (frame_time, clock_jumped) = self.clock.time_at(now_i);
+            let old_scroll_ref = self.anchor.scroll_ref_bucket();
             let state_change = self.anchor.tick_live_and_auto_follow(
-                self.clock.time_at(now_i),
+                frame_time,
                 aggr_time,
                 x0_visible,
                 self.base_price,
+                clock_jumped,
             );
 
+            if old_scroll_ref != self.anchor.scroll_ref_bucket() {
+                self.rebuild_policy = self.rebuild_policy.promote_to_immediate();
+                self.canvas_invalidation.mark_all();
+            }
             self.auto_update_anchor(state_change);
 
             self.prepare_scene(now_i, store, viewport_size);
@@ -508,6 +515,12 @@ impl HeatmapShader {
                 *scroll_ref_bucket = (time / new_ms) as i64;
                 *x_phase_bucket = (time % new_ms) as f32 / new_ms as f32;
             }
+        }
+        if let view::Anchor::Paused {
+            frozen_base_price, ..
+        } = &mut self.anchor
+        {
+            *frozen_base_price = frozen_base_price.map(|price| price.round_to_step(step));
         }
         self.basis = basis;
         self.step = step;
@@ -1303,6 +1316,9 @@ impl HeatmapShader {
 
         let resumed = self.anchor.resume_to_live();
         if resumed {
+            let (frame_time, _) = self.clock.time_at(Instant::now());
+            self.anchor
+                .snap_live_timing(frame_time, self.trades.interval.to_milliseconds());
             self.refresh_y_axis_gutter();
             self.canvas_invalidation.mark_all();
 
