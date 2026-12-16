@@ -1055,14 +1055,14 @@ impl Flowsurface {
         );
 
         let now_ms = exchange::UnixMs::now();
-        let higher_tfs = self
+        let kline_tfs = self
             .layout_manager
             .active_dashboard_mut()
             .map_or_else(Default::default, |dashboard| {
-                dashboard.all_active_higher_kline_timeframes(self.main_window.id)
+                dashboard.all_active_kline_timeframes(self.main_window.id)
             });
         let mut kline_demands = Vec::new();
-        for (ticker, tfs) in higher_tfs {
+        for (ticker, tfs) in kline_tfs {
             for timeframe in tfs {
                 let from = self
                     .ticker_store

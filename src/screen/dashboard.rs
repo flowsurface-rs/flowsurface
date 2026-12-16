@@ -868,7 +868,7 @@ impl Dashboard {
         keys
     }
 
-    pub fn all_active_higher_kline_timeframes(
+    pub fn all_active_kline_timeframes(
         &self,
         main_window: window::Id,
     ) -> rustc_hash::FxHashMap<TickerInfo, rustc_hash::FxHashSet<Timeframe>> {
@@ -880,7 +880,6 @@ impl Dashboard {
                     ticker_info,
                     timeframe,
                 } = *stream
-                    && timeframe != Timeframe::M1
                 {
                     by_ticker.entry(ticker_info).or_default().insert(timeframe);
                 }

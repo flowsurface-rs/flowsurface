@@ -187,7 +187,10 @@ impl DirectKlineSeries {
         end: UnixMs,
     ) -> Vec<(UnixMs, UnixMs)> {
         missing_bucket_ranges(
-            self.bars.range(start..end).map(|(time, _)| *time),
+            self.bars
+                .range(start..end)
+                .filter(|(_, bar)| bar.source == CandleSource::RestClosed)
+                .map(|(time, _)| *time),
             timeframe,
             start,
             end,
