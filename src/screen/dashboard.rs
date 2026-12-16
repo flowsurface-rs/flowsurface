@@ -22,8 +22,8 @@ use data::{
 use exchange::{
     PushFrequency, StreamPairKind, TickerInfo, Timeframe,
     adapter::{
-        AdapterHandles, MAX_KLINE_STREAMS_PER_STREAM, MAX_TRADE_TICKERS_PER_STREAM, StreamConfig,
-        StreamKind, StreamTicksize, UniqueStreams,
+        AdapterHandles, Exchange, MAX_KLINE_STREAMS_PER_STREAM, MAX_TRADE_TICKERS_PER_STREAM,
+        StreamConfig, StreamKind, StreamTicksize, UniqueStreams,
     },
 };
 
@@ -1067,6 +1067,12 @@ impl Dashboard {
             .flat_map(|(exchange, specs)| {
                 let mut subs = vec![];
 
+                // Each socket sends one subscription request. Bybit Spot caps it at ten topics.
+                let (trade_limit, kline_limit) = match exchange {
+                    Exchange::BybitSpot => (10, 10),
+                    _ => (MAX_TRADE_TICKERS_PER_STREAM, MAX_KLINE_STREAMS_PER_STREAM),
+                };
+
                 if !specs.depth.is_empty() {
                     let depth_subs = specs
                         .depth
@@ -1097,7 +1103,7 @@ impl Dashboard {
                 if !specs.trade.is_empty() {
                     let trade_subs = specs
                         .trade
-                        .chunks(MAX_TRADE_TICKERS_PER_STREAM)
+                        .chunks(trade_limit)
                         .map(|tickers| {
                             let config = StreamConfig::new(
                                 tickers.to_vec(),
@@ -1127,7 +1133,7 @@ impl Dashboard {
                     }
 
                     let kline_subs = kline_streams
-                        .chunks(MAX_KLINE_STREAMS_PER_STREAM)
+                        .chunks(kline_limit)
                         .map(|streams| {
                             let config = StreamConfig::new(
                                 streams.to_vec(),
