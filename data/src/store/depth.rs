@@ -208,22 +208,6 @@ impl StoredDepths {
         });
         *total -= before - self.approx_bytes();
     }
-
-    pub(super) fn trim(&mut self, total: &mut usize, limit: usize) {
-        while *total > limit {
-            let Some(d) = self
-                .0
-                .values_mut()
-                .filter(|d| !d.chunks.is_empty())
-                .min_by_key(|d| d.chunks[0].updates[0].seq)
-            else {
-                break;
-            };
-            let before = d.bytes();
-            d.prune();
-            *total -= before - d.bytes();
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -503,6 +487,23 @@ impl DepthProjection {
 }
 
 impl TickerStore {
+    pub(super) fn trim_depth_history(&mut self, live: &mut usize, limit: usize) {
+        while *live > limit {
+            let oldest = self
+                .entries
+                .values_mut()
+                .flat_map(|entry| entry.depths.0.values_mut())
+                .filter_map(|depth| Some((depth.chunks.front()?.updates[0].seq, depth)))
+                .min_by_key(|(seq, _)| *seq);
+            let Some((_, depth)) = oldest else {
+                break;
+            };
+            let before = depth.bytes();
+            depth.prune();
+            *live -= before - depth.bytes();
+        }
+    }
+
     pub fn insert_depth(
         &mut self,
         subscription: DepthSubscription,

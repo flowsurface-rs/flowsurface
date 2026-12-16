@@ -77,14 +77,15 @@ impl TickerStore {
             }
             entry.depths.evict_inactive(&mut total, limit);
         }
+
+        // Retained chart history must not crowd out active depth and trade buffers.
+        let mut live: usize = self.entries.values().map(TickerEntry::live_bytes).sum();
+        self.trim_depth_history(&mut live, limit);
         for entry in self.entries.values_mut() {
-            entry.depths.trim(&mut total, limit);
-        }
-        for entry in self.entries.values_mut() {
-            if total <= limit {
+            if live <= limit {
                 break;
             }
-            entry.trades.trim_live_history(&mut total, limit);
+            entry.trades.trim_live_history(&mut live, limit);
         }
     }
 }
@@ -99,6 +100,10 @@ struct TickerEntry {
 }
 
 impl TickerEntry {
+    fn live_bytes(&self) -> usize {
+        self.depths.approx_bytes() + self.trades.live_bytes()
+    }
+
     fn approx_bytes(&self) -> usize {
         self.klines.approx_bytes()
             + self.oi.approx_bytes()

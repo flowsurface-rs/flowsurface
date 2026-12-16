@@ -105,6 +105,10 @@ pub(super) struct StoredTrades {
 }
 
 impl StoredTrades {
+    pub(super) fn live_bytes(&self) -> usize {
+        self.live.bytes
+    }
+
     pub(super) fn trim_live_history(&mut self, total: &mut usize, limit: usize) {
         let target = self
             .live
