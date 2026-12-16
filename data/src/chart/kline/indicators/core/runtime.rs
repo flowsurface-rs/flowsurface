@@ -110,12 +110,6 @@ impl IndicatorHost {
         &self.execution_order
     }
 
-    pub fn dependencies_of(&self, id: IndicatorInstanceId) -> &[IndicatorInstanceId] {
-        self.dependencies
-            .get(&id)
-            .map_or(&[], |dependencies| dependencies.as_slice())
-    }
-
     pub fn indicator_kind(&self, id: IndicatorInstanceId) -> Option<IndicatorId> {
         self.entry_indices
             .get(&id)

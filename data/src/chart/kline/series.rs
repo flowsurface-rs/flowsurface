@@ -1414,13 +1414,6 @@ impl KlineSeries {
         }
     }
 
-    pub fn tick_session_count(&self) -> usize {
-        match &self.data {
-            KlinePlotData::TimeBased(_) => 0,
-            KlinePlotData::TickBased(tick) => tick.session.map_or(0, |s| s.count),
-        }
-    }
-
     /// Requires a time-based series; tick-series entries follow trade arrival order.
     pub fn big_trades_in_time_range(&self, start: UnixMs, end: UnixMs) -> &[BigTradeEntry] {
         if start > end {

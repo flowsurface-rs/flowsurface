@@ -342,14 +342,6 @@ impl State {
             .find_map(data::store::DepthSubscription::from_stream)
     }
 
-    pub fn has_ticker(&self, ticker: TickerInfo) -> bool {
-        self.streams
-            .ready_iter()
-            .into_iter()
-            .flatten()
-            .any(|stream| stream.ticker_info() == ticker)
-    }
-
     pub fn collect_active_fetch_keys(&self, keys: &mut rustc_hash::FxHashSet<FetchKey>) {
         self.content.collect_active_fetch_keys(keys);
     }
