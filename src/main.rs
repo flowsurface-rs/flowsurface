@@ -241,7 +241,13 @@ impl Flowsurface {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::MarketWsEvent(event) => match event {
-                exchange::Event::Connected(_) => {}
+                exchange::Event::Connected(streams) => {
+                    for stream in streams.iter() {
+                        if let exchange::adapter::StreamKind::Trades { ticker_info } = *stream {
+                            self.ticker_store.break_live_trade_coverage(ticker_info);
+                        }
+                    }
+                }
                 exchange::Event::Disconnected(streams, reason) => {
                     log::info!("a stream disconnected from WS: {reason:?}");
                     for stream in streams.iter() {
