@@ -1066,8 +1066,7 @@ impl Flowsurface {
             for timeframe in tfs {
                 let from = self
                     .ticker_store
-                    .latest_kline_time(ticker, timeframe)
-                    .unwrap_or_else(|| now_ms.floor_to(timeframe));
+                    .trailing_kline_start(ticker, timeframe, now_ms);
                 kline_demands.push(connector::fetcher::FetchDemand {
                     key: connector::fetcher::FetchKey::Kline { ticker, timeframe },
                     from,

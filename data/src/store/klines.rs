@@ -303,20 +303,28 @@ fn add_volume(a: Volume, b: Volume) -> Volume {
 }
 
 impl TickerStore {
-    pub fn latest_kline_time(
+    pub fn trailing_kline_start(
         &self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
-    ) -> Option<UnixMs> {
-        self.entries
-            .get(&ticker_info)?
-            .klines
-            .0
-            .get(&timeframe)?
+        now: UnixMs,
+    ) -> UnixMs {
+        let current = now.floor_to(timeframe);
+        let start = current.offset_by_timeframe(timeframe, -60);
+        let Some(series) = self
+            .entries
+            .get(&ticker_info)
+            .and_then(|entry| entry.klines.0.get(&timeframe))
+        else {
+            return current;
+        };
+        series
             .bars
-            .keys()
-            .next_back()
-            .copied()
+            .range(start..current)
+            .rev()
+            .find(|(_, bar)| bar.source == CandleSource::RestClosed)
+            .or_else(|| series.bars.first_key_value())
+            .map_or(current, |(&time, _)| time.clamp(start, current))
     }
 
     pub fn refresh_candles(

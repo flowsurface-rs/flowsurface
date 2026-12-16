@@ -106,18 +106,17 @@ impl FetchPlanInput<'_> {
                 .map(|start| start.min(indicator_warmup_start))
                 .unwrap_or(indicator_warmup_start);
 
-            let mut base_boundary_fetch_pending = false;
             for series in self.series {
                 let Some(series_min) = series.first_time() else {
                     continue;
                 };
 
                 let series_span = default_span(series.ticker_info.exchange());
-                let (target_min, fetch_span, fetching_base_history) =
+                let (target_min, fetch_span) =
                     if series.ticker_info == self.base_ticker && window_min >= series_min {
-                        (warmup_start, base_span, true)
+                        (warmup_start, base_span)
                     } else {
-                        (window_min, series_span, false)
+                        (window_min, series_span)
                     };
 
                 if target_min < series_min {
@@ -128,7 +127,6 @@ impl FetchPlanInput<'_> {
                             range: FetchRange::Kline(start, end),
                             tickers: vec![series.ticker_info],
                         });
-                        base_boundary_fetch_pending |= fetching_base_history;
                     }
                 }
             }
@@ -137,9 +135,6 @@ impl FetchPlanInput<'_> {
             let prefetch_earliest = window_min.saturating_sub(visible_span);
             for series in self.series {
                 let ticker = series.ticker_info;
-                if ticker == self.base_ticker && base_boundary_fetch_pending {
-                    continue;
-                }
                 let (Some(earliest), Some(series_latest)) =
                     (series.first_time(), series.latest_time())
                 else {
