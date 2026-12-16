@@ -71,7 +71,7 @@ impl TradeMinute {
         loop {
             let mut next = cur;
             // Tick sessions can use the provisional first millisecond before REST confirms it.
-            for (s, e) in covered_spans(Some(self), live, true) {
+            for (s, e) in covered_spans(Some(self), live) {
                 if s < next && e >= cur {
                     next = s;
                 }
@@ -92,9 +92,16 @@ impl TradeMinute {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct LiveTradeSession {
-    active_from: Option<UnixMs>,
-    last_time: Option<UnixMs>,
+enum LiveTradeSession {
+    #[default]
+    Inactive,
+    AwaitingFirstTrade {
+        since: UnixMs,
+    },
+    Streaming {
+        first: UnixMs,
+        last: UnixMs,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -299,7 +306,7 @@ impl TradeHistory {
     fn advance_live_coverage(&mut self, batch_min: UnixMs, batch_max: UnixMs) {
         const MAX_LIVE_GAP_MS: u64 = 60 * 60 * 1_000;
 
-        if let Some(last) = self.session.last_time {
+        if let LiveTradeSession::Streaming { last, .. } = self.session {
             if batch_max <= last {
                 return;
             }
@@ -314,14 +321,16 @@ impl TradeHistory {
         } else {
             batch_min
         };
-        let session = &mut self.session;
-        let first = *session.active_from.get_or_insert(start);
+        let (first, previous) = match self.session {
+            LiveTradeSession::Streaming { first, last } => (first, last),
+            _ => (start, start),
+        };
+        self.session = LiveTradeSession::Streaming {
+            first,
+            last: batch_max,
+        };
         // The stream may have joined partway through its first millisecond.
-        let mut cursor = session
-            .last_time
-            .replace(batch_max)
-            .unwrap_or(start)
-            .max(first.saturating_add(1));
+        let mut cursor = previous.max(first.saturating_add(1));
         let to = batch_max.saturating_add(1);
         while cursor < to {
             let minute = cursor.floor_to(Timeframe::M1);
@@ -334,15 +343,11 @@ impl TradeHistory {
     }
 
     fn break_live_coverage(&mut self) {
-        let session = &mut self.session;
-        let Some(last_time) = session.last_time else {
-            session.active_from = None;
+        let LiveTradeSession::Streaming { last, .. } = std::mem::take(&mut self.session) else {
             return;
         };
-        let trim_to = last_time.saturating_add(1);
+        let trim_to = last.saturating_add(1);
         let trim_from = trim_to.saturating_sub(DISCONNECT_REPAIR_OVERLAP_MS);
-        session.active_from = None;
-        session.last_time = None;
 
         let mut cursor = trim_from;
         while cursor < trim_to {
@@ -430,17 +435,11 @@ impl TradeHistory {
 fn covered_spans(
     block: Option<&TradeMinute>,
     live: Option<(UnixMs, UnixMs)>,
-    include_provisional_first: bool,
 ) -> impl Iterator<Item = (UnixMs, UnixMs)> + '_ {
     block
         .into_iter()
         .flat_map(|b| b.attempted.iter().chain(&b.live_observed).copied())
-        .chain(
-            include_provisional_first
-                .then_some(live)
-                .flatten()
-                .map(|(first, _)| (first, first.saturating_add(1))),
-        )
+        .chain(live.map(|(first, _)| (first, first.saturating_add(1))))
         .chain(live.map(|(_, last)| (last, UnixMs::new(u64::MAX))))
 }
 
@@ -526,7 +525,16 @@ impl TickerStore {
             .flatten()
     }
 
-    pub fn break_live_trade_coverage(&mut self, ticker: TickerInfo) {
+    pub(super) fn begin_live_trade_session(&mut self, ticker: TickerInfo, now: UnixMs) {
+        if let Some(entry) = self.entries.get_mut(&ticker)
+            && entry.trades.retain_history
+        {
+            entry.trades.history.break_live_coverage();
+            entry.trades.history.session = LiveTradeSession::AwaitingFirstTrade { since: now };
+        }
+    }
+
+    pub(super) fn break_live_trade_coverage(&mut self, ticker: TickerInfo) {
         if let Some(entry) = self.entries.get_mut(&ticker) {
             entry.trades.history.break_live_coverage();
         }
@@ -582,8 +590,10 @@ impl TickerStore {
     }
 
     pub(super) fn active_live_span(&self, ticker: TickerInfo) -> Option<(UnixMs, UnixMs)> {
-        let session = &self.entries.get(&ticker)?.trades.history.session;
-        Some((session.active_from?, session.last_time?))
+        match self.entries.get(&ticker)?.trades.history.session {
+            LiveTradeSession::Streaming { first, last } => Some((first, last)),
+            _ => None,
+        }
     }
 
     pub fn first_fetchable_trade_gap(
@@ -595,8 +605,13 @@ impl TickerStore {
         let Some(entry) = self.entries.get(&ticker) else {
             return (from < to).then_some((from, to));
         };
-        // The open millisecond stays covered until a later execution makes it repairable.
-        let live = self.active_live_span(ticker);
+        // Local connection time only defers backfill while quiet. It cannot prove
+        // coverage. The first trade or disconnect makes the join gap fetchable again.
+        let to = match entry.trades.history.session {
+            LiveTradeSession::AwaitingFirstTrade { since } => to.min(since),
+            LiveTradeSession::Streaming { last, .. } => to.min(last),
+            LiveTradeSession::Inactive => to,
+        };
 
         let mut cursor = from;
         let mut missing = None;
@@ -608,7 +623,7 @@ impl TickerStore {
                 let block = entry.trades.history.minutes.get(&minute);
                 let mut next_uncovered_stop = end;
                 let mut covered_stop = None;
-                for (start, stop) in covered_spans(block, live, false) {
+                for (start, stop) in covered_spans(block, None) {
                     if stop <= cursor {
                         continue;
                     }

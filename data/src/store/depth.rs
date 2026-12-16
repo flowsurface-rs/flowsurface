@@ -545,7 +545,7 @@ impl TickerStore {
         Some((stored.latest.clone(), stored.last().seq, stored.last().time))
     }
 
-    pub fn break_depth_coverage(&mut self, subscription: DepthSubscription) {
+    pub(super) fn break_depth_coverage(&mut self, subscription: DepthSubscription) {
         if let Some(stored) = self
             .entries
             .get_mut(&subscription.ticker_info)

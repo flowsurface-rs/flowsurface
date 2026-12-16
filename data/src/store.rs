@@ -13,7 +13,7 @@ pub(crate) use trades::TradeChange;
 pub use trades::{LiveTradeCursor, TradeAnchor, TradeRevision};
 
 use depth::StoredDepths;
-use exchange::TickerInfo;
+use exchange::{TickerInfo, UnixMs, adapter::StreamKind};
 pub(crate) use klines::DirectOiSeries;
 use klines::{StoredKlines, StoredOi};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -39,6 +39,20 @@ impl TickerStore {
         let entry = self.entries.entry(ticker).or_default();
         entry.last_accessed = seq;
         (entry, seq)
+    }
+
+    pub fn stream_connected(&mut self, stream: &StreamKind, now: UnixMs) {
+        if let StreamKind::Trades { ticker_info } = *stream {
+            self.begin_live_trade_session(ticker_info, now);
+        }
+    }
+
+    pub fn stream_disconnected(&mut self, stream: &StreamKind) {
+        if let StreamKind::Trades { ticker_info } = *stream {
+            self.break_live_trade_coverage(ticker_info);
+        } else if let Some(subscription) = DepthSubscription::from_stream(stream) {
+            self.break_depth_coverage(subscription);
+        }
     }
 
     pub fn set_pinned(&mut self, tickers: impl IntoIterator<Item = TickerInfo>) {

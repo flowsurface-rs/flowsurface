@@ -242,21 +242,15 @@ impl Flowsurface {
         match message {
             Message::MarketWsEvent(event) => match event {
                 exchange::Event::Connected(streams) => {
+                    let now = exchange::UnixMs::now();
                     for stream in streams.iter() {
-                        if let exchange::adapter::StreamKind::Trades { ticker_info } = *stream {
-                            self.ticker_store.break_live_trade_coverage(ticker_info);
-                        }
+                        self.ticker_store.stream_connected(stream, now);
                     }
                 }
                 exchange::Event::Disconnected(streams, reason) => {
                     log::info!("a stream disconnected from WS: {reason:?}");
                     for stream in streams.iter() {
-                        if let exchange::adapter::StreamKind::Trades { ticker_info } = *stream {
-                            self.ticker_store.break_live_trade_coverage(ticker_info);
-                        } else if let Some(s) = data::store::DepthSubscription::from_stream(stream)
-                        {
-                            self.ticker_store.break_depth_coverage(s);
-                        }
+                        self.ticker_store.stream_disconnected(stream);
                     }
                 }
                 exchange::Event::DepthReceived(stream, update_t, depth) => {
