@@ -464,6 +464,15 @@ impl Exchange {
         }
     }
 
+    pub fn earliest_open_interest_time(self, now: UnixMs, timeframe: Timeframe) -> UnixMs {
+        match self {
+            Self::BinanceLinear | Self::BinanceInverse => {
+                hub::binance::earliest_open_interest_time(now, timeframe)
+            }
+            _ => UnixMs::ZERO,
+        }
+    }
+
     pub const fn max_kline_fetch_bars(&self) -> u64 {
         match self {
             Exchange::BinanceLinear | Exchange::BinanceInverse | Exchange::BinanceSpot => 1_000,

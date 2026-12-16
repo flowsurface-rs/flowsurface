@@ -29,6 +29,12 @@ const LIMITER_BUFFER_PCT: f32 = 0.03;
 const USED_WEIGHT_HEADER: &str = "x-mbx-used-weight-1m";
 const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
+pub(in crate::adapter) fn earliest_open_interest_time(now: UnixMs, timeframe: Timeframe) -> UnixMs {
+    now.saturating_sub(THIRTY_DAYS_MS)
+        .saturating_add(timeframe.to_milliseconds() - 1)
+        .floor_to(timeframe)
+}
+
 fn exchange_from_market_type(market: MarketKind) -> Exchange {
     match market {
         MarketKind::Spot => Exchange::BinanceSpot,

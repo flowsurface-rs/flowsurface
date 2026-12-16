@@ -9,7 +9,7 @@ use crate::{
 
 use super::{
     BinanceLimiter, HttpHub, INVERSE_PERP_DOMAIN, LINEAR_PERP_DOMAIN, MarketKind, SPOT_DOMAIN,
-    THIRTY_DAYS_MS, exchange_from_market_type, raw_qty_unit_from_market_type,
+    earliest_open_interest_time, exchange_from_market_type, raw_qty_unit_from_market_type,
 };
 use crate::adapter::Venue;
 use crate::adapter::http::gather_items;
@@ -22,7 +22,7 @@ use std::{
     collections::HashMap,
     io::BufReader,
     path::PathBuf,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize, Debug, Clone)]
@@ -475,40 +475,15 @@ pub(super) async fn fetch_historical_oi(
     let mut url = format!("{base_url}{pair_str}&period={period_str}");
 
     if let Some((start, end)) = range {
-        let start = start.as_u64();
-        let end = end.as_u64();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|err| {
-                AdapterError::ParseError(format!("System clock before UNIX_EPOCH: {err}"))
-            })?
-            .as_millis() as u64;
-        let thirty_days_ago = now_ms.saturating_sub(THIRTY_DAYS_MS);
-
-        if end < thirty_days_ago {
-            let err_msg = format!(
-                "Requested end time {end} is before available data (30 days is the API limit)"
-            );
-            return Err(AdapterError::InvalidRequest(err_msg));
+        let start = start.max(earliest_open_interest_time(UnixMs::now(), period));
+        if start >= end {
+            return Ok(Vec::new());
         }
 
-        let adjusted_start = if start < thirty_days_ago {
-            log::warn!(
-                "Adjusting start time from {} to {} (30 days limit)",
-                start,
-                thirty_days_ago
-            );
-            thirty_days_ago
-        } else {
-            start
-        };
-
-        let interval_ms = period.to_milliseconds();
-        let num_intervals = ((end - adjusted_start) / interval_ms).min(500);
-
-        url.push_str(&format!(
-            "&startTime={adjusted_start}&endTime={end}&limit={num_intervals}"
-        ));
+        let start = start.as_u64();
+        let end = end.as_u64();
+        let limit = ((end - start) / period.to_milliseconds()).clamp(1, 500);
+        url.push_str(&format!("&startTime={start}&endTime={end}&limit={limit}"));
     } else {
         url.push_str("&limit=400");
     }
@@ -610,7 +585,7 @@ async fn get_hist_trades_with_client(
     ticker_info: TickerInfo,
     date: chrono::NaiveDate,
     base_path: PathBuf,
-) -> Result<Vec<Trade>, AdapterError> {
+) -> Result<Option<Vec<Trade>>, AdapterError> {
     let ticker = ticker_info.ticker;
     let (symbol, market_type) = ticker.to_full_symbol_and_type();
 
@@ -641,13 +616,11 @@ async fn get_hist_trades_with_client(
 
         log::info!("Downloading from {}", url);
 
-        let body = client
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let response = client.get(&url).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = response.error_for_status()?.bytes().await?;
 
         std::fs::write(&base_zip_path, &body).map_err(|e| {
             AdapterError::ParseError(format!("Failed to write zip file: {e}, {base_zip_path:?}"))
@@ -723,7 +696,7 @@ async fn get_hist_trades_with_client(
         }
     }
 
-    Ok(trades)
+    Ok(Some(trades))
 }
 
 const MISSING_ARCHIVE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -763,13 +736,13 @@ pub(super) async fn fetch_trades(
     }
 
     let mut trades =
-        match get_hist_trades_with_client(hub.client(), ticker_info, date, data_path).await {
-            Ok(trades) => {
+        match get_hist_trades_with_client(hub.client(), ticker_info, date, data_path).await? {
+            Some(trades) => {
                 missing_archives.remove(&(ticker_info, date));
                 trades
             }
             // Yesterday's archive may not be published yet after UTC midnight.
-            Err(AdapterError::FetchError(_)) if yesterday_fallback => {
+            None if yesterday_fallback => {
                 let now = Instant::now();
                 missing_archives.retain(|_, recorded| {
                     now.saturating_duration_since(*recorded) < MISSING_ARCHIVE_TTL
@@ -777,7 +750,12 @@ pub(super) async fn fetch_trades(
                 missing_archives.insert((ticker_info, date), now);
                 return fetch_intraday_trades(hub, ticker_info, from, to.min(day_end)).await;
             }
-            Err(error) => return Err(error),
+            None => {
+                return Err(AdapterError::http_status_failed(
+                    reqwest::StatusCode::NOT_FOUND,
+                    format!("Binance trade archive missing for {ticker_info:?} on {date}"),
+                ));
+            }
         };
     if trades
         .iter()

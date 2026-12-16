@@ -708,6 +708,11 @@ impl FetchCoordinator {
             return;
         }
 
+        let from = from.max(
+            ticker
+                .exchange()
+                .earliest_open_interest_time(now, timeframe),
+        );
         let missing = store.missing_oi_ranges(ticker, timeframe, from, to);
 
         let key = FetchKey::OpenInterest { ticker, timeframe };
