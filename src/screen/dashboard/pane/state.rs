@@ -11,10 +11,7 @@ use super::content::{
 };
 
 use crate::{
-    connector::{
-        fetcher::{self, FetchDemand, FetchKey},
-        stream::ResolvedStream,
-    },
+    connector::fetcher::{self, FetchDemand, FetchKey},
     modal::{
         self, ModifierKind,
         pane::{
@@ -40,7 +37,7 @@ use data::{
     PaneSettingsSnapshot, PaneSettingsTransfer, UserTimezone,
     chart::{Basis, kline::ChartSettings},
     layout::pane::{ContentKind, LinkGroup, PaneSetup, Settings, VisualConfig},
-    stream::PersistStreamKind,
+    stream::{PersistStreamKind, ResolvedStream},
 };
 use exchange::{
     StreamPairKind, TickMultiplier, TickerInfo,
