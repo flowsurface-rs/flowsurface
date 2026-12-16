@@ -558,6 +558,10 @@ impl TickerStore {
             .unwrap_or_default()
     }
 
+    pub fn has_live_trade_coverage(&self, ticker: TickerInfo) -> bool {
+        self.active_live_span(ticker).is_some()
+    }
+
     pub(super) fn active_live_span(&self, ticker: TickerInfo) -> Option<(UnixMs, UnixMs)> {
         let session = &self.entries.get(&ticker)?.trades.history.session;
         Some((session.active_from?, session.last_time?))

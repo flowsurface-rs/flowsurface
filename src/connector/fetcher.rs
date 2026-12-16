@@ -239,6 +239,7 @@ pub struct FetchCoordinator {
 
 impl FetchCoordinator {
     const RETRY_AFTER_MS: u64 = 30_000;
+    const TRADE_SETTLE_MS: u64 = 5_000;
     const KLINE_SETTLE_MS: u64 = 5_000;
 
     pub fn dispatch(
@@ -776,7 +777,13 @@ impl FetchCoordinator {
         now: UnixMs,
         tasks: &mut Vec<Task<FetchEvent>>,
     ) {
-        let to = to.min(now);
+        let ceiling = if store.has_live_trade_coverage(ticker) {
+            now
+        } else {
+            now.saturating_sub(Self::TRADE_SETTLE_MS)
+                .floor_to(Timeframe::M1)
+        };
+        let to = to.min(ceiling);
         if from >= to {
             return;
         }
