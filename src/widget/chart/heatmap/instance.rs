@@ -4,8 +4,7 @@ use crate::widget::chart::heatmap::scene::pipeline::rectangle::RectInstance;
 use crate::widget::chart::heatmap::scene::pipeline::{DrawItem, DrawLayer, DrawOp};
 use crate::widget::chart::heatmap::view::ViewWindow;
 
-use data::aggr::time::TimeSeries;
-use data::chart::heatmap::{Config, HeatmapDataPoint, ProfileKind};
+use data::chart::heatmap::{Config, HeatmapTrades, ProfileKind};
 use exchange::SizeUnit;
 use exchange::UnixMs;
 use exchange::adapter::MarketKind;
@@ -100,7 +99,7 @@ impl InstanceBuilder {
     pub fn build_instances(
         &mut self,
         w: &ViewWindow,
-        trades: &TimeSeries<HeatmapDataPoint>,
+        trades: &HeatmapTrades,
         latest_depth: impl IntoIterator<Item = (Price, Qty, bool)>,
         base_price: Price,
         step: PriceStep,
@@ -178,7 +177,7 @@ impl InstanceBuilder {
     fn build_volume_profile_rects(
         &mut self,
         w: &ViewWindow,
-        trades: &TimeSeries<HeatmapDataPoint>,
+        trades: &HeatmapTrades,
         base_price: Price,
         step: PriceStep,
         y_anchor: Option<Price>,
@@ -307,7 +306,7 @@ impl InstanceBuilder {
     fn build_circles(
         &self,
         w: &ViewWindow,
-        trades: &TimeSeries<HeatmapDataPoint>,
+        trades: &HeatmapTrades,
         base_price: Price,
         step: PriceStep,
         y_anchor: Option<Price>,
@@ -447,7 +446,7 @@ impl InstanceBuilder {
     fn build_volume_strip_rects(
         &mut self,
         w: &ViewWindow,
-        trades: &TimeSeries<HeatmapDataPoint>,
+        trades: &HeatmapTrades,
         ref_bucket: i64,
         palette: &HeatmapPalette,
         rects: &mut Vec<RectInstance>,

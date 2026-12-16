@@ -1,4 +1,3 @@
-pub mod aggr;
 pub mod audio;
 pub mod chart;
 pub mod config;
@@ -6,6 +5,7 @@ pub mod layout;
 pub mod log;
 pub mod metadata;
 pub mod panel;
+pub mod store;
 pub mod stream;
 pub mod tickers_table;
 pub mod util;
@@ -32,6 +32,7 @@ use ::log::{error, info, warn};
 pub use ::serde;
 pub use layout::{Dashboard, Layout, Pane};
 pub use metadata::{MarketMetadata, MetadataSource};
+pub use store::TickerStore;
 
 use crate::layout::pane::VisualConfig;
 

@@ -1,4 +1,4 @@
-use exchange::adapter::{AdapterError, FetchError, MarketKind};
+use exchange::adapter::{AdapterError, FetchError, MarketKind, TradePage};
 use exchange::unit::price::Price;
 use exchange::unit::qty::{QtyNormalization, RawQtyUnit, SizeUnit, volume_size_unit};
 use exchange::{TickerInfo, Trade, UnixMs};
@@ -163,7 +163,7 @@ impl ServerClient {
         from: UnixMs,
         to: UnixMs,
         limit: usize,
-    ) -> Result<ParsedArrowBatch, AdapterError> {
+    ) -> Result<TradePage, AdapterError> {
         let (venue, market) = {
             let exchange = ticker_info.exchange();
 
@@ -193,7 +193,7 @@ impl ServerClient {
                 ("symbol", symbol.as_str()),
             ])
             .query(&[("from", from.as_u64().to_string())])
-            .query(&[("to", to.as_u64().to_string())])
+            .query(&[("to", to.saturating_sub(1).as_u64().to_string())])
             .query(&[("limit", limit.to_string())]);
 
         if let Some(token) = self.auth_token() {
@@ -235,7 +235,27 @@ impl ServerClient {
             AdapterError::ParseError(format!("server (arrow): {e}"))
         })?;
 
-        parse_arrow_trades(bytes, &ticker_info, from, to)
+        let mut trades = parse_arrow_trades(bytes, &ticker_info)?;
+        if !trades.is_sorted_by_key(|trade| trade.time)
+            || trades
+                .iter()
+                .any(|trade| trade.time < from || trade.time >= to)
+        {
+            return Err(AdapterError::ParseError(
+                "Arrow trades must be ordered and within the requested interval".into(),
+            ));
+        }
+
+        // The reference server can silently cap exports as low as 50,000 rows.
+        let mut next_from = to;
+        if trades.len() >= limit.min(50_000)
+            && let Some(last) = trades.last()
+        {
+            next_from = last.time;
+            trades.truncate(trades.partition_point(|trade| trade.time < next_from));
+        }
+
+        Ok(TradePage { trades, next_from })
     }
 }
 
@@ -293,24 +313,7 @@ fn validate_arrow_schema(schema: &arrow_schema::Schema) -> Result<TradeColumns, 
     Ok(cols)
 }
 
-/// Result of parsing an Arrow IPC trade stream.
-///
-/// Separates displayable trades from stream-level metadata so the
-/// paging loop can distinguish "server returned rows but all were
-/// null-filtered" from "server genuinely had no data for this range."
-#[derive(Debug)]
-pub struct ParsedArrowBatch {
-    /// Valid, non-null trades ready for display.
-    pub trades: Vec<Trade>,
-    /// Total rows received across all batches in the stream.
-    pub raw_row_count: usize,
-    /// Latest non-null `ts` seen across *all* rows (including rows
-    /// filtered out due to nulls in other columns).  Used for cursor
-    /// advancement in the paging loop.
-    pub last_ts: Option<UnixMs>,
-}
-
-/// Parse raw Arrow IPC stream bytes into a [`ParsedArrowBatch`].
+/// Parse raw Arrow IPC trades.
 ///
 /// Expects the Arrow IPC streaming format. The four required columns
 /// (`ts`, `price`, `qty`, `is_sell`) are looked up by name. Column order
@@ -318,9 +321,7 @@ pub struct ParsedArrowBatch {
 fn parse_arrow_trades(
     data: bytes::Bytes,
     ticker_info: &TickerInfo,
-    from: UnixMs,
-    to: UnixMs,
-) -> Result<ParsedArrowBatch, AdapterError> {
+) -> Result<Vec<Trade>, AdapterError> {
     let reader = StreamReader::try_new(std::io::Cursor::new(data), None)
         .map_err(|e| AdapterError::ParseError(format!("arrow stream open: {e}")))?;
 
@@ -338,15 +339,10 @@ fn parse_arrow_trades(
         QtyNormalization::with_raw_qty_unit(size_in_quote_ccy, *ticker_info, raw_qty_unit);
 
     let mut trades = Vec::new();
-    let mut raw_row_count: usize = 0;
-    let mut last_ts: Option<UnixMs> = None;
-    let mut skipped_total: u64 = 0;
 
     for result in reader {
         let batch: RecordBatch =
             result.map_err(|e| AdapterError::ParseError(format!("arrow batch: {e}")))?;
-
-        raw_row_count += batch.num_rows();
 
         let ts_col = batch
             .column(cols.ts)
@@ -377,75 +373,34 @@ fn parse_arrow_trades(
                 AdapterError::ParseError(format!("column '{ARROW_IS_SELL_COL}' is not Boolean"))
             })?;
 
-        let has_nulls = ts_col.null_count() > 0
+        if ts_col.null_count() > 0
             || price_col.null_count() > 0
             || qty_col.null_count() > 0
-            || is_sell_col.null_count() > 0;
+            || is_sell_col.null_count() > 0
+        {
+            return Err(AdapterError::ParseError(
+                "Arrow trade row has null fields".into(),
+            ));
+        }
 
-        if has_nulls {
-            let mut skipped_in_batch: u64 = 0;
-
-            for i in 0..batch.num_rows() {
-                // Track the latest non-null ts across *all* rows for
-                // cursor advancement, even if the row is filtered out.
-                if !ts_col.is_null(i) {
-                    let ts = ts_col.value(i).max(0) as u64;
-                    let candidate = UnixMs::new(ts);
-                    last_ts = Some(last_ts.map_or(candidate, |prev| prev.max(candidate)));
-                }
-
-                if ts_col.is_null(i)
-                    || price_col.is_null(i)
-                    || qty_col.is_null(i)
-                    || is_sell_col.is_null(i)
-                {
-                    skipped_in_batch += 1;
-                    continue;
-                }
-                let ts = ts_col.value(i).max(0) as u64;
-                trades.push(Trade {
-                    time: UnixMs::new(ts),
-                    is_sell: is_sell_col.value(i),
-                    price: Price::from_f64(price_col.value(i)),
-                    qty: qty_norm.normalize_qty(qty_col.value(i), price_col.value(i)),
-                });
+        for i in 0..batch.num_rows() {
+            let ts = u64::try_from(ts_col.value(i))
+                .map_err(|_| AdapterError::ParseError("Negative Arrow trade timestamp".into()))?;
+            let price = price_col.value(i);
+            let qty = qty_col.value(i);
+            if !price.is_finite() || !qty.is_finite() {
+                return Err(AdapterError::ParseError(
+                    "Invalid Arrow trade price or quantity".into(),
+                ));
             }
-
-            skipped_total += skipped_in_batch;
-        } else {
-            for i in 0..batch.num_rows() {
-                let ts = ts_col.value(i).max(0) as u64;
-                trades.push(Trade {
-                    time: UnixMs::new(ts),
-                    is_sell: is_sell_col.value(i),
-                    price: Price::from_f64(price_col.value(i)),
-                    qty: qty_norm.normalize_qty(qty_col.value(i), price_col.value(i)),
-                });
-            }
+            trades.push(Trade {
+                time: UnixMs::new(ts),
+                is_sell: is_sell_col.value(i),
+                price: Price::from_f64(price),
+                qty: qty_norm.normalize_qty(qty, price),
+            });
         }
     }
 
-    last_ts = last_ts.max(trades.last().map(|trade| trade.time));
-
-    if skipped_total > 0 {
-        log::warn!(
-            "Arrow stream for {} ({}): skipped {skipped_total} of {raw_row_count} row(s) with nulls in required fields",
-            ticker_info.ticker,
-            ticker_info.exchange(),
-        );
-    }
-
-    if trades.is_empty() {
-        log::info!(
-            "Arrow stream contained no valid trades for {} ({}) in range [{from}, {to}) (raw rows: {raw_row_count})",
-            ticker_info.ticker,
-            ticker_info.exchange(),
-        );
-    }
-
-    Ok(ParsedArrowBatch {
-        trades,
-        raw_row_count,
-        last_ts,
-    })
+    Ok(trades)
 }

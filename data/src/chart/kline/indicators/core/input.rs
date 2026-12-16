@@ -1,11 +1,7 @@
 use exchange::UnixMs;
 use std::collections::BTreeMap;
 
-/// Provider-timestamped, finite Open Interest values owned by `KlineSeries`.
-///
-/// The concrete model deliberately has no provider or field identity. Open
-/// Interest is the only fetch-backed input in the Kline indicator runtime, so
-/// a sorted map is enough to support viewport merging and as-of bar lookup.
+/// Provider-timestamped, finite Open Interest values for range fetches and as-of lookup.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OpenInterestSeries {
     pub values: BTreeMap<UnixMs, f64>,

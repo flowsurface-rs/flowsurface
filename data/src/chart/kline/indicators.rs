@@ -23,7 +23,6 @@ use std::sync::Arc;
 pub use core::input::{IndicatorInputRequirement, IndicatorInputSource, OpenInterestSeries};
 pub use core::output::{IndicatorOutputRef, OutputChannelSpec, OutputValue, OutputValueType};
 pub use core::runtime::IndicatorHost;
-
 pub use loader::{
     IndicatorCatalogPaths, initialize_indicator_catalog, initialize_indicator_catalog_with_paths,
     remove_indicator_source, write_indicator_source,

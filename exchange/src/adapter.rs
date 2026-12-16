@@ -464,6 +464,15 @@ impl Exchange {
         }
     }
 
+    pub fn earliest_open_interest_time(self, now: UnixMs, timeframe: Timeframe) -> UnixMs {
+        match self {
+            Self::BinanceLinear | Self::BinanceInverse => {
+                hub::binance::earliest_open_interest_time(now, timeframe)
+            }
+            _ => UnixMs::ZERO,
+        }
+    }
+
     pub const fn max_kline_fetch_bars(&self) -> u64 {
         match self {
             Exchange::BinanceLinear | Exchange::BinanceInverse | Exchange::BinanceSpot => 1_000,
@@ -571,6 +580,13 @@ impl<I> StreamConfig<I> {
             push_freq,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct TradePage {
+    pub trades: Vec<Trade>,
+    /// Exclusive end of the interval confirmed by this page.
+    pub next_from: UnixMs,
 }
 
 #[derive(Debug, Clone)]

@@ -1,12 +1,19 @@
 use crate::{
-    Event, OpenInterest, PushFrequency, Ticker, TickerInfo, Timeframe, Trade, UnixMs,
-    adapter::{Exchange, KlinePage, MarketKind, StreamTicksize, limiter::DynamicRateLimiterConfig},
+    Event, OpenInterest, PushFrequency, Ticker, TickerInfo, Timeframe, UnixMs,
+    adapter::{
+        Exchange, KlinePage, MarketKind, StreamTicksize, TradePage,
+        limiter::DynamicRateLimiterConfig,
+    },
     depth::DepthPayload,
     unit::{ContractSize, qty::RawQtyUnit},
 };
 
 use super::{AdapterError, HttpHub, RequestPort};
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 pub mod fetch;
 pub mod stream;
@@ -21,6 +28,12 @@ const REFILL_RATE: Duration = Duration::from_secs(60);
 const LIMITER_BUFFER_PCT: f32 = 0.03;
 const USED_WEIGHT_HEADER: &str = "x-mbx-used-weight-1m";
 const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+pub(in crate::adapter) fn earliest_open_interest_time(now: UnixMs, timeframe: Timeframe) -> UnixMs {
+    now.saturating_sub(THIRTY_DAYS_MS)
+        .saturating_add(timeframe.to_milliseconds() - 1)
+        .floor_to(timeframe)
+}
 
 fn exchange_from_market_type(market: MarketKind) -> Exchange {
     match market {
@@ -185,12 +198,14 @@ impl BinanceHandle {
         &self,
         ticker: TickerInfo,
         from_time: UnixMs,
+        to: UnixMs,
         data_path: Option<PathBuf>,
-    ) -> Result<Vec<Trade>, AdapterError> {
+    ) -> Result<TradePage, AdapterError> {
         self.request_port
             .request(move |reply| BinanceCommand::Trades {
                 ticker,
                 from_time,
+                to,
                 data_path,
                 reply,
             })
@@ -234,6 +249,7 @@ struct Worker {
     spot_hub: HttpHub<BinanceLimiter>,
     linear_hub: HttpHub<BinanceLimiter>,
     inverse_hub: HttpHub<BinanceLimiter>,
+    missing_trade_archives: HashMap<(TickerInfo, chrono::NaiveDate), Instant>,
 }
 
 impl Worker {
@@ -257,6 +273,7 @@ impl Worker {
             spot_hub,
             linear_hub,
             inverse_hub,
+            missing_trade_archives: HashMap::new(),
         })
     }
 
@@ -346,17 +363,18 @@ impl super::FetchCommandHandler<BinanceMarketScope> for Worker {
         &mut self,
         ticker_info: TickerInfo,
         from_time: UnixMs,
+        to: UnixMs,
         data_path: Option<PathBuf>,
-    ) -> futures::future::BoxFuture<'_, Result<Vec<Trade>, AdapterError>> {
+    ) -> futures::future::BoxFuture<'_, Result<TradePage, AdapterError>> {
         let market = ticker_info.market_type();
+        let hub = match market {
+            MarketKind::Spot => &mut self.spot_hub,
+            MarketKind::LinearPerps => &mut self.linear_hub,
+            MarketKind::InversePerps => &mut self.inverse_hub,
+        };
+        let missing_archives = &mut self.missing_trade_archives;
         Box::pin(async move {
-            fetch::fetch_trades(
-                self.hub_for_market(market),
-                ticker_info,
-                from_time,
-                data_path,
-            )
-            .await
+            fetch::fetch_trades(hub, ticker_info, from_time, to, data_path, missing_archives).await
         })
     }
 }

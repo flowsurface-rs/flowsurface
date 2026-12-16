@@ -2,7 +2,9 @@ use crate::screen::dashboard::pane::{BackgroundJob, Completed};
 
 use super::layout::IndicatorRebuildPlan;
 use data::chart::Basis;
-use data::chart::kline::{IndicatorHost, IndicatorInstanceId, IndicatorInstanceStore, KlineData};
+use data::chart::kline::{
+    IndicatorCapture, IndicatorHost, IndicatorInstanceId, IndicatorInstanceStore, KlineData,
+};
 use exchange::TickerInfo;
 use indicator_engine::IndicatorFrame;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use std::sync::Arc;
 pub(super) struct RebuildSnapshot {
     pub(super) plan: IndicatorRebuildPlan,
     pub(super) active_ids: Vec<IndicatorInstanceId>,
-    pub(super) frames: Arc<[IndicatorFrame]>,
+    pub(super) capture: IndicatorCapture,
     pub(super) instances: Arc<IndicatorInstanceStore>,
     pub(super) basis: Option<Basis>,
     pub(super) base_ticker: TickerInfo,
@@ -39,10 +41,6 @@ impl RebuildSnapshot {
                 }
             })
     }
-
-    pub(super) fn accepts_prefix(&self, frames: &[IndicatorFrame]) -> bool {
-        frames.starts_with(&self.frames)
-    }
 }
 
 struct RebuildWork {
@@ -59,7 +57,7 @@ impl RebuildWork {
             host,
             start,
             ids: snapshot.plan.replay_ids.clone(),
-            frames: Arc::clone(&snapshot.frames),
+            frames: Arc::clone(&snapshot.capture.committed),
             instances: Arc::clone(&snapshot.instances),
         }
     }
@@ -77,8 +75,14 @@ impl RebuildCoordinator {
         self.job.pending_job()
     }
 
-    pub(super) fn snapshot_mut(&mut self) -> Option<&mut RebuildSnapshot> {
-        self.job.snapshot_mut()
+    pub(super) fn snapshot(&self) -> Option<&RebuildSnapshot> {
+        self.job.snapshot()
+    }
+
+    /// Snapshot of a finished worker whose output stays queued until
+    /// `poll` consumes it. `None` while the worker has not sent a result.
+    pub(super) fn completed_snapshot(&mut self, job_id: u64) -> Option<&RebuildSnapshot> {
+        self.job.completed_snapshot(job_id)
     }
 
     pub(super) fn in_flight_ids(&self) -> &[IndicatorInstanceId] {
@@ -99,11 +103,11 @@ impl RebuildCoordinator {
     pub(super) fn prepare_catchup(
         &mut self,
         completed: CompletedRebuild,
-        frames: Arc<[IndicatorFrame]>,
+        capture: IndicatorCapture,
     ) {
-        let start = completed.snapshot.frames.len();
+        let start = completed.snapshot.capture.committed.len();
         let mut snapshot = completed.snapshot;
-        snapshot.frames = frames;
+        snapshot.capture = capture;
         let work = RebuildWork::new(&snapshot, Some(Box::new(completed.output)), start);
         self.job
             .prepare_continuation(completed.job_id, snapshot, work);

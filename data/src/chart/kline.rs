@@ -1,4 +1,3 @@
-pub mod bar;
 pub mod chart_data;
 pub mod composition;
 pub mod drawing;
@@ -8,6 +7,7 @@ pub mod indicators;
 pub mod poc;
 pub mod series;
 pub mod studies;
+mod tick_aggr;
 pub mod viewport;
 
 use self::footprint::{ClusterKind, ClusterScaling};
@@ -17,7 +17,7 @@ use crate::config::theme::ThemeColor;
 use crate::config::theme::ThemeColorRole;
 use crate::config::theme::ThemeColorShade;
 
-pub use chart_data::{HistoricalInputUpdate, KlineData, LiveIndicatorUpdate};
+pub use chart_data::{ChartChanges, DataRequirements, IndicatorCapture, KlineData};
 use composition::{
     LayerSource as DomainLayerSource, LayerSpec, PanelSpec,
     PanelValuePrecision as DomainPanelValuePrecision,
@@ -37,7 +37,7 @@ pub use indicators::{
     declared_input_requirements, indicator_definition, table_columns, unsupported_reason,
 };
 pub use indicators::{IndicatorConfig, IndicatorId};
-pub use series::{KlineIndexChange, KlineSeriesPoint, KlineSeriesPoints, KlineUpdate, SeriesColor};
+pub use series::{KlineSeriesPoint, KlineSeriesPoints, SeriesColor};
 pub use studies::tpo::{
     TPO_TRADE_COVERAGE_TIMEFRAME, TpoAnchor, TpoBoundaryEdits, TpoCalculationError, TpoProfile,
     TpoProfileSettings, TpoProfileStatus, TpoRow, TradeTpoCache,
@@ -287,25 +287,6 @@ impl<'de> Deserialize<'de> for IndicatorInstanceId {
         D: Deserializer<'de>,
     {
         u64::deserialize(deserializer).map(Self::new)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndicatorUpdateScope {
-    Full,
-    From(usize),
-}
-
-impl IndicatorUpdateScope {
-    pub fn is_full(self) -> bool {
-        matches!(self, Self::Full)
-    }
-
-    pub fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Full, _) | (_, Self::Full) => Self::Full,
-            (Self::From(first), Self::From(second)) => Self::From(first.min(second)),
-        }
     }
 }
 

@@ -2,10 +2,10 @@ use crate::widget::chart::heatmap::scene::{
     camera::Camera,
     cell::{Cell, MIN_ROW_PX},
 };
-use data::chart::heatmap::HistoricalDepth;
-use exchange::UnixMs;
+use data::store::{DepthHistoryView, DepthProjection};
 use exchange::adapter::MarketKind;
 use exchange::unit::{Price, PriceStep};
+use exchange::{UnixMs, depth::Depth, unit::Qty};
 
 #[derive(Clone, Copy)]
 pub struct TimeView<'a> {
@@ -35,7 +35,7 @@ impl TimeView<'_> {
     }
 }
 
-use iced::time::Instant;
+use iced::time::{Duration, Instant};
 
 /// Throttle depth denom recompute while interacting (keeps zoom smooth)
 const NORM_RECOMPUTE_THROTTLE_MS: u64 = 100;
@@ -211,14 +211,17 @@ impl Anchor {
     /// immediately align Live timing to the current bucket/phase.
     pub fn tick_live_and_auto_follow(
         &mut self,
-        exchange_now_ms: u64,
+        frame_time: Duration,
         aggr_time: u64,
         x0_visible: bool,
         current_base_price: Option<Price>,
+        clock_jumped: bool,
     ) -> FollowStateChange {
+        if clock_jumped {
+            self.snap_live_timing(frame_time, aggr_time);
+        }
         let (bucketed_time, render_latest_time, phase_bucket) =
-            self.live_timing(exchange_now_ms, aggr_time);
-
+            self.live_timing(frame_time, aggr_time);
         self.update_live_timing(bucketed_time, phase_bucket);
 
         let changed = self.update_auto_follow(
@@ -239,10 +242,22 @@ impl Anchor {
         };
 
         if state_change == FollowStateChange::ResumedToLive {
-            self.update_live_timing(bucketed_time, phase_bucket);
+            self.snap_live_timing(frame_time, aggr_time);
         }
 
         state_change
+    }
+
+    pub fn snap_live_timing(&mut self, frame_time: Duration, aggr_time: u64) {
+        let aggr_time = aggr_time.max(1);
+        let millis = frame_time.as_millis() as u64;
+        if !self.is_paused() {
+            *self = Anchor::Live {
+                scroll_ref_bucket: (millis / aggr_time) as i64,
+                render_latest_time: round_time_to_bucket(millis, aggr_time),
+                x_phase_bucket: (millis % aggr_time) as f32 / aggr_time as f32,
+            };
+        }
     }
 
     /// Explicitly resume from paused state (used by pause/resume button).
@@ -285,15 +300,15 @@ impl Anchor {
         (scroll_ref_bucket, origin_x)
     }
 
-    /// Computes "live" render timing from an exchange clock
+    /// Computes "live" render timing from the frame timestamp
     ///
     /// Returns:
     /// - `bucketed`: exchange_now rounded down to bucket start
     /// - `live_render_latest_time`: monotonic render latest time while live (paused stays frozen)
     /// - `live_phase_bucket`: fractional phase within the current bucket [0, 1)
-    fn live_timing(&self, exchange_now_ms: u64, aggr_time: u64) -> (u64, u64, f32) {
+    fn live_timing(&self, frame_time: Duration, aggr_time: u64) -> (u64, u64, f32) {
         let aggr_time = aggr_time.max(1);
-        let bucketed = round_time_to_bucket(exchange_now_ms, aggr_time);
+        let bucketed = round_time_to_bucket(frame_time.as_millis() as u64, aggr_time);
 
         let live_render_latest_time = match &self {
             Anchor::Live {
@@ -304,8 +319,9 @@ impl Anchor {
             } => render_latest_time,
         };
 
-        let live_phase_ms = exchange_now_ms.saturating_sub(*live_render_latest_time);
-        let live_phase_bucket = (live_phase_ms as f32 / aggr_time as f32).clamp(0.0, 0.999_999);
+        let phase = frame_time.saturating_sub(Duration::from_millis(*live_render_latest_time));
+        let live_phase_bucket =
+            (phase.as_secs_f32() * 1000.0 / aggr_time as f32).clamp(0.0, 0.999_999);
 
         (bucketed, *live_render_latest_time, live_phase_bucket)
     }
@@ -436,56 +452,33 @@ impl RebuildPolicy {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum ExchangeClock {
-    Uninit,
-    Anchored {
-        anchor_exchange_ms: u64,
-        anchor_instant: Instant,
-        monotonic_estimate_ms: u64,
-    },
+pub struct FrameClock {
+    origin: Instant,
+    origin_time: Duration,
 }
 
-impl ExchangeClock {
-    pub fn anchor_with_update(self, depth_update_t: u64) -> Self {
-        let now = Instant::now();
-
-        let predicted = match self {
-            ExchangeClock::Anchored {
-                anchor_exchange_ms,
-                anchor_instant,
-                monotonic_estimate_ms,
-            } => {
-                let elapsed_ms = now.saturating_duration_since(anchor_instant).as_millis() as u64;
-                let p = anchor_exchange_ms.saturating_add(elapsed_ms);
-                p.max(monotonic_estimate_ms)
-            }
-            ExchangeClock::Uninit => 0,
-        };
-
-        let monotonic = depth_update_t.max(predicted);
-
-        ExchangeClock::Anchored {
-            anchor_exchange_ms: monotonic,
-            anchor_instant: now,
-            monotonic_estimate_ms: monotonic,
+impl FrameClock {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            origin_time: Duration::from_millis(UnixMs::now().as_u64()),
         }
     }
 
-    pub fn estimate_now_ms(self, now: Instant) -> Option<u64> {
-        match self {
-            ExchangeClock::Uninit => None,
-            ExchangeClock::Anchored {
-                anchor_exchange_ms,
-                anchor_instant,
-                monotonic_estimate_ms,
-            } => {
-                let elapsed_ms = now.saturating_duration_since(anchor_instant).as_millis() as u64;
-                Some(
-                    anchor_exchange_ms
-                        .saturating_add(elapsed_ms)
-                        .max(monotonic_estimate_ms),
-                )
-            }
+    pub fn time_at(&mut self, frame: Instant) -> (Duration, bool) {
+        let estimated = self.origin_time + frame.saturating_duration_since(self.origin);
+        let now = Instant::now();
+        let wall = Duration::from_millis(UnixMs::now().as_u64());
+        let estimated_now = self.origin_time + now.saturating_duration_since(self.origin);
+        if estimated_now.abs_diff(wall) > Duration::from_secs(2) {
+            self.origin = now;
+            self.origin_time = wall;
+            (
+                wall.saturating_sub(now.saturating_duration_since(frame)),
+                true,
+            )
+        } else {
+            (estimated, false)
         }
     }
 }
@@ -792,9 +785,189 @@ struct NormKey {
     order_filter_bits: u32,
 }
 
+pub fn passes_filter(market: MarketKind, quote: bool, filter: f32, price: Price, qty: Qty) -> bool {
+    filter <= 0. || market.qty_in_quote_value(qty, price, quote) as f32 > filter
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormRange {
+    low: Price,
+    high: Price,
+    market: MarketKind,
+    quote: bool,
+    filter: f32,
+    step: PriceStep,
+    interval: exchange::Timeframe,
+}
+
+impl NormRange {
+    pub fn new(w: &ViewWindow, p: DepthProjection, market: MarketKind, filter: f32) -> Self {
+        Self {
+            low: w.lowest,
+            high: w.highest,
+            market,
+            quote: exchange::unit::qty::volume_size_unit() == exchange::SizeUnit::Quote,
+            filter: filter.max(0.),
+            step: p.step,
+            interval: p.interval,
+        }
+    }
+
+    fn peak(self, book: &Depth) -> Qty {
+        let mut max = Qty::ZERO;
+        for side in [&book.bids, &book.asks] {
+            for (&price, &qty) in side.range(self.low..=self.high) {
+                if qty > max && passes_filter(self.market, self.quote, self.filter, price, qty) {
+                    max = qty;
+                }
+            }
+        }
+        max
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Peaks {
+    range: Option<NormRange>,
+    coverage: Option<(UnixMs, UnixMs)>,
+    // Bucket start -> final observation time and exact filtered quantity.
+    values: std::collections::BTreeMap<UnixMs, (UnixMs, Qty)>,
+}
+
+impl Peaks {
+    pub fn reset(&mut self, r: NormRange, p: DepthProjection) {
+        self.range = Some(r);
+        self.coverage = Some((p.start, p.end));
+        self.values.clear();
+    }
+
+    pub fn record(&mut self, time: UnixMs, book: &Depth) {
+        if let Some(r) = self.range {
+            self.values
+                .insert(time.floor_to(r.interval), (time, r.peak(book)));
+        }
+    }
+
+    pub fn follows(&self, previous: Option<UnixMs>) -> bool {
+        self.coverage.is_some_and(|(_, end)| Some(end) == previous)
+    }
+
+    pub fn append(&mut self, time: UnixMs, levels: &[(Price, Qty, bool)]) {
+        let (Some(r), Some((_, end))) = (self.range, self.coverage.as_mut()) else {
+            return;
+        };
+        let mut peak = Qty::ZERO;
+        for &(price, qty, _) in levels {
+            if price >= r.low
+                && price <= r.high
+                && qty > peak
+                && passes_filter(r.market, r.quote, r.filter, price, qty)
+            {
+                peak = qty;
+            }
+        }
+        self.values.insert(time.floor_to(r.interval), (time, peak));
+        *end = time;
+    }
+
+    pub fn trim(&mut self, oldest: UnixMs) {
+        let (Some(r), Some((start, end))) = (self.range, self.coverage.as_mut()) else {
+            return;
+        };
+        while self
+            .values
+            .first_key_value()
+            .is_some_and(|(_, (t, _))| *t < oldest)
+        {
+            self.values.pop_first();
+        }
+        *start = (*start).max(oldest.floor_to(r.interval));
+        if *start > *end {
+            self.coverage = None;
+        }
+    }
+
+    fn fill(&mut self, hist: DepthHistoryView<'_>, p: DepthProjection, r: NormRange) {
+        hist.project_prices(p, r.low, r.high, |u, d| self.record(u.time, d));
+    }
+
+    fn query(&mut self, hist: DepthHistoryView<'_>, mut p: DepthProjection, r: NormRange) -> f32 {
+        p.start = p.start.max(hist.oldest_time().floor_to(p.interval));
+        if p.start > p.end {
+            return 1.;
+        }
+        if let Some((start, end)) = self
+            .coverage
+            .filter(|&(a, b)| self.range == Some(r) && a <= p.end && b >= p.start)
+        {
+            if p.start < start {
+                self.fill(
+                    hist,
+                    DepthProjection {
+                        end: start.saturating_sub(1),
+                        ..p
+                    },
+                    r,
+                );
+            }
+            if p.end > end {
+                self.fill(
+                    hist,
+                    DepthProjection {
+                        start: end.saturating_add(1),
+                        ..p
+                    },
+                    r,
+                );
+            }
+            self.coverage = Some((start.min(p.start), end.max(p.end)));
+        } else {
+            self.reset(r, p);
+            self.fill(hist, p, r);
+        }
+        // A historical viewport can end before the cached final update of its last bucket.
+        let last = p.end.floor_to(p.interval);
+        if self
+            .values
+            .get(&last)
+            .is_some_and(|(time, _)| *time > p.end)
+        {
+            let mut peak = Qty::ZERO;
+            hist.project_prices(
+                DepthProjection { start: last, ..p },
+                r.low,
+                r.high,
+                |_, book| peak = r.peak(book),
+            );
+            let prior = self
+                .values
+                .range(p.start..last)
+                .map(|(_, (_, q))| *q)
+                .max()
+                .unwrap_or_default();
+            return peak.max(prior).to_scale_or_one() as f32;
+        }
+        self.max(p)
+    }
+
+    fn max(&self, p: DepthProjection) -> f32 {
+        if p.start > p.end {
+            return 1.;
+        }
+        self.values
+            .range(p.start..=p.end)
+            .map(|(_, (_, q))| *q)
+            .max()
+            .unwrap_or_default()
+            .to_scale_or_one() as f32
+    }
+}
+
 #[derive(Debug)]
 /// Cache for depth normalization denom (max qty) to avoid per-frame scans.
 pub struct DepthNormCache {
+    pub peaks: Peaks,
+    computed_range: Option<NormRange>,
     key: Option<NormKey>,
     value: f32,
     generation: u64,
@@ -804,6 +977,8 @@ pub struct DepthNormCache {
 impl DepthNormCache {
     pub fn new() -> Self {
         Self {
+            peaks: Peaks::default(),
+            computed_range: None,
             key: None,
             value: 1.0,
             generation: 0,
@@ -842,7 +1017,8 @@ impl DepthNormCache {
 
     pub fn compute_throttled(
         &mut self,
-        hist: &HistoricalDepth,
+        hist: DepthHistoryView<'_>,
+        projection: DepthProjection,
         w: &ViewWindow,
         latest_incl: u64,
         step: PriceStep,
@@ -853,6 +1029,16 @@ impl DepthNormCache {
         is_interacting: bool,
     ) -> f32 {
         let key = self.make_key(w, latest_incl, step, order_size_filter);
+        if self.computed_range
+            != Some(NormRange::new(
+                w,
+                projection,
+                *market_type,
+                order_size_filter,
+            ))
+        {
+            self.key = None;
+        }
         let key_changed = self.key != Some(key);
 
         let throttle_ms = if is_interacting {
@@ -873,6 +1059,7 @@ impl DepthNormCache {
         self.last_recompute = Some(now);
         self.compute_with_key(
             hist,
+            projection,
             w,
             latest_incl,
             key,
@@ -884,7 +1071,8 @@ impl DepthNormCache {
 
     fn compute_with_key(
         &mut self,
-        hist: &HistoricalDepth,
+        hist: DepthHistoryView<'_>,
+        projection: DepthProjection,
         w: &ViewWindow,
         latest_incl: u64,
         key: NormKey,
@@ -896,26 +1084,10 @@ impl DepthNormCache {
             return self.value.max(1e-6);
         }
 
-        let max_qty = if order_size_filter > 0.0 {
-            hist.max_depth_qty_in_range(
-                UnixMs::new(w.earliest),
-                UnixMs::new(latest_incl),
-                w.highest,
-                w.lowest,
-                *market_type,
-                order_size_filter,
-            )
-        } else {
-            hist.max_qty_in_range_raw(
-                UnixMs::new(w.earliest),
-                UnixMs::new(latest_incl),
-                w.highest,
-                w.lowest,
-            )
-        };
-
-        let max_qty = max_qty.to_scale_or_one() as f32;
-
+        let p = norm_projection(projection, w, latest_incl);
+        let range = NormRange::new(w, p, *market_type, order_size_filter);
+        let max_qty = self.peaks.query(hist, p, range);
+        self.computed_range = Some(range);
         self.key = Some(key);
         self.value = max_qty;
         self.generation = data_gen;
@@ -928,4 +1100,16 @@ impl DepthNormCache {
 pub fn round_time_to_bucket(t_ms: u64, aggr_time: u64) -> u64 {
     let aggr_time = aggr_time.max(1);
     (t_ms / aggr_time) * aggr_time
+}
+
+pub fn norm_projection(
+    projection: DepthProjection,
+    w: &ViewWindow,
+    latest: u64,
+) -> DepthProjection {
+    DepthProjection {
+        start: UnixMs::new(w.earliest).floor_to(projection.interval),
+        end: UnixMs::new(latest).min(projection.end),
+        ..projection
+    }
 }

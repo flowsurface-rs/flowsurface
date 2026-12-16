@@ -1,12 +1,10 @@
 use super::{
     AdapterError, Event, Exchange, KlinePage, MarketKind, StreamConfig, StreamKind, StreamTicksize,
-    Venue,
+    TradePage, Venue,
     http::ok_scopes,
     hub::{binance, bybit, hyperliquid, mexc, okex},
 };
-use crate::{
-    OpenInterest, TickMultiplier, Ticker, TickerInfo, TickerStats, Timeframe, Trade, UnixMs,
-};
+use crate::{OpenInterest, TickMultiplier, Ticker, TickerInfo, TickerStats, Timeframe, UnixMs};
 
 use futures::{StreamExt, stream, stream::BoxStream};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
@@ -463,8 +461,9 @@ impl AdapterHandles {
         &self,
         ticker_info: TickerInfo,
         from_time: UnixMs,
+        to: UnixMs,
         data_path: Option<PathBuf>,
-    ) -> Result<Vec<Trade>, AdapterError> {
+    ) -> Result<TradePage, AdapterError> {
         let exchange = ticker_info.ticker.exchange;
 
         match exchange.venue() {
@@ -472,7 +471,9 @@ impl AdapterHandles {
                 let Some(handle) = self.binance.as_ref() else {
                     return Err(Self::missing_venue_error(exchange.venue()));
                 };
-                handle.fetch_trades(ticker_info, from_time, data_path).await
+                handle
+                    .fetch_trades(ticker_info, from_time, to, data_path)
+                    .await
             }
             _ => Err(AdapterError::InvalidRequest(format!(
                 "Trade fetch not available for {exchange}"

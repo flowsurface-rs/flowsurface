@@ -73,7 +73,10 @@ impl<'a> LegendView<'a> {
     }
 
     pub fn indicator_marker(&self, value_id: PanelValueId) -> Option<(&'static str, bool)> {
-        if self.indicators.presentation.is_loading(value_id) {
+        let loading = self.indicators.presentation.is_loading(value_id);
+        let status_loading = self.indicators.presentation.is_status_loading(value_id);
+        let has_output = self.indicators.has_output(value_id);
+        if loading && (status_loading || !has_output) {
             return Some(("...", true));
         }
         self.indicator_unavailable_message(Some(value_id))

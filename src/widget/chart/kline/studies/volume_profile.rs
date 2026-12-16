@@ -14,72 +14,21 @@ use data::chart::kline::{
 };
 use data::config::theme::ACCENT_COUNT;
 use exchange::unit::{PriceStep, Qty};
-use exchange::{Kline, TickerInfo, Timeframe, UnixMs};
+use exchange::{TickerInfo, Timeframe, UnixMs};
 use iced::theme::palette::Extended;
 use iced::{Point, Size};
 use std::collections::BTreeMap;
 use std::{cell::RefCell, sync::Arc};
 
-pub enum ProfileBarSource<'a> {
-    Empty,
-    External {
-        bars: &'a BTreeMap<UnixMs, Kline>,
-        revision: u64,
-    },
-    Chart {
-        retained: (UnixMs, UnixMs),
-        revision: u64,
-    },
-}
-
-impl ProfileBarSource<'_> {
-    fn collect_visible(
-        &self,
-        series: &data::chart::kline::series::KlineSeries,
-        earliest: UnixMs,
-        latest: UnixMs,
-    ) -> Vec<Kline> {
-        if earliest >= latest {
-            return Vec::new();
-        }
-        match self {
-            Self::Empty => Vec::new(),
-            Self::External { bars, .. } => {
-                bars.range(earliest..latest).map(|(_, bar)| *bar).collect()
-            }
-            Self::Chart { retained, .. } => {
-                let start = earliest.max(retained.0);
-                let end = latest.min(retained.1);
-                series.klines_in_range(start, end)
-            }
-        }
-    }
-
-    fn key(&self) -> ProfileSourceKey {
-        match self {
-            Self::Empty => ProfileSourceKey::Empty,
-            Self::External { revision, .. } => ProfileSourceKey::External(*revision),
-            Self::Chart { retained, revision } => ProfileSourceKey::Chart {
-                retained: *retained,
-                revision: *revision,
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProfileSourceKey {
-    Empty,
-    External(u64),
-    Chart {
-        retained: (UnixMs, UnixMs),
-        revision: u64,
-    },
+#[derive(Clone, Copy)]
+pub struct ProfileBarSource<'a> {
+    pub retained: (UnixMs, UnixMs),
+    pub bars: &'a data::store::Candles,
 }
 
 #[derive(PartialEq)]
 struct VisibleProfileKey {
-    source: ProfileSourceKey,
+    source: (u64, u64, (UnixMs, UnixMs)),
     ticker: TickerInfo,
     basis: Basis,
     earliest: UnixMs,
@@ -116,14 +65,14 @@ impl VolumeProfileState {
 
 pub struct VolumeProfileObject<'a> {
     studies: Vec<KlineStudy>,
-    profile_bars: ProfileBarSource<'a>,
+    profile_bars: Option<ProfileBarSource<'a>>,
     recurring_profiles: &'a BTreeMap<Timeframe, RecurringKlineProfileIndex>,
 }
 
 impl<'a> VolumeProfileObject<'a> {
     pub fn new(
         studies: Vec<KlineStudy>,
-        profile_bars: ProfileBarSource<'a>,
+        profile_bars: Option<ProfileBarSource<'a>>,
         recurring_profiles: &'a BTreeMap<Timeframe, RecurringKlineProfileIndex>,
     ) -> Self {
         Self {
@@ -386,7 +335,14 @@ impl<'a> VolumeProfileObject<'a> {
             let profile = match study.source() {
                 StudyDataSource::Kline => state.resolve(
                     VisibleProfileKey {
-                        source: self.profile_bars.key(),
+                        source: {
+                            let source = self.profile_bars?;
+                            (
+                                source.bars.generation,
+                                source.bars.revision,
+                                source.retained,
+                            )
+                        },
                         ticker: base_series.ticker_info,
                         basis: context.coordinates.basis,
                         earliest,
@@ -394,9 +350,14 @@ impl<'a> VolumeProfileObject<'a> {
                         tick_size,
                     },
                     || {
-                        let bars = self
-                            .profile_bars
-                            .collect_visible(base_series, earliest, latest);
+                        let source = self.profile_bars?;
+                        let bars = source
+                            .bars
+                            .range(
+                                earliest.max(source.retained.0),
+                                latest.min(source.retained.1),
+                            )
+                            .collect::<Vec<_>>();
                         data::chart::kline::kline_volume_profile(&bars, earliest, latest, tick_size)
                     },
                 ),
