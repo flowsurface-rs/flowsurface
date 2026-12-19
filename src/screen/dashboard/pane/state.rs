@@ -320,7 +320,7 @@ impl State {
 
                     (content, streams)
                 }
-                ContentKind::Starter => unreachable!(),
+                ContentKind::Starter => (Content::Starter, Vec::new()),
             }
         };
 

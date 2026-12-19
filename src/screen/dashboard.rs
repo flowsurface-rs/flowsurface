@@ -671,6 +671,10 @@ impl Dashboard {
         ticker_info: TickerInfo,
         content_kind: ContentKind,
     ) -> Task<Message> {
+        if content_kind == ContentKind::Starter {
+            return Task::none();
+        }
+
         let synced =
             self.borrow_synced_settings(main_window, content_kind, Some((window, selected_pane)));
 
