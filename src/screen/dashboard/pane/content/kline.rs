@@ -1,4 +1,5 @@
 mod drawing;
+pub use drawing::DrawingToolState;
 mod library;
 pub use library::DrawingLibrary;
 mod history;
@@ -1754,6 +1755,16 @@ impl KlineChart {
         ChartUpdate::default()
     }
 
+    pub(crate) fn drawing_tool_state(&self) -> DrawingToolState {
+        self.drawings.tool_state()
+    }
+
+    pub(crate) fn sync_drawing_tool_state(&mut self, state: DrawingToolState) {
+        if self.drawings.sync_tool_state(state) {
+            self.render_invalidation.invalidate();
+        }
+    }
+
     fn apply_drawing_update(&mut self, update: DrawingUpdate) {
         if update.should_bump() {
             self.render_invalidation.invalidate();
@@ -1824,7 +1835,7 @@ impl KlineChart {
             .panel_drawings
             .remove(&self.base_ticker_info().ticker)
             .unwrap_or_else(|| config.drawings.clone());
-        self.drawings.tools = DrawingTools::from_parts(config.active_drawing_tool, local);
+        self.drawings.tools = DrawingTools::from_drawings(local);
         self.drawings.tools.set_basis(self.basis);
 
         for series_config in &config.series {
@@ -2070,7 +2081,6 @@ impl KlineChart {
             settings: self.settings_snapshot(),
             drawings: Vec::new(),
             panel_drawings,
-            active_drawing_tool: self.drawings.tools.active_tool(),
             floating_toolbar_position: self.drawings.floating_toolbar.position,
             drawing_sidebar_visible: self.drawing_sidebar_visible,
             series: self

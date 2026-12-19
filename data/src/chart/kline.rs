@@ -1216,7 +1216,6 @@ pub struct Config {
     pub drawings: Vec<DrawingConfig>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub panel_drawings: std::collections::BTreeMap<exchange::Ticker, Vec<DrawingConfig>>,
-    pub active_drawing_tool: DrawingTool,
     pub floating_toolbar_position: FloatingToolbarPosition,
     pub drawing_sidebar_visible: bool,
     pub series: Vec<SeriesConfig>,
@@ -1229,7 +1228,6 @@ impl Default for Config {
             selected_preset: None,
             drawings: Vec::new(),
             panel_drawings: Default::default(),
-            active_drawing_tool: DrawingTool::Cursor,
             floating_toolbar_position: FloatingToolbarPosition::default(),
             drawing_sidebar_visible: true,
             series: Vec::new(),

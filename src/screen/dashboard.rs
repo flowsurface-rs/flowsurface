@@ -55,6 +55,7 @@ pub struct Dashboard {
     pub chart_settings: ChartSettings,
     pub link_groups: LinkGroups,
     crosshair: Option<(window::Id, pane_grid::Pane, LinkedCrosshair)>,
+    drawing_tool: pane::DrawingToolState,
 }
 
 impl Default for Dashboard {
@@ -67,6 +68,7 @@ impl Default for Dashboard {
             chart_settings: ChartSettings::default(),
             link_groups: LinkGroups::default(),
             crosshair: None,
+            drawing_tool: pane::DrawingToolState::default(),
         }
     }
 }
@@ -117,6 +119,7 @@ impl Dashboard {
             chart_settings,
             link_groups,
             crosshair: None,
+            drawing_tool: pane::DrawingToolState::default(),
         }
     }
 
@@ -283,18 +286,31 @@ impl Dashboard {
                 }
                 pane::Message::PaneEvent(pane, event) => {
                     let mut chart_settings = self.chart_settings;
+                    let mut next_drawing_tool = None;
                     let effect = self
                         .get_mut_pane(main_window.id, window, pane)
                         .map(|state| {
-                            state.update(
+                            let before = state.drawing_tool_state();
+                            let effect = state.update(
                                 event,
                                 &mut chart_settings,
                                 presets,
                                 drawings,
                                 ticker_store,
-                            )
+                            );
+                            let after = state.drawing_tool_state();
+                            if after != before {
+                                next_drawing_tool = after;
+                            }
+                            effect
                         });
                     self.chart_settings = chart_settings;
+                    if let Some(tool_state) = next_drawing_tool
+                        && self.drawing_tool != tool_state
+                    {
+                        self.drawing_tool = tool_state;
+                        self.sync_drawing_tool(main_window.id);
+                    }
                     return self.dispatch_pane_effect(
                         effect.flatten(),
                         main_window.id,
@@ -951,12 +967,21 @@ impl Dashboard {
             })
     }
 
+    fn sync_drawing_tool(&mut self, main: window::Id) {
+        let drawing_tool = self.drawing_tool;
+        for chart in self.charts_mut(main) {
+            chart.sync_drawing_tool_state(drawing_tool);
+        }
+    }
+
     pub(crate) fn sync_drawings(&mut self, main: window::Id, library: &mut pane::DrawingLibrary) {
         for chart in self.charts_mut(main) {
             chart.commit_drawings(library);
         }
+        let drawing_tool = self.drawing_tool;
         for chart in self.charts_mut(main) {
             chart.sync_drawings(library);
+            chart.sync_drawing_tool_state(drawing_tool);
         }
     }
 

@@ -388,6 +388,14 @@ impl DrawingState {
         self.changes.push(DrawingChange::Step(direction));
     }
 
+    pub(super) fn tool_state(&self) -> DrawingToolState {
+        self.tools.tool_state()
+    }
+
+    pub(super) fn sync_tool_state(&mut self, state: DrawingToolState) -> bool {
+        self.tools.set_tool_state(state)
+    }
+
     pub(super) fn step(&mut self, direction: Direction) {
         let mut state = self.tools.edit_state();
         self.history.step(direction, &mut state);
@@ -649,6 +657,21 @@ impl std::fmt::Display for BoxStyleTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawingToolState {
+    pub active_tool: DrawingTool,
+    pub magnet_enabled: bool,
+}
+
+impl Default for DrawingToolState {
+    fn default() -> Self {
+        Self {
+            active_tool: DrawingTool::Cursor,
+            magnet_enabled: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DrawingTools {
     active_tool: DrawingTool,
@@ -772,7 +795,7 @@ impl DrawingTools {
         true
     }
 
-    pub fn from_parts(active_tool: DrawingTool, mut drawings: Vec<DrawingEntity>) -> Self {
+    pub fn from_drawings(mut drawings: Vec<DrawingEntity>) -> Self {
         drawings.retain(|drawing| {
             !drawing.id.is_shared() && drawing.object.coordinates_match(DrawingX::default())
         });
@@ -790,7 +813,7 @@ impl DrawingTools {
             .max(1);
 
         Self {
-            active_tool,
+            active_tool: DrawingTool::Cursor,
             sidebar_page: SidebarPage::Tools,
             drawings,
             inactive_drawings: Vec::new(),
@@ -806,8 +829,18 @@ impl DrawingTools {
         }
     }
 
-    pub fn active_tool(&self) -> DrawingTool {
-        self.active_tool
+    pub fn tool_state(&self) -> DrawingToolState {
+        DrawingToolState {
+            active_tool: self.active_tool,
+            magnet_enabled: self.magnet_enabled,
+        }
+    }
+
+    pub fn set_tool_state(&mut self, state: DrawingToolState) -> bool {
+        let tool_changed = self.select_tool(state.active_tool);
+        let magnet_changed = self.magnet_enabled != state.magnet_enabled;
+        self.magnet_enabled = state.magnet_enabled;
+        tool_changed || magnet_changed
     }
 
     fn magnet_active(&self) -> bool {

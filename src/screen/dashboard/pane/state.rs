@@ -1098,6 +1098,10 @@ impl State {
         }
     }
 
+    pub(crate) fn drawing_tool_state(&self) -> Option<super::DrawingToolState> {
+        self.kline_chart().map(KlineChart::drawing_tool_state)
+    }
+
     fn supports_inspector(&self, page: InspectorPage) -> bool {
         match &self.content {
             Content::Kline { chart: Some(_), .. } => true,
