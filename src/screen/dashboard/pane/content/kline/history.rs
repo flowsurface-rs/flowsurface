@@ -14,6 +14,16 @@ pub(super) enum Direction {
     Redo,
 }
 
+impl Direction {
+    pub(super) fn next(self, local: Option<u64>, shared: Option<u64>) -> Option<u64> {
+        let sequences = local.into_iter().chain(shared);
+        match self {
+            Self::Undo => sequences.max(),
+            Self::Redo => sequences.min(),
+        }
+    }
+}
+
 pub(super) struct History<T> {
     undo: VecDeque<(u64, T)>,
     redo: Vec<(u64, T)>,

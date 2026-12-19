@@ -263,6 +263,7 @@ impl Flowsurface {
                         },
                     );
 
+                self.layout_manager.sync_drawings(main_window_id);
                 if streams_changed {
                     self.refresh_store_policy();
                 }
@@ -291,6 +292,7 @@ impl Flowsurface {
                     self.sidebar.set_menu(None);
                 } else {
                     if self.active_dashboard_mut().go_back(main_window) {
+                        self.layout_manager.sync_drawings(main_window);
                         return Task::none();
                     } else if self.active_dashboard().focus.is_some() {
                         self.active_dashboard_mut().clear_focus();
@@ -652,6 +654,7 @@ impl Flowsurface {
                             )
                         };
 
+                        self.layout_manager.sync_drawings(main_window_id);
                         self.refresh_store_policy();
                         return self.map_dashboard_task(dashboard_task, None);
                     }
@@ -951,6 +954,7 @@ impl Flowsurface {
             .layout_manager
             .get_mut(layout_uid)
             .map(|layout| layout.dashboard.load_layout(main_window));
+        self.layout_manager.sync_drawings(main_window);
         self.refresh_store_policy();
 
         task.map(|task| self.map_dashboard_task(task, Some(layout_uid)))
@@ -1193,6 +1197,7 @@ impl Flowsurface {
         }
 
         let layouts = data::Layouts {
+            shared_drawings: self.layout_manager.chart_resources().drawings.saved(),
             chart_presets: self.layout_manager.presets().entries().to_vec(),
             layouts: ser_layouts,
             active_layout: self

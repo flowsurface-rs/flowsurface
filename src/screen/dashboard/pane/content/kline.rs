@@ -1,4 +1,6 @@
 mod drawing;
+mod library;
+pub use library::DrawingLibrary;
 mod history;
 mod indicator_browser;
 mod layout;
@@ -115,6 +117,7 @@ pub struct KlineChart {
     data: KlineData,
     indicators: IndicatorState,
     drawings: DrawingState,
+    panel_drawings: std::collections::BTreeMap<exchange::Ticker, Vec<persisted::DrawingConfig>>,
     studies: StudyState,
     inspector: InspectorState,
     indicator_browser: indicator_browser::State,
@@ -218,6 +221,7 @@ impl KlineChart {
             data: KlineData::new(base_ticker, tick_multiplier),
             indicators,
             drawings: DrawingState::default(),
+            panel_drawings: Default::default(),
             studies: StudyState::default(),
             inspector: InspectorState::default(),
             indicator_browser: indicator_browser::State::default(),
@@ -252,6 +256,7 @@ impl KlineChart {
         &mut self,
         message: Message,
         chart_settings: &mut ChartSettings,
+        library: &mut DrawingLibrary,
         ticker_store: &data::TickerStore,
     ) -> ChartUpdate {
         let mut result = ChartUpdate::default();
@@ -334,9 +339,12 @@ impl KlineChart {
                         return ChartUpdate::action(Action::CrosshairMoved(link));
                     }
                     KlineWidgetEvent::Drawing(event) => {
-                        let update = self
-                            .drawings
-                            .handle_widget_drawing_event(event, &chart_settings.drawing);
+                        let ticker = self.base_ticker_info().ticker;
+                        let update = self.drawings.handle_widget_drawing_event(
+                            event,
+                            &chart_settings.drawing,
+                            &mut || library.reserve_id(ticker),
+                        );
                         self.apply_drawing_update(update);
                     }
                     KlineWidgetEvent::Study(event) => {
@@ -381,10 +389,10 @@ impl KlineChart {
                         );
                     }
                     KlineWidgetEvent::UndoRequested => {
-                        self.step_history(history::Direction::Undo);
+                        self.drawings.request_step(history::Direction::Undo);
                     }
                     KlineWidgetEvent::RedoRequested => {
-                        self.step_history(history::Direction::Redo);
+                        self.drawings.request_step(history::Direction::Redo);
                     }
                     KlineWidgetEvent::EscapePressed => {
                         let _ = self.handle_escape();
@@ -1471,6 +1479,7 @@ impl KlineChart {
         if basis_changed {
             self.drawings.clear_history();
         }
+        self.drawings.revision = None;
         self.drawings.tools.set_basis(basis);
         if matches!(basis, Basis::Tick(_)) {
             let base_ticker = self.data.base_ticker();
@@ -1488,12 +1497,6 @@ impl KlineChart {
         self.studies.set_basis(basis);
         self.indicators
             .mark_rebuild_pending(IndicatorRebuildReason::BasisChanged);
-    }
-
-    fn step_history(&mut self, direction: history::Direction) {
-        if self.drawings.step(direction) {
-            self.render_invalidation.invalidate();
-        }
     }
 
     fn close_panel_at_index(&mut self, index: usize) -> bool {
@@ -1519,10 +1522,6 @@ impl KlineChart {
                 }
                 ids
             });
-        let before_drawings = self.drawings.tools.edit_state();
-
-        let _ = self.drawings.tools.prune_panel_drawings(panel_id);
-
         let mut indicator_removed = false;
         for id in indicator_ids {
             indicator_removed |= self.indicators.remove_indicator_instance(id);
@@ -1532,13 +1531,12 @@ impl KlineChart {
         let changed = indicator_removed || panel_removed;
 
         if !changed {
-            self.drawings.tools.restore_edit_state(before_drawings);
             return false;
         }
 
+        self.prune_drawings_for_removed_panels(vec![panel_id]);
         self.reconcile_data_requirements(previous_requirements);
         let _ = self.viewport.indicator_y_ranges.reset(panel_id);
-        self.drawings.clear_history();
         self.settings_reconfigure_pending = true;
         true
     }
@@ -1821,8 +1819,12 @@ impl KlineChart {
         self.drawing_sidebar_visible = config.drawing_sidebar_visible;
         self.drawings.floating_toolbar =
             toolbar::FloatingToolbarState::from_position(config.floating_toolbar_position);
-        self.drawings.tools =
-            DrawingTools::from_parts(config.active_drawing_tool, config.drawings.clone());
+        self.panel_drawings = config.panel_drawings.clone();
+        let local = self
+            .panel_drawings
+            .remove(&self.base_ticker_info().ticker)
+            .unwrap_or_else(|| config.drawings.clone());
+        self.drawings.tools = DrawingTools::from_parts(config.active_drawing_tool, local);
         self.drawings.tools.set_basis(self.basis);
 
         for series_config in &config.series {
@@ -1880,6 +1882,10 @@ impl KlineChart {
 
         for panel_id in removed_panels {
             self.drawings.tools.prune_panel_drawings(panel_id);
+            self.panel_drawings.retain(|_, drawings| {
+                drawings.retain(|drawing| !drawing.belongs_to_panel(panel_id));
+                !drawings.is_empty()
+            });
         }
 
         self.drawings.clear_history();
@@ -2054,10 +2060,16 @@ impl KlineChart {
     }
 
     pub fn serializable_config(&self) -> persisted::Config {
+        let mut panel_drawings = self.panel_drawings.clone();
+        let local: Vec<_> = self.drawings.tools.local_time_drawings().cloned().collect();
+        if !local.is_empty() {
+            panel_drawings.insert(self.base_ticker_info().ticker, local);
+        }
         persisted::Config {
             selected_preset: self.selected_preset,
             settings: self.settings_snapshot(),
-            drawings: self.drawings.tools.time_drawings().to_vec(),
+            drawings: Vec::new(),
+            panel_drawings,
             active_drawing_tool: self.drawings.tools.active_tool(),
             floating_toolbar_position: self.drawings.floating_toolbar.position,
             drawing_sidebar_visible: self.drawing_sidebar_visible,

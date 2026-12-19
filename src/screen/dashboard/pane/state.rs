@@ -818,10 +818,11 @@ impl State {
         &mut self,
         msg: Event,
         chart_settings: &mut ChartSettings,
-        chart_resources: &SharedChartResources,
+        presets: &PresetLibrary,
+        drawings: &mut content::kline::DrawingLibrary,
         ticker_store: &data::TickerStore,
     ) -> Option<Effect> {
-        let effect = self.update_event(msg, chart_settings, chart_resources, ticker_store);
+        let effect = self.update_event(msg, chart_settings, presets, drawings, ticker_store);
         self.reconcile_inspector();
         effect
     }
@@ -830,7 +831,8 @@ impl State {
         &mut self,
         msg: Event,
         chart_settings: &mut ChartSettings,
-        chart_resources: &SharedChartResources,
+        presets: &PresetLibrary,
+        drawings: &mut content::kline::DrawingLibrary,
         ticker_store: &data::TickerStore,
     ) -> Option<Effect> {
         match msg {
@@ -841,14 +843,8 @@ impl State {
                 else {
                     return None;
                 };
-                let action = self
-                    .preset_editor
-                    .update(message, chart_resources.presets(), chart);
-                return self.apply_preset_editor_action(
-                    action,
-                    chart_resources.presets(),
-                    ticker_store,
-                );
+                let action = self.preset_editor.update(message, presets, chart);
+                return self.apply_preset_editor_action(action, presets, ticker_store);
             }
             Event::ShowModal(requested_modal) => {
                 return self.show_modal_with_focus(requested_modal);
@@ -882,7 +878,7 @@ impl State {
                 }
                 let update = match &mut self.content {
                     Content::Kline { chart: Some(c), .. } => {
-                        c.update(message, chart_settings, ticker_store)
+                        c.update(message, chart_settings, drawings, ticker_store)
                     }
                     _ => return None,
                 };

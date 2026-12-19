@@ -1212,7 +1212,10 @@ pub struct Config {
     pub settings: SettingsSnapshot,
     #[serde(default)]
     pub selected_preset: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drawings: Vec<DrawingConfig>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub panel_drawings: std::collections::BTreeMap<exchange::Ticker, Vec<DrawingConfig>>,
     pub active_drawing_tool: DrawingTool,
     pub floating_toolbar_position: FloatingToolbarPosition,
     pub drawing_sidebar_visible: bool,
@@ -1225,6 +1228,7 @@ impl Default for Config {
             settings: SettingsSnapshot::default(),
             selected_preset: None,
             drawings: Vec::new(),
+            panel_drawings: Default::default(),
             active_drawing_tool: DrawingTool::Cursor,
             floating_toolbar_position: FloatingToolbarPosition::default(),
             drawing_sidebar_visible: true,
@@ -1421,7 +1425,7 @@ pub enum ValuePrecision {
 
 pub use drawing::{
     DrawingAnchor, DrawingColor, DrawingEntity, DrawingObject, DrawingSettings, DrawingStyle,
-    DrawingStyleDefaults, DrawingTool,
+    DrawingStyleDefaults, DrawingTool, SharedDrawing,
 };
 pub type DrawingConfig = DrawingEntity;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

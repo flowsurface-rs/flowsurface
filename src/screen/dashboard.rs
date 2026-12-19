@@ -160,7 +160,8 @@ impl Dashboard {
         message: Message,
         main_window: &Window,
         ticker_store: &data::TickerStore,
-        chart_resources: &SharedChartResources,
+        presets: &presets::Library,
+        drawings: &mut pane::DrawingLibrary,
     ) -> (Task<Message>, Option<Event>) {
         match message {
             Message::SavePopoutSpecs(specs) => {
@@ -285,7 +286,13 @@ impl Dashboard {
                     let effect = self
                         .get_mut_pane(main_window.id, window, pane)
                         .map(|state| {
-                            state.update(event, &mut chart_settings, chart_resources, ticker_store)
+                            state.update(
+                                event,
+                                &mut chart_settings,
+                                presets,
+                                drawings,
+                                ticker_store,
+                            )
                         });
                     self.chart_settings = chart_settings;
                     return self.dispatch_pane_effect(
@@ -934,7 +941,33 @@ impl Dashboard {
             .collect()
     }
 
-    pub fn park_for_inactive_layout(&mut self, main_window: window::Id) {
+    fn charts_mut(&mut self, main: window::Id) -> impl Iterator<Item = &mut pane::KlineChart> {
+        self.iter_all_panes_mut(main)
+            .filter_map(|(_, _, state)| match &mut state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } => Some(chart.as_mut()),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn sync_drawings(&mut self, main: window::Id, library: &mut pane::DrawingLibrary) {
+        for chart in self.charts_mut(main) {
+            chart.commit_drawings(library);
+        }
+        for chart in self.charts_mut(main) {
+            chart.sync_drawings(library);
+        }
+    }
+
+    pub fn park_for_inactive_layout(
+        &mut self,
+        main_window: window::Id,
+        library: &mut pane::DrawingLibrary,
+    ) {
+        for chart in self.charts_mut(main_window) {
+            chart.park_drawings(library);
+        }
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, state)| state.park_for_inactive_layout());
     }

@@ -1,4 +1,5 @@
 use super::history::{Direction, History, next_edit_seq};
+use super::library::{DrawingChange, SharedDrawingEdit};
 use super::toolbar::{self, FloatingToolbarEvent, FloatingToolbarState};
 use crate::style;
 use crate::theme::ThemeAccents;
@@ -9,8 +10,8 @@ use crate::widget::chart::kline::drawing::{
     MIN_DRAWING_STROKE_WIDTH, MeasureState,
 };
 use crate::widget::{color_swatch_button, tooltip};
-use data::chart::kline::DrawingSettings;
 use data::chart::kline::composition::{ChartComposition, PanelId};
+use data::chart::kline::{DrawingSettings, SharedDrawing};
 use data::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
 
 use iced::widget::{checkbox, pick_list, row, text, tooltip::Position as TooltipPosition};
@@ -250,8 +251,10 @@ impl DrawingUpdate {
 
 #[derive(Default)]
 pub(super) struct DrawingState {
-    history: History<DrawingEditState>,
-    pending: Option<DrawingEditState>,
+    pub(super) history: History<DrawingEditState>,
+    pub(super) changes: Vec<DrawingChange>,
+    pub(super) revision: Option<u64>,
+    pending: Option<(DrawingEditState, Vec<SharedDrawing>)>,
     pub(super) tools: DrawingTools,
     pub(super) floating_toolbar: FloatingToolbarState,
 }
@@ -299,18 +302,49 @@ impl DrawingState {
     }
 
     fn begin_edit(&mut self) {
-        self.pending.get_or_insert_with(|| self.tools.edit_state());
+        self.pending
+            .get_or_insert_with(|| (self.tools.edit_state(), self.tools.shared_snapshot()));
     }
 
     pub(super) fn finish_edit(&mut self) {
-        let Some(local) = self.pending.take() else {
+        let Some((local, before)) = self.pending.take() else {
             return;
         };
         if self.tools.is_dragging() {
             self.tools.interaction = DrawingInteraction::Idle;
         }
-        if local != self.tools.edit_state() {
-            self.history.record(next_edit_seq(), local);
+        let after = self.tools.shared_snapshot();
+        let local_changed = local != self.tools.edit_state();
+        if !local_changed && before == after {
+            return;
+        }
+        let seq = next_edit_seq();
+        if local_changed {
+            self.history.record(seq, local);
+        }
+        if !self.tools.tick_mode {
+            if before != after {
+                let mut edits = Vec::new();
+                for old in &before {
+                    let id = old.entity().id;
+                    if !after.iter().any(|new| new.entity().id == id) {
+                        edits.push(SharedDrawingEdit::Delete(id));
+                    }
+                }
+                for entry in after {
+                    match before
+                        .iter()
+                        .find(|old| old.entity().id == entry.entity().id)
+                    {
+                        None => edits.push(SharedDrawingEdit::Create(entry)),
+                        Some(old) if *old != entry => edits.push(SharedDrawingEdit::Update(entry)),
+                        Some(_) => {}
+                    }
+                }
+                self.changes.push(DrawingChange::Edit { seq, edits });
+            } else {
+                self.changes.push(DrawingChange::ClearRedo);
+            }
         }
     }
 
@@ -325,6 +359,7 @@ impl DrawingState {
         &mut self,
         event: KlineWidgetDrawingEvent,
         settings: &DrawingSettings,
+        reserve_id: &mut impl FnMut() -> Option<DrawingId>,
     ) -> DrawingUpdate {
         if matches!(
             event,
@@ -332,7 +367,9 @@ impl DrawingState {
         ) {
             self.begin_edit();
         }
-        let update = self.tools.handle_widget_drawing_event(event, settings);
+        let update = self
+            .tools
+            .handle_widget_drawing_event(event, settings, reserve_id);
         self.complete_update(update)
     }
 
@@ -346,15 +383,15 @@ impl DrawingState {
         self.history = History::default();
     }
 
-    pub(super) fn step(&mut self, direction: Direction) -> bool {
+    pub(super) fn request_step(&mut self, direction: Direction) {
         self.finish_edit();
-        if self.history.sequence(direction).is_none() {
-            return false;
-        }
+        self.changes.push(DrawingChange::Step(direction));
+    }
+
+    pub(super) fn step(&mut self, direction: Direction) {
         let mut state = self.tools.edit_state();
         self.history.step(direction, &mut state);
         self.tools.restore_edit_state(state);
-        true
     }
 
     pub(super) fn view<'a>(&'a self, theme_accents: ThemeAccents) -> iced::Element<'a, Event> {
@@ -651,20 +688,30 @@ impl Default for DrawingTools {
 
 impl DrawingTools {
     pub(super) fn edit_state(&self) -> DrawingEditState {
+        let include = |drawing: &&DrawingEntity| !drawing.id.is_shared();
         DrawingEditState {
-            drawings: self.drawings.clone(),
-            inactive_drawings: self.inactive_drawings.clone(),
+            drawings: self.drawings.iter().filter(include).cloned().collect(),
+            inactive_drawings: self
+                .inactive_drawings
+                .iter()
+                .filter(include)
+                .cloned()
+                .collect(),
         }
     }
 
     pub(super) fn restore_edit_state(&mut self, state: DrawingEditState) {
-        self.drawings = state.drawings;
-        self.inactive_drawings = state.inactive_drawings;
+        self.drawings.retain(|drawing| drawing.id.is_shared());
+        self.drawings.extend(state.drawings);
+        self.inactive_drawings
+            .retain(|drawing| drawing.id.is_shared());
+        self.inactive_drawings.extend(state.inactive_drawings);
         self.next_drawing_id = self
             .drawings
             .iter()
             .chain(&self.inactive_drawings)
-            .map(|drawing| drawing.id.0)
+            .filter(|drawing| !drawing.id.is_shared())
+            .map(|drawing| drawing.id.local())
             .max()
             .unwrap_or(0)
             .saturating_add(1)
@@ -687,8 +734,48 @@ impl DrawingTools {
             || self.sidebar_page == SidebarPage::ObjectList
     }
 
+    pub(super) fn local_time_drawings(&self) -> impl Iterator<Item = &DrawingEntity> {
+        self.time_drawings()
+            .iter()
+            .filter(|drawing| !drawing.id.is_shared())
+    }
+
+    fn shared_entities(&self) -> impl Iterator<Item = &DrawingEntity> {
+        self.drawings
+            .iter()
+            .filter(|drawing| drawing.id.is_shared())
+    }
+
+    fn shared_snapshot(&self) -> Vec<SharedDrawing> {
+        self.shared_entities()
+            .cloned()
+            .filter_map(|entity| entity.try_into().ok())
+            .collect()
+    }
+
+    pub(super) fn project_shared(&mut self, drawings: &[SharedDrawing]) -> bool {
+        let drawings = if self.tick_mode { &[][..] } else { drawings };
+        self.inactive_drawings
+            .retain(|drawing| !drawing.id.is_shared());
+        if self
+            .shared_entities()
+            .eq(drawings.iter().map(SharedDrawing::entity))
+        {
+            return false;
+        }
+        self.drawings.retain(|drawing| !drawing.id.is_shared());
+        self.drawings
+            .extend(drawings.iter().map(|drawing| drawing.entity().clone()));
+        self.selected_drawings.retain(|id| {
+            !id.is_shared() || drawings.iter().any(|drawing| drawing.entity().id == *id)
+        });
+        true
+    }
+
     pub fn from_parts(active_tool: DrawingTool, mut drawings: Vec<DrawingEntity>) -> Self {
-        drawings.retain(|drawing| drawing.object.coordinates_match(DrawingX::default()));
+        drawings.retain(|drawing| {
+            !drawing.id.is_shared() && drawing.object.coordinates_match(DrawingX::default())
+        });
         for drawing in &mut drawings {
             if matches!(&drawing.object, DrawingObject::Box { .. }) {
                 ensure_box_fill_color(&mut drawing.style);
@@ -696,7 +783,7 @@ impl DrawingTools {
         }
         let next_drawing_id = drawings
             .iter()
-            .map(|drawing| drawing.id.0)
+            .map(|drawing| drawing.id.local())
             .max()
             .unwrap_or(0)
             .saturating_add(1)
@@ -1170,7 +1257,7 @@ impl DrawingTools {
         Message: Clone + 'a + 'static,
     {
         let selected = self.selected_drawings.contains(&drawing.id);
-        let object_label = format!("{} #{}", drawing.object.title(), drawing.id.0);
+        let object_label = format!("{} #{}", drawing.object.title(), drawing.id.local());
 
         let toolbar_button = iced::widget::button(
             iced::widget::row![
@@ -1375,6 +1462,7 @@ impl DrawingTools {
         &mut self,
         event: KlineWidgetDrawingEvent,
         settings: &DrawingSettings,
+        reserve_id: &mut impl FnMut() -> Option<DrawingId>,
     ) -> DrawingUpdate {
         match event {
             KlineWidgetDrawingEvent::MagnetModifierChanged(active) => {
@@ -1401,14 +1489,14 @@ impl DrawingTools {
             }
             KlineWidgetDrawingEvent::AnchorPressed(anchor) => {
                 if self.drawing_draft().is_some() {
-                    if self.commit_drawing_draft(anchor).is_some() {
+                    if self.commit_drawing_draft(anchor, reserve_id).is_some() {
                         self.active_tool = DrawingTool::Cursor;
                         DrawingUpdate::AtomicEdit
                     } else {
                         DrawingUpdate::None
                     }
                 } else {
-                    let started = self.start_drawing_from_anchor(anchor, settings);
+                    let started = self.start_drawing_from_anchor(anchor, settings, reserve_id);
                     let committed = started && self.drawing_draft().is_none();
                     if committed {
                         self.active_tool = DrawingTool::Cursor;
@@ -1436,7 +1524,7 @@ impl DrawingTools {
                 operation,
                 anchor,
             } => {
-                if self.start_drawing_drag(id, target, operation, anchor) {
+                if self.start_drawing_drag(id, target, operation, anchor, reserve_id) {
                     DrawingUpdate::GestureStarted {
                         visual_changed: matches!(operation, DrawingDragOperation::Copy),
                     }
@@ -1709,6 +1797,7 @@ impl DrawingTools {
         &mut self,
         anchor: DrawingAnchor,
         settings: &DrawingSettings,
+        reserve_id: &mut impl FnMut() -> Option<DrawingId>,
     ) -> bool {
         if !self.accepts_anchor(anchor) {
             return false;
@@ -1746,16 +1835,18 @@ impl DrawingTools {
                     settings
                         .style_defaults
                         .style_for(DrawingTool::HorizontalLine),
-                );
-                true
+                    reserve_id,
+                )
+                .is_some()
             }
             DrawingTool::VerticalLine => {
                 let object = DrawingObject::VerticalLine { x: anchor.x };
                 self.push_drawing(
                     object,
                     settings.style_defaults.style_for(DrawingTool::VerticalLine),
-                );
-                true
+                    reserve_id,
+                )
+                .is_some()
             }
         }
     }
@@ -1771,14 +1862,18 @@ impl DrawingTools {
         draft.update_anchor(anchor)
     }
 
-    fn commit_drawing_draft(&mut self, end: DrawingAnchor) -> Option<DrawingId> {
+    fn commit_drawing_draft(
+        &mut self,
+        end: DrawingAnchor,
+        reserve_id: &mut impl FnMut() -> Option<DrawingId>,
+    ) -> Option<DrawingId> {
         if !self.accepts_anchor(end) {
             return None;
         }
         let draft = self.take_draft()?;
         let (object, style) = draft.try_commit(end)?;
 
-        Some(self.push_drawing(object, style))
+        self.push_drawing(object, style, reserve_id)
     }
 
     fn cancel_drawing_draft(&mut self) -> bool {
@@ -1943,6 +2038,7 @@ impl DrawingTools {
         target: DrawingDragTarget,
         operation: DrawingDragOperation,
         anchor: DrawingAnchor,
+        reserve_id: &mut impl FnMut() -> Option<DrawingId>,
     ) -> bool {
         if !self.accepts_anchor(anchor) {
             return false;
@@ -1994,17 +2090,22 @@ impl DrawingTools {
         }
 
         if matches!(operation, DrawingDragOperation::Copy) {
+            let mut copies = Vec::with_capacity(dragged.len());
             for dragged in &mut dragged {
                 let Some(index) = self.drawing_index(dragged.id) else {
                     self.clear_drag();
                     return false;
                 };
                 let mut copy = self.drawings[index].clone();
-                let copy_id = self.allocate_drawing_id();
+                let Some(copy_id) = self.allocate_drawing_id(&copy.object, reserve_id) else {
+                    self.clear_drag();
+                    return false;
+                };
                 copy.id = copy_id;
-                self.drawings.push(copy);
+                copies.push(copy);
                 dragged.id = copy_id;
             }
+            self.drawings.extend(copies);
         }
 
         self.selected_drawings = dragged.iter().map(|d| d.id).collect();
@@ -2160,8 +2261,13 @@ impl DrawingTools {
         }
     }
 
-    fn push_drawing(&mut self, object: DrawingObject, style: DrawingStyle) -> DrawingId {
-        let id = self.allocate_drawing_id();
+    fn push_drawing(
+        &mut self,
+        object: DrawingObject,
+        style: DrawingStyle,
+        reserve_id: &mut impl FnMut() -> Option<DrawingId>,
+    ) -> Option<DrawingId> {
+        let id = self.allocate_drawing_id(&object, reserve_id)?;
 
         self.drawings.push(DrawingEntity {
             id,
@@ -2173,13 +2279,24 @@ impl DrawingTools {
 
         self.selected_drawings = vec![id];
         self.interaction = DrawingInteraction::Idle;
-        id
+        Some(id)
     }
 
-    fn allocate_drawing_id(&mut self) -> DrawingId {
-        let id = DrawingId(self.next_drawing_id.max(1));
-        self.next_drawing_id = self.next_drawing_id.wrapping_add(1).max(1);
-        id
+    fn allocate_drawing_id(
+        &mut self,
+        object: &DrawingObject,
+        reserve_id: &mut impl FnMut() -> Option<DrawingId>,
+    ) -> Option<DrawingId> {
+        if !self.tick_mode && object.is_shareable() {
+            return reserve_id();
+        }
+
+        let id = DrawingId(self.next_drawing_id);
+        if id.is_shared() {
+            return None;
+        }
+        self.next_drawing_id += 1;
+        Some(id)
     }
 }
 
