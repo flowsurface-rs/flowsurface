@@ -22,7 +22,7 @@ impl Resume {
 }
 
 pub(super) struct Replay {
-    history: DepthHistorySnapshot,
+    history: Box<data::store::DepthReplay>,
     grid_start: UnixMs,
     norm: DepthProjection,
     range: view::NormRange,
@@ -37,11 +37,10 @@ impl Replay {
         scale: f32,
         deadline: Instant,
     ) -> bool {
-        let bounds = grid.replay_bounds(self.history.projection.step, self.range);
-        let p = self.history.projection;
-        let watermark = self.history.watermark;
+        let p = self.history.projection();
+        let watermark = self.history.watermark();
         self.history
-            .replay_slice(bounds, |mut update, book| {
+            .advance(|mut update, book| {
                 if update.time >= self.grid_start {
                     update.discontinuity |= std::mem::take(&mut self.missing);
                     grid.replay_column(p, update, book, scale, self.range);
@@ -94,7 +93,11 @@ impl HeatmapShader {
         let norm_start = self.depth_norm.peaks.resume(range, norm);
         p.start = grid_start.min(norm_start.unwrap_or(grid_start));
         Replay {
-            history: history.snapshot(p),
+            history: Box::new(
+                history
+                    .snapshot(p)
+                    .into_replay(grid.replay_bounds(p.step, range)),
+            ),
             grid_start,
             norm,
             range,
@@ -133,20 +136,22 @@ impl HeatmapShader {
                 || self.depth_grid.should_recenter(center, self.step)
             {
                 self.resume = Resume::Requested;
-            } else if replay.history.watermark == latest.seq {
+            } else if replay.history.watermark() == latest.seq {
                 break;
             } else {
                 // Keep the same normalization range while draining updates that arrived mid-replay.
-                let p = replay.history.projection;
+                let p = replay.history.projection();
                 let start = p.end.floor_to(p.interval);
                 replay.grid_start = start;
                 replay.missing = history.oldest_time().floor_to(p.interval) > start;
                 replay.norm.end = latest.time;
-                replay.history = history.snapshot(DepthProjection {
-                    start,
-                    end: latest.time,
-                    ..p
-                });
+                *replay.history = history
+                    .snapshot(DepthProjection {
+                        start,
+                        end: latest.time,
+                        ..p
+                    })
+                    .into_replay(self.depth_grid.replay_bounds(p.step, replay.range));
             }
             if Instant::now() >= deadline {
                 return false;
