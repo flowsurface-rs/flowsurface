@@ -8,6 +8,7 @@ mod uniform;
 use super::Message;
 use crate::window::PixelRatio;
 use cell::Cell;
+pub use cell::ZoomAxis;
 use exchange::unit::{Price, PriceStep};
 use pipeline::DrawItem;
 use pipeline::Pipeline;
@@ -106,7 +107,7 @@ impl Scene {
         let cell = Cell::default();
 
         let mut params = ParamsUniform::default();
-        params.set_cell_world(cell.width_world(), cell.height_world());
+        params.set_cell_px(cell.width_px(), cell.height_px());
 
         Self {
             id: next_scene_id(),
@@ -166,8 +167,8 @@ impl Scene {
         self.heatmap_upload = Some((generation, upload));
     }
 
-    /// Is the *profile start boundary* (world x=0) visible on screen?
-    /// Uses the camera's full world->screen mapping (includes right_pad_frac).
+    /// Is the *profile start boundary* (chart x=0) visible on screen?
+    /// Uses the camera's full chart->screen mapping (includes right_pad_frac).
     #[inline]
     pub fn profile_start_visible_x0(&self, viewport_size: iced::Size) -> bool {
         let [vw_px, vh_px] = viewport_size.into();
@@ -176,20 +177,20 @@ impl Scene {
             return true;
         }
 
-        let y = self.camera.offset[1];
-        let [sx, _sy] = self.camera.world_to_screen(0.0, y, vw_px, vh_px);
+        let y = self.camera.offset_px[1];
+        let [sx, _sy] = self.camera.chart_to_screen(0.0, y, vw_px, vh_px);
 
         sx.is_finite() && (0.0..=vw_px).contains(&sx)
     }
 
     pub fn set_default_column_width(&mut self) {
         self.cell.set_default_width();
-        self.sync_cell_world_uniform();
+        self.sync_cell_px_uniform();
     }
 
-    fn sync_cell_world_uniform(&mut self) {
+    fn sync_cell_px_uniform(&mut self) {
         self.params
-            .set_cell_world(self.cell.width_world(), self.cell.height_world());
+            .set_cell_px(self.cell.width_px(), self.cell.height_px());
     }
 
     /// Synchronizes heatmap texture parameters with the depth grid state
@@ -262,39 +263,45 @@ impl Scene {
         }
     }
 
-    pub fn zoom_column_world_keep_screen_anchor(
+    pub fn zoom_at(
         &mut self,
+        axis: ZoomAxis,
         factor: f32,
-        anchor_screen_x: f32,
-        vw_px: f32,
-    ) {
-        self.camera.zoom_column_world_keep_screen_anchor(
-            factor,
-            anchor_screen_x,
-            vw_px,
-            &mut self.cell,
-        );
+        anchor: iced::Point,
+        size: iced::Size,
+    ) -> bool {
+        if !factor.is_finite()
+            || factor <= 0.
+            || !anchor.x.is_finite()
+            || !anchor.y.is_finite()
+            || !size.width.is_finite()
+            || !size.height.is_finite()
+            || size.width <= 1.
+            || size.height <= 1.
+        {
+            return false;
+        }
 
-        self.sync_cell_world_uniform();
-    }
+        let old = self.cell;
+        self.cell.zoom(axis, factor);
+        let ratio_x = self.cell.width_px() / old.width_px();
+        let ratio_y = self.cell.height_px() / old.height_px();
+        if ratio_x == 1.0 && ratio_y == 1.0 {
+            return false;
+        }
 
-    pub fn zoom_row_h_at(&mut self, factor: f32, cursor_y: f32, vh_px: f32) {
-        self.camera
-            .zoom_row_h_at(factor, cursor_y, vh_px, &mut self.cell);
-
-        self.sync_cell_world_uniform();
-    }
-
-    pub fn zoom_column_world_at(&mut self, factor: f32, cursor_x: f32, vw_px: f32) {
-        self.camera
-            .zoom_column_world_at(factor, cursor_x, vw_px, &mut self.cell);
-
-        self.sync_cell_world_uniform();
+        let [x, y] = self
+            .camera
+            .screen_to_chart(anchor.x, anchor.y, size.width, size.height);
+        self.camera.offset_px[0] += x * (ratio_x - 1.0);
+        self.camera.offset_px[1] += y * (ratio_y - 1.0);
+        self.sync_cell_px_uniform();
+        true
     }
 
     pub fn price_at_center(&self, base_price: Price, step: PriceStep) -> Option<Price> {
         self.camera
-            .price_at_center(self.cell.height_world(), base_price, step)
+            .price_at_center(self.cell.height_px(), base_price, step)
     }
 }
 

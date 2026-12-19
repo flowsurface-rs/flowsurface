@@ -1,9 +1,5 @@
 use super::AxisInteraction;
-use crate::widget::chart::heatmap::{
-    Message,
-    ui::{AXIS_TEXT_SIZE, AxisZoomAnchor},
-    view::TimeView,
-};
+use crate::widget::chart::heatmap::{Message, ui::AXIS_TEXT_SIZE, view::TimeView};
 use data::config::timezone::TimeLabelKind;
 
 use iced::{Rectangle, Renderer, Theme, widget::canvas};
@@ -62,26 +58,12 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
                     state.previous_click = None;
                 }
 
-                let use_world_anchor = self.is_x0_visible == Some(true);
-
-                let zoom_anchor = if use_world_anchor {
-                    let vw = self.plot_bounds.map(|r| r.width).unwrap_or(bounds.width);
-                    let x0_screen = self.time.camera.world_to_screen_x(0.0, vw);
-
-                    Some(AxisZoomAnchor::World {
-                        world: 0.0,
-                        screen: x0_screen,
-                    })
+                let width = self.plot_bounds.map(|r| r.width).unwrap_or(bounds.width);
+                let zoom_anchor = Some(if self.is_x0_visible == Some(true) {
+                    self.time.camera.chart_to_screen_x(0., width)
                 } else {
-                    // When the live edge (x=0) is not visible, anchor drag-zoom to
-                    // the rightmost visible column (right edge of viewport) so
-                    // zooming expands/contracts from the right edge.
-                    let vw = self.plot_bounds.map(|r| r.width).unwrap_or(bounds.width);
-                    Some(AxisZoomAnchor::World {
-                        world: 0.0,
-                        screen: vw,
-                    })
-                };
+                    width
+                });
 
                 state.interaction = AxisInteraction::Panning {
                     last_position: p,
@@ -108,23 +90,9 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
                         .exp()
                         .clamp(0.01, 100.0);
 
-                    match *zoom_anchor {
-                        Some(AxisZoomAnchor::World { screen, .. }) => {
-                            Some(canvas::Action::publish(Message::DragZoomAxisXKeepAnchor {
-                                factor,
-                                anchor_screen_x: screen,
-                                viewport_w: vw,
-                            }))
-                        }
-                        Some(AxisZoomAnchor::Cursor { screen }) => {
-                            Some(canvas::Action::publish(Message::ScrolledAxisX {
-                                factor,
-                                cursor_x: screen,
-                                viewport_w: bounds.width,
-                            }))
-                        }
-                        None => None,
-                    }
+                    zoom_anchor.map(|cursor_x| {
+                        canvas::Action::publish(Message::ScrolledAxisX { factor, cursor_x })
+                    })
                 } else {
                     None
                 }
@@ -135,7 +103,6 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
                 Some(canvas::Action::publish(Message::ScrolledAxisX {
                     factor: super::wheel_zoom_factor(*delta),
                     cursor_x: cursor_rel_pos.x,
-                    viewport_w: bounds.width,
                 }))
             }
             _ => None,
@@ -151,8 +118,8 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         if self.time.interval_ms == 0
-            || !self.time.column_world.is_finite()
-            || self.time.column_world <= 0.0
+            || !self.time.column_px.is_finite()
+            || self.time.column_px <= 0.0
         {
             return vec![];
         }
@@ -163,8 +130,7 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
             let vh = bounds.height;
 
             let vh_f = vh as f64;
-            let cam_sx_f = self.time.camera.scale() as f64;
-            let col_f = self.time.column_world as f64;
+            let col_f = self.time.column_px as f64;
             let aggr_time_ms = i64::try_from(self.time.interval_ms).unwrap_or(i64::MAX);
 
             let phase = {
@@ -176,15 +142,15 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
                 phase.clamp(0.0, PHASE_MAX)
             };
 
-            let (x_world_left_f32, x_world_right_f32) = self.time.camera.x_world_bounds(vw);
-            let x_world_left = x_world_left_f32 as f64;
-            let x_world_right = x_world_right_f32 as f64;
+            let (x_px_left_f32, x_px_right_f32) = self.time.camera.x_px_bounds(vw);
+            let x_px_left = x_px_left_f32 as f64;
+            let x_px_right = x_px_right_f32 as f64;
 
             let inv_col = 1.0f64 / col_f.max(COL_EPS);
 
             let latest_bucket: i64 = self.time.latest_bucket;
             let (b_min0, b_max0) =
-                bucket_bounds(x_world_left, x_world_right, inv_col, phase, latest_bucket);
+                bucket_bounds(x_px_left, x_px_right, inv_col, phase, latest_bucket);
 
             let fmt = {
                 let visible_buckets0 = (b_max0 - b_min0).max(0);
@@ -197,23 +163,18 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
 
             let half_label_w_px = 0.5 * approx_text_width_px(max_label_chars(fmt));
             let draw_margin_px = half_label_w_px + DRAW_MARGIN_EXTRA_PX;
-            let draw_margin_world = (draw_margin_px as f64) / cam_sx_f.max(COL_EPS);
+            let margin_chart = draw_margin_px as f64;
 
-            let x_world_left_p = x_world_left - draw_margin_world;
-            let x_world_right_p = x_world_right + draw_margin_world;
+            let x_px_left_p = x_px_left - margin_chart;
+            let x_px_right_p = x_px_right + margin_chart;
 
-            let (b_min, b_max) = bucket_bounds(
-                x_world_left_p,
-                x_world_right_p,
-                inv_col,
-                phase,
-                latest_bucket,
-            );
+            let (b_min, b_max) =
+                bucket_bounds(x_px_left_p, x_px_right_p, inv_col, phase, latest_bucket);
 
             let text_color = palette.background.base.text;
 
-            let world_to_screen_x =
-                |world_x: f64| -> f32 { self.time.camera.world_to_screen_x(world_x as f32, vw) };
+            let chart_to_screen_x =
+                |chart_x: f64| -> f32 { self.time.camera.chart_to_screen_x(chart_x as f32, vw) };
 
             let y = (0.5 * vh_f) as f32;
 
@@ -257,7 +218,7 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
             };
 
             let every = {
-                let px_per_bucket = (col_f * cam_sx_f).max(1e-9);
+                let px_per_bucket = (col_f).max(1e-9);
                 let rough = (TARGET_LABEL_SPACING_PX as f64 / px_per_bucket)
                     .ceil()
                     .max(1.0);
@@ -272,8 +233,8 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
             while b <= b_max {
                 let rel = b - latest_bucket;
 
-                let world_x = ((rel as f64) - phase) * col_f;
-                let x_px = world_to_screen_x(world_x);
+                let chart_x = ((rel as f64) - phase) * col_f;
+                let x_px = chart_to_screen_x(chart_x);
 
                 if x_px >= -draw_margin_px && x_px <= (vw + draw_margin_px) {
                     let t_ms = b.saturating_mul(aggr_time_ms);
@@ -406,14 +367,14 @@ fn approx_text_width_px(chars: usize) -> f32 {
 }
 
 fn bucket_bounds(
-    x_world_left: f64,
-    x_world_right: f64,
+    x_px_left: f64,
+    x_px_right: f64,
     inv_col: f64,
     phase: f64,
     latest_bucket: i64,
 ) -> (i64, i64) {
-    let u_min = ((x_world_left * inv_col) + phase + BUCKET_EPS).floor() as i64;
-    let u_max = ((x_world_right * inv_col) + phase - BUCKET_EPS).ceil() as i64;
+    let u_min = ((x_px_left * inv_col) + phase + BUCKET_EPS).floor() as i64;
+    let u_max = ((x_px_right * inv_col) + phase - BUCKET_EPS).ceil() as i64;
 
     (
         latest_bucket.saturating_add(u_min),

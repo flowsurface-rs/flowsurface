@@ -214,7 +214,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
                 let strip_h_px = self
                     .geometry
-                    .map(|g| (g.volume_strip_height_world * self.scene.camera.scale()).max(0.0))
+                    .map(|g| (g.volume_strip_height_px).max(0.0))
                     .unwrap_or(0.0)
                     .clamp(0.0, bounds.height);
                 let strip_top_y = (bounds.height - strip_h_px).clamp(0.0, bounds.height);
@@ -239,21 +239,19 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 }
 
                 // Depth profile denom label:
-                // anchored to the *world-space end* of the profile scale (x = profile_max_w_world).
+                // anchored to the *chart-space end* of the profile scale (x = profile_max_w_px).
                 if let Some(qty) = self.depth_profile_max_qty {
                     let vw_px = bounds.width;
 
-                    let profile_max_w_world = self
+                    let profile_max_w_px = self
                         .geometry
-                        .map(|g| g.depth_profile_max_width_world)
+                        .map(|g| g.depth_profile_max_width_px)
                         .unwrap_or(0.0);
 
-                    if profile_max_w_world > 0.0 {
-                        // Profile ends at world x = profile_max_w_world (since it starts at x=0)
-                        let profile_end_px_x = self
-                            .scene
-                            .camera
-                            .world_to_screen_x(profile_max_w_world, vw_px);
+                    if profile_max_w_px > 0.0 {
+                        // Profile ends at chart x = profile_max_w_px (since it starts at x=0)
+                        let profile_end_px_x =
+                            self.scene.camera.chart_to_screen_x(profile_max_w_px, vw_px);
 
                         // Only draw if visible.
                         if (0.0..=vw_px).contains(&profile_end_px_x) {
@@ -275,27 +273,26 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 }
 
                 // Trade profile denom label:
-                // anchored to the *world-space end* of the volume-profile zone.
+                // anchored to the *chart-space end* of the volume-profile zone.
                 if let Some(qty) = self.volume_profile_max_qty {
                     let vw_px = bounds.width;
 
-                    let left_edge_world = self.geometry.map(|g| g.left_edge_world);
-                    let volume_profile_max_w_world =
-                        self.geometry.map(|g| g.volume_profile_max_width_world);
+                    let left_edge_px = self.geometry.map(|g| g.left_edge_px);
+                    let volume_profile_max_w_px =
+                        self.geometry.map(|g| g.volume_profile_max_width_px);
 
-                    if let (Some(left_edge_world), Some(volume_profile_max_w_world)) =
-                        (left_edge_world, volume_profile_max_w_world)
-                        && left_edge_world.is_finite()
-                        && volume_profile_max_w_world.is_finite()
-                        && volume_profile_max_w_world > 0.0
+                    if let (Some(left_edge_px), Some(volume_profile_max_w_px)) =
+                        (left_edge_px, volume_profile_max_w_px)
+                        && left_edge_px.is_finite()
+                        && volume_profile_max_w_px.is_finite()
+                        && volume_profile_max_w_px > 0.0
                     {
-                        let volume_profile_end_world_x =
-                            left_edge_world + volume_profile_max_w_world;
+                        let volume_profile_end_chart_x = left_edge_px + volume_profile_max_w_px;
 
                         let end_px_x = self
                             .scene
                             .camera
-                            .world_to_screen_x(volume_profile_end_world_x, vw_px);
+                            .chart_to_screen_x(volume_profile_end_chart_x, vw_px);
 
                         if end_px_x.is_finite() && (0.0..=vw_px).contains(&end_px_x) {
                             let tx = (end_px_x - OVERLAY_LABEL_PAD_PX).clamp(0.0, vw_px);
@@ -328,8 +325,8 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
         };
 
         let tooltip = self.tooltip_cache.draw(renderer, bounds.size(), |frame| {
-            let cell_width = self.scene.cell.width_world();
-            let cell_height = self.scene.cell.height_world();
+            let cell_width = self.scene.cell.width_px();
+            let cell_height = self.scene.cell.height_px();
 
             let tex_w = self.depth_grid.tex_w() as i64;
             let tex_h = self.depth_grid.tex_h() as i64;
@@ -343,36 +340,36 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 return;
             }
 
-            let [world_x, world_y] =
+            let [chart_x, chart_y] =
                 self.scene
                     .camera
-                    .screen_to_world(local_x, local_y, bounds.width, bounds.height);
+                    .screen_to_chart(local_x, local_y, bounds.width, bounds.height);
 
-            let x_bin_rel_f = (world_x / cell_width) + origin0;
+            let x_bin_rel_f = (chart_x / cell_width) + origin0;
             if !x_bin_rel_f.is_finite() {
                 return;
             }
 
             let x_bin_rel = x_bin_rel_f.round();
-            let snapped_world_x = (x_bin_rel - origin0) * cell_width;
+            let snapped_chart_x = (x_bin_rel - origin0) * cell_width;
 
             let steps_per_y_bin = self.scene.params.steps_per_y_bin();
             let base_rel_y_bin = {
-                let steps_at_y = super::step_floor_from_world_y(world_y, cell_height);
+                let steps_at_y = super::step_floor_from_chart_y(chart_y, cell_height);
                 steps_at_y / steps_per_y_bin.max(1)
             };
 
-            let snapped_world_y =
-                super::world_y_for_y_bin_center(base_rel_y_bin, steps_per_y_bin, cell_height);
+            let snapped_chart_y =
+                super::chart_y_for_y_bin_center(base_rel_y_bin, steps_per_y_bin, cell_height);
 
             let snap_px_x = self
                 .scene
                 .camera
-                .world_to_screen_x(snapped_world_x, bounds.width);
+                .chart_to_screen_x(snapped_chart_x, bounds.width);
             let snap_px_y =
                 self.scene
                     .camera
-                    .world_to_screen_y(snapped_world_y, bounds.width, bounds.height);
+                    .chart_to_screen_y(snapped_chart_y, bounds.width, bounds.height);
 
             let x = (snap_px_x.round() + 0.5).clamp(0.0, bounds.width);
             let y = (snap_px_y.round() + 0.5).clamp(0.0, bounds.height);
@@ -753,26 +750,26 @@ impl<'a> OverlayCanvas<'a> {
         let left_bucket = base_bucket_abs.saturating_add(min_col);
         let right_bucket_excl = base_bucket_abs.saturating_add(max_col.saturating_add(1));
 
-        let left_world_x = (((left_bucket - self.scroll_ref_bucket) as f32) - origin0) * cell_width;
-        let right_world_x =
+        let left_chart_x = (((left_bucket - self.scroll_ref_bucket) as f32) - origin0) * cell_width;
+        let right_chart_x =
             (((right_bucket_excl - self.scroll_ref_bucket) as f32) - origin0) * cell_width;
 
         let min_rel_y_bin = base_rel_y_bin.saturating_add(min_row);
         let max_rel_y_bin = base_rel_y_bin.saturating_add(max_row);
-        let y_bin_h_world = (steps_per_y_bin.max(1) as f32) * cell_height;
+        let y_bin_h_px = (steps_per_y_bin.max(1) as f32) * cell_height;
 
-        let top_world_y = -((max_rel_y_bin as f32 + 1.0) * y_bin_h_world);
-        let bottom_world_y = -((min_rel_y_bin as f32) * y_bin_h_world);
+        let top_chart_y = -((max_rel_y_bin as f32 + 1.0) * y_bin_h_px);
+        let bottom_chart_y = -((min_rel_y_bin as f32) * y_bin_h_px);
 
-        let [x0_px, y0_px] = self.scene.camera.world_to_screen(
-            left_world_x,
-            top_world_y,
+        let [x0_px, y0_px] = self.scene.camera.chart_to_screen(
+            left_chart_x,
+            top_chart_y,
             bounds.width,
             bounds.height,
         );
-        let [x1_px, y1_px] = self.scene.camera.world_to_screen(
-            right_world_x,
-            bottom_world_y,
+        let [x1_px, y1_px] = self.scene.camera.chart_to_screen(
+            right_chart_x,
+            bottom_chart_y,
             bounds.width,
             bounds.height,
         );

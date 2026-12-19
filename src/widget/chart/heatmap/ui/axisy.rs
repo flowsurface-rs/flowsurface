@@ -44,7 +44,7 @@ impl LabelKind {
 
 impl AxisYLabelCanvas<'_> {
     fn cursor_step(&self, y: f32, bounds: Rectangle) -> i64 {
-        super::step_center_pos_from_world_y(self.px_to_world_y(y, bounds), self.row_h).round()
+        super::step_center_pos_from_chart_y(self.px_to_chart_y(y, bounds), self.row_h).round()
             as i64
     }
 
@@ -58,18 +58,18 @@ impl AxisYLabelCanvas<'_> {
             .saturating_sub(self.base_price?)
             .round_to_step(self.step);
         let step = offset.units.checked_div(self.step.units)?;
-        let y = self.world_to_px_y(super::world_y_for_step_center(step, self.row_h), bounds);
+        let y = self.chart_to_px_y(super::chart_y_for_step_center(step, self.row_h), bounds);
         (0.0..=bounds.height).contains(&y).then_some((step, y))
     }
 
-    fn world_to_px_y(&self, y_world: f32, bounds: Rectangle) -> f32 {
+    fn chart_to_px_y(&self, y_px: f32, bounds: Rectangle) -> f32 {
         self.camera
-            .world_to_screen_y(y_world, bounds.width, bounds.height)
+            .chart_to_screen_y(y_px, bounds.width, bounds.height)
     }
 
-    fn px_to_world_y(&self, y_px: f32, bounds: Rectangle) -> f32 {
+    fn px_to_chart_y(&self, y_px: f32, bounds: Rectangle) -> f32 {
         self.camera
-            .screen_to_world_y(y_px, bounds.width, bounds.height)
+            .screen_to_chart_y(y_px, bounds.width, bounds.height)
     }
 
     pub fn width(base_price: Option<Price>, label_precision: MinTicksize) -> Option<iced::Length> {
@@ -121,7 +121,6 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
                     Some(canvas::Action::publish(Message::ScrolledAxisY {
                         factor,
                         cursor_y: bounds.height * 0.5, // anchor at viewport center
-                        viewport_h: bounds.height,
                     }))
                 } else {
                     None
@@ -133,7 +132,6 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
                 Some(canvas::Action::publish(Message::ScrolledAxisY {
                     factor: super::wheel_zoom_factor(*delta),
                     cursor_y: p.y,
-                    viewport_h: bounds.height,
                 }))
             }
             _ => None,
@@ -148,8 +146,7 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let cam_sy = self.camera.scale();
-        if !self.row_h.is_finite() || self.row_h <= 0.0 || !cam_sy.is_finite() || cam_sy <= 0.0 {
+        if !self.row_h.is_finite() || self.row_h <= 0.0 {
             return vec![];
         }
 
@@ -162,8 +159,8 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
         let tick_labels = self.cache.draw(renderer, bounds.size(), |frame| {
             let row_h = self.row_h;
 
-            let y_world_top = self.px_to_world_y(0.0, bounds);
-            let y_world_bottom = self.px_to_world_y(bounds.height, bounds);
+            let y_px_top = self.px_to_chart_y(0.0, bounds);
+            let y_px_bottom = self.px_to_chart_y(bounds.height, bounds);
 
             let step = PriceStep {
                 units: self.step.units.max(1),
@@ -180,8 +177,8 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
                     })
             };
 
-            let step_at_top = super::step_center_pos_from_world_y(y_world_top, row_h);
-            let step_at_bottom = super::step_center_pos_from_world_y(y_world_bottom, row_h);
+            let step_at_top = super::step_center_pos_from_chart_y(y_px_top, row_h);
+            let step_at_bottom = super::step_center_pos_from_chart_y(y_px_bottom, row_h);
 
             let lowest_step = step_at_top.min(step_at_bottom).floor() as i64;
             let highest_step = step_at_top.max(step_at_bottom).ceil() as i64;
@@ -227,9 +224,8 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
                     .map(|p| self.cursor_step(p.y, bounds))
                     .or(self.linked_step)
                     .map(|step_at_cursor| {
-                        let y_world_for_step =
-                            super::world_y_for_step_center(step_at_cursor, row_h);
-                        let y_px = self.world_to_px_y(y_world_for_step, bounds);
+                        let y_px_for_step = super::chart_y_for_step_center(step_at_cursor, row_h);
+                        let y_px = self.chart_to_px_y(y_px_for_step, bounds);
 
                         let price_at_cursor = price_at_step(step_at_cursor);
                         let label_at_cursor = axis.format(price_at_cursor);
@@ -243,8 +239,8 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
 
             // Base price label (secondary priority)
             let base_step: i64 = 0;
-            let y_world_base = super::world_y_for_step_center(base_step, row_h);
-            let y_px_base = self.world_to_px_y(y_world_base, bounds);
+            let y_px_base = super::chart_y_for_step_center(base_step, row_h);
+            let y_px_base = self.chart_to_px_y(y_px_base, bounds);
 
             let price_base = price_at_step(base_step);
             let label_base = axis.format(price_base);
@@ -263,8 +259,8 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
 
                 if rel_units % step.units == 0 {
                     let s = rel_units / step.units;
-                    let y_world = super::world_y_for_step_center(s, row_h);
-                    let y_px = self.world_to_px_y(y_world, bounds);
+                    let y_px = super::chart_y_for_step_center(s, row_h);
+                    let y_px = self.chart_to_px_y(y_px, bounds);
 
                     if (0.0..=bounds.height).contains(&y_px) {
                         let label = axis.format_units(tick_units);

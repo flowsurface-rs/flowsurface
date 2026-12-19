@@ -1,3 +1,4 @@
+use crate::widget::chart::heatmap::scene::ZoomAxis;
 mod rebuild;
 mod resume;
 use crate::widget::chart::heatmap::{
@@ -186,6 +187,28 @@ impl HeatmapShader {
         }
     }
 
+    fn zoom_at(&mut self, axis: ZoomAxis, factor: f32, anchor: iced::Point) {
+        let Some(size) = self.viewport_size_px() else {
+            return;
+        };
+        if !self.scene.zoom_at(axis, factor, anchor, size) {
+            return;
+        }
+        match axis {
+            ZoomAxis::Horizontal => self.canvas_invalidation.mark_axis_x_motion(),
+            ZoomAxis::Vertical => self.canvas_invalidation.mark_axis_y_motion(),
+            ZoomAxis::Both => self.canvas_invalidation.mark_axes_motion(),
+        }
+        let resumed = axis != ZoomAxis::Vertical && self.try_resume_if_x0_visible();
+        self.try_rebuild_instances();
+        if axis != ZoomAxis::Horizontal {
+            self.force_rebuild_if_ybin_changed();
+        }
+        if !resumed {
+            self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
+        }
+    }
+
     pub fn update(&mut self, message: Message) {
         match message {
             Message::IndicatorYRangeChanged { kind, range } => {
@@ -202,32 +225,9 @@ impl HeatmapShader {
 
                 self.rebuild_policy = self.rebuild_policy.promote_to_immediate();
             }
-            Message::DragZoomAxisXKeepAnchor {
-                factor,
-                anchor_screen_x,
-                viewport_w,
-            } => {
-                self.scene.zoom_column_world_keep_screen_anchor(
-                    factor,
-                    anchor_screen_x,
-                    viewport_w,
-                );
-                self.canvas_invalidation.mark_axis_x_motion();
-
-                let resumed = self.try_resume_if_x0_visible();
-                self.try_rebuild_instances();
-                if !resumed {
-                    self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                }
-            }
             Message::PanDeltaPx(delta_px) => {
-                let cam_scale = self.scene.camera.scale();
-
-                let dx_world = delta_px.x / cam_scale;
-                let dy_world = delta_px.y / cam_scale;
-
-                self.scene.camera.offset[0] -= dx_world;
-                self.scene.camera.offset[1] -= dy_world;
+                self.scene.camera.offset_px[0] -= delta_px.x;
+                self.scene.camera.offset_px[1] -= delta_px.y;
                 self.canvas_invalidation.mark_axes_motion();
 
                 let resumed = self.try_resume_if_x0_visible();
@@ -236,68 +236,17 @@ impl HeatmapShader {
                     self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
                 }
             }
-            Message::ZoomAt { factor, cursor } => {
-                let Some(size) = self.viewport_size_px() else {
-                    return;
-                };
-
-                let current_scale = self.scene.camera.scale();
-                let desired_scale = current_scale * factor;
-
-                let Some((min_scale, max_scale)) = self.scene.cell.camera_scale_bounds_for_pixels()
-                else {
-                    return;
-                };
-
-                let target_scale = desired_scale.clamp(min_scale, max_scale);
-
-                self.scene.camera.zoom_at_cursor_to_scale(
-                    target_scale,
-                    cursor.x,
-                    cursor.y,
-                    size.width,
-                    size.height,
-                );
-                self.canvas_invalidation.mark_axes_motion();
-
-                let resumed = self.try_resume_if_x0_visible();
-                self.try_rebuild_instances();
-                self.force_rebuild_if_ybin_changed();
-
-                if !resumed {
-                    self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                }
+            Message::ZoomAt { factor, cursor } => self.zoom_at(ZoomAxis::Both, factor, cursor),
+            Message::ScrolledAxisY { factor, cursor_y } => {
+                self.zoom_at(ZoomAxis::Vertical, factor, iced::Point::new(0.0, cursor_y))
             }
-            Message::ScrolledAxisY {
+            Message::ScrolledAxisX { factor, cursor_x } => self.zoom_at(
+                ZoomAxis::Horizontal,
                 factor,
-                cursor_y,
-                viewport_h,
-            } => {
-                self.scene.zoom_row_h_at(factor, cursor_y, viewport_h);
-                self.canvas_invalidation.mark_axis_y_motion();
-
-                self.try_rebuild_instances();
-                self.force_rebuild_if_ybin_changed();
-
-                self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-            }
-            Message::ScrolledAxisX {
-                factor,
-                cursor_x,
-                viewport_w,
-            } => {
-                self.scene
-                    .zoom_column_world_at(factor, cursor_x, viewport_w);
-                self.canvas_invalidation.mark_axis_x_motion();
-
-                let resumed = self.try_resume_if_x0_visible();
-                self.try_rebuild_instances();
-                if !resumed {
-                    self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                }
-            }
+                iced::Point::new(cursor_x, 0.0),
+            ),
             Message::AxisYDoubleClicked => {
-                self.scene.camera.offset[1] = 0.0;
+                self.scene.camera.offset_px[1] = 0.0;
                 self.canvas_invalidation.mark_axis_y_motion();
 
                 self.try_rebuild_instances();
@@ -454,7 +403,7 @@ impl HeatmapShader {
             camera: &self.scene.camera,
             latest_bucket: (self.anchor.render_latest_time() / interval_ms) as i64,
             interval_ms,
-            column_world: self.scene.cell.width_world(),
+            column_px: self.scene.cell.width_px(),
             phase: self.anchor.x_phase_bucket(),
         }
     }
@@ -468,7 +417,7 @@ impl HeatmapShader {
             camera: &self.scene.camera,
             base_price: self.anchor.effective_base_price(self.base_price),
             step: self.step,
-            row_h: self.scene.cell.height_world(),
+            row_h: self.scene.cell.height_px(),
             label_precision: self.ticker_info.min_ticksize,
         }
     }
@@ -560,8 +509,8 @@ impl HeatmapShader {
         let old_base = self.anchor.effective_base_price(self.base_price);
         let old_ms = self.trades.interval.to_milliseconds();
         let new_ms = interval.to_milliseconds();
-        self.scene.camera.offset[0] *= old_ms as f32 / new_ms as f32;
-        self.scene.camera.offset[1] *= self.step.units as f32 / step.units as f32;
+        self.scene.camera.offset_px[0] *= old_ms as f32 / new_ms as f32;
+        self.scene.camera.offset_px[1] *= self.step.units as f32 / step.units as f32;
         match &mut self.anchor {
             view::Anchor::Live {
                 scroll_ref_bucket,
@@ -599,8 +548,9 @@ impl HeatmapShader {
         if let (Some(old), Some(new)) =
             (old_base, self.anchor.effective_base_price(self.base_price))
         {
-            self.scene.camera.offset[1] += (new.units - old.units) as f32 / self.step.units as f32
-                * self.scene.cell.height_world();
+            self.scene.camera.offset_px[1] += (new.units - old.units) as f32
+                / self.step.units as f32
+                * self.scene.cell.height_px();
         }
 
         self.canvas_invalidation.apply(&self.canvas_caches);
@@ -1112,7 +1062,7 @@ impl HeatmapShader {
 
             if effective_window.steps_per_y_bin != heatmap_steps_per_y_bin {
                 effective_window.steps_per_y_bin = heatmap_steps_per_y_bin;
-                effective_window.y_bin_h_world =
+                effective_window.y_bin_h_px =
                     effective_window.row_h * (heatmap_steps_per_y_bin as f32);
             }
         }

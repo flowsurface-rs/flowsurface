@@ -22,12 +22,12 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let viewport = camera.b.xy;
+    let viewport = camera.viewport_px;
 
     let screen_xy = input.uv * viewport;
-    let world = screen_to_world(screen_xy);
+    let chart = screen_to_chart(screen_xy);
 
-    if (world.x > 0.0) {
+    if (chart.x > 0.0) {
         return vec4<f32>(0.0);
     }
 
@@ -42,7 +42,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let steps_at_y = i32(floor((-world.y) / max(row_h, 1e-12)));
+    let steps_at_y = i32(floor((-chart.y) / max(row_h, 1e-12)));
     let y_bin_rel = steps_at_y / steps_per_i;
     let y_start_bin = i32(params.heatmap_map.y);
     let yi = y_bin_rel - y_start_bin;
@@ -51,7 +51,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let latest_bucket_rel = i32(params.heatmap_map.x);
-    let render_rel = i32(floor(params.origin.x + (world.x / col_w)));
+    let render_rel = i32(floor(params.origin.x + (chart.x / col_w)));
 
     var bucket_rel_from_latest = render_rel - latest_bucket_rel;
     bucket_rel_from_latest = min(bucket_rel_from_latest, 0);
@@ -87,6 +87,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     c = c + (1.0 - a) * params.bid_rgb.xyz * bid_a;
     a = a + (1.0 - a) * bid_a;
 
-    let fade = fade_factor(world.x);
+    let fade = fade_factor(chart.x);
     return vec4<f32>(c * fade, a * fade);
 }

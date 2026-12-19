@@ -139,7 +139,7 @@ impl Panel {
         let tick = ticker.min_ticksize;
         let scale = kind.value_scale(indicators.config(), ticker);
 
-        let pixels_per_bucket = time.column_world * time.camera.scale();
+        let pixels_per_bucket = time.column_px;
         let min_group_pixels = 3.0;
         let buckets = (min_group_pixels
             / (pixels_per_bucket * pixel_ratio.value()).max(f32::EPSILON))
@@ -251,17 +251,20 @@ impl Panel {
             f64::from(bounds.height) * f64::from(pixel_ratio.value()),
         );
         let normalization_max = prepared.max.unwrap_or(1.0);
+        let pixels_per_unit;
         if let Some(range) = range {
-            camera.a[1] = (f64::from(bounds.height) * normalization_max / range.span()) as f32;
-            camera.a[3] = -(range.min_value() * 0.5 / normalization_max
-                + range.max_value() * 0.5 / normalization_max) as f32;
+            pixels_per_unit = (f64::from(bounds.height) * normalization_max / range.span()) as f32;
+            camera.center_px[1] = -(range.min_value() * 0.5 / normalization_max
+                + range.max_value() * 0.5 / normalization_max)
+                as f32;
         } else {
-            camera.a[1] = bounds.height.max(f32::EPSILON);
-            camera.a[3] = -0.5;
+            pixels_per_unit = bounds.height.max(f32::EPSILON);
+            camera.center_px[1] = -0.5;
         }
 
         let mut params = ParamsUniform::default();
-        params.set_cell_world(time.column_world, 1.0);
+        camera.center_px[1] *= pixels_per_unit;
+        params.set_cell_px(time.column_px, pixels_per_unit);
         params.set_palette_rgba(colors[0], colors[1]);
         params.set_origin_x((latest as i64 - first as i64) as f32 + time.phase);
 
@@ -346,7 +349,7 @@ impl shader::Primitive for Primitive {
         _: &shader::Viewport,
     ) {
         let mut camera = self.camera;
-        camera.b[3] = bounds.x;
+        camera.origin_x = bounds.x;
 
         let gpu = pipeline.panels.entry(self.id).or_insert_with(|| {
             let uniforms = GpuUniforms::new(device, &pipeline.layout, camera, self.params);

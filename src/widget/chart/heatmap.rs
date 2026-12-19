@@ -54,19 +54,12 @@ pub enum Message {
     ScrolledAxisY {
         factor: f32,
         cursor_y: f32,
-        viewport_h: f32,
     },
     AxisYDoubleClicked,
     AxisXDoubleClicked,
     ScrolledAxisX {
         factor: f32,
         cursor_x: f32,
-        viewport_w: f32,
-    },
-    DragZoomAxisXKeepAnchor {
-        factor: f32,
-        anchor_screen_x: f32,
-        viewport_w: f32,
     },
     CursorMoved(Option<iced::Point>),
     PauseBtnClicked,
@@ -423,7 +416,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 shell.publish(Message::ScrolledAxisX {
                     factor: ui::wheel_zoom_factor(*delta),
                     cursor_x: position.x - plot_bounds.x,
-                    viewport_w: plot_bounds.width,
                 });
                 shell.capture_event();
                 return;

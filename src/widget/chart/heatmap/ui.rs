@@ -16,21 +16,13 @@ const PAUSED_CTRL_BG_PAD_X: f32 = 6.0;
 const PAUSED_CTRL_BG_PAD_Y: f32 = 3.0;
 const PAUSED_CTRL_LABEL_WIDTH_FACTOR: f32 = 0.62;
 
-#[derive(Debug, Clone, Copy)]
-pub enum AxisZoomAnchor {
-    /// Keep a specific world coordinate (along the active axis) fixed at a given screen position.
-    World { world: f32, screen: f32 },
-    /// Zoom anchored to the captured cursor position (along the active axis).
-    Cursor { screen: f32 },
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 pub enum AxisInteraction {
     #[default]
     None,
     Panning {
         last_position: iced::Point,
-        zoom_anchor: Option<AxisZoomAnchor>,
+        zoom_anchor: Option<f32>,
     },
 }
 
@@ -181,19 +173,19 @@ impl CanvasInvalidation {
     }
 }
 
-fn step_center_pos_from_world_y(world_y: f32, row_h: f32) -> f32 {
-    (-(world_y) / row_h) - 0.5
+fn step_center_pos_from_chart_y(chart_y: f32, row_h: f32) -> f32 {
+    (-(chart_y) / row_h) - 0.5
 }
 
-fn world_y_for_step_center(step: i64, row_h: f32) -> f32 {
+fn chart_y_for_step_center(step: i64, row_h: f32) -> f32 {
     -((step as f32 + 0.5) * row_h)
 }
 
-fn step_floor_from_world_y(world_y: f32, row_h: f32) -> i64 {
-    ((-(world_y)) / row_h).floor() as i64
+fn step_floor_from_chart_y(chart_y: f32, row_h: f32) -> i64 {
+    ((-(chart_y)) / row_h).floor() as i64
 }
 
-fn world_y_for_y_bin_center(y_bin: i64, steps_per_y_bin: i64, row_h: f32) -> f32 {
+fn chart_y_for_y_bin_center(y_bin: i64, steps_per_y_bin: i64, row_h: f32) -> f32 {
     -((y_bin as f32 + 0.5) * (steps_per_y_bin.max(1) as f32) * row_h)
 }
 

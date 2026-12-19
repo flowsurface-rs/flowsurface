@@ -1,6 +1,6 @@
 use crate::widget::chart::heatmap::scene::{
     camera::Camera,
-    cell::{Cell, MIN_ROW_PX},
+    cell::{Cell, MIN_CELL_PX},
 };
 use data::store::{DepthHistoryView, DepthProjection};
 use exchange::adapter::MarketKind;
@@ -12,22 +12,22 @@ pub struct TimeView<'a> {
     pub camera: &'a Camera,
     pub latest_bucket: i64,
     pub interval_ms: u64,
-    pub column_world: f32,
+    pub column_px: f32,
     pub phase: f32,
 }
 
 impl TimeView<'_> {
     pub fn screen_x(self, time: UnixMs, width: f32) -> f32 {
         let bucket = (time.as_u64() / self.interval_ms.max(1)) as i64;
-        self.camera.world_to_screen_x(
-            ((bucket - self.latest_bucket) as f32 - self.phase) * self.column_world,
+        self.camera.chart_to_screen_x(
+            ((bucket - self.latest_bucket) as f32 - self.phase) * self.column_px,
             width,
         )
     }
 
     pub fn time_at_x(self, x: f32, width: f32) -> UnixMs {
-        let world = self.camera.screen_to_world_x(x, width);
-        let relative = (world / self.column_world.max(f32::EPSILON) + self.phase).round() as i64;
+        let chart = self.camera.screen_to_chart_x(x, width);
+        let relative = (chart / self.column_px.max(f32::EPSILON) + self.phase).round() as i64;
         UnixMs::new(
             (self.latest_bucket.saturating_add(relative).max(0) as u64)
                 .saturating_mul(self.interval_ms),
@@ -513,14 +513,14 @@ impl ViewConfig {
 
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayGeometry {
-    pub left_edge_world: f32,
-    pub right_edge_world: f32,
-    pub top_edge_world: f32,
-    pub bottom_edge_world: f32,
+    pub left_edge_px: f32,
+    pub right_edge_px: f32,
+    pub top_edge_px: f32,
+    pub bottom_edge_px: f32,
 
-    pub depth_profile_max_width_world: f32,
-    pub volume_profile_max_width_world: f32,
-    pub volume_strip_height_world: f32,
+    pub depth_profile_max_width_px: f32,
+    pub volume_profile_max_width_px: f32,
+    pub volume_strip_height_px: f32,
 }
 
 impl OverlayGeometry {
@@ -535,34 +535,25 @@ impl OverlayGeometry {
             return None;
         }
 
-        let cam_scale = camera.scale();
-        if !cam_scale.is_finite() || cam_scale <= 0.0 {
-            return None;
-        }
+        let (left_edge_px, right_edge_px) = camera.x_px_bounds(vw_px);
 
-        let right_edge_world = camera.right_edge(vw_px);
-        let left_edge_world = right_edge_world - (vw_px / cam_scale);
+        let y_center = camera.offset_px[1];
+        let half_h_px = vh_px * 0.5;
+        let top_edge_px = y_center - half_h_px;
+        let bottom_edge_px = y_center + half_h_px;
 
-        let y_center = camera.offset[1];
-        let half_h_world = (vh_px / cam_scale) * 0.5;
-        let top_edge_world = y_center - half_h_world;
-        let bottom_edge_world = y_center + half_h_world;
+        let visible_space_right_of_zero_px = right_edge_px.max(0.0);
 
-        let visible_space_right_of_zero_world = right_edge_world.max(0.0);
+        let depth_profile_max_width_px = {
+            let desired_profile_w_px = cfg.depth_profile_col_width_px.max(0.0);
 
-        let depth_profile_max_width_world = {
-            let desired_profile_w_world = cfg.depth_profile_col_width_px.max(0.0) / cam_scale;
-            let visible_space_right_of_zero_world = visible_space_right_of_zero_world.max(0.0);
-
-            if desired_profile_w_world > visible_space_right_of_zero_world {
-                let pad_world = DEPTH_PROFILE_RIGHT_PAD_PX / cam_scale;
-                (visible_space_right_of_zero_world - pad_world).max(0.0)
+            if desired_profile_w_px > visible_space_right_of_zero_px {
+                let pad_px = DEPTH_PROFILE_RIGHT_PAD_PX;
+                (visible_space_right_of_zero_px - pad_px).max(0.0)
             } else {
-                desired_profile_w_world
+                desired_profile_w_px
             }
         };
-
-        let visible_w_world = vw_px / cam_scale;
 
         let volume_profile_width_pct = if cfg.volume_profile_width_pct.is_finite() {
             cfg.volume_profile_width_pct.max(0.0)
@@ -577,13 +568,13 @@ impl OverlayGeometry {
         };
 
         Some(Self {
-            left_edge_world,
-            right_edge_world,
-            top_edge_world,
-            bottom_edge_world,
-            depth_profile_max_width_world,
-            volume_profile_max_width_world: (visible_w_world * volume_profile_width_pct).max(0.0),
-            volume_strip_height_world: ((vh_px * volume_strip_height_pct) / cam_scale).max(0.0),
+            left_edge_px,
+            right_edge_px,
+            top_edge_px,
+            bottom_edge_px,
+            depth_profile_max_width_px,
+            volume_profile_max_width_px: (vw_px * volume_profile_width_pct).max(0.0),
+            volume_strip_height_px: (vh_px * volume_strip_height_pct).max(0.0),
         })
     }
 }
@@ -611,10 +602,7 @@ pub struct ViewWindow {
     pub lowest: Price,
     pub highest: Price,
     pub row_h: f32,
-
-    // Camera scale (world->px)
-    pub cam_scale: f32,
-    pub column_width_world: f32,
+    pub column_width_px: f32,
 
     // Overlays
     pub volume_profile_max_width: f32,
@@ -622,12 +610,12 @@ pub struct ViewWindow {
     pub volume_area_max_height: f32,
     pub volume_area_bottom_y: f32,
 
-    // World x bounds
-    pub left_edge_world: f32,
+    // Chart x bounds
+    pub left_edge_px: f32,
 
     // Y downsampling
     pub steps_per_y_bin: i64,
-    pub y_bin_h_world: f32,
+    pub y_bin_h_px: f32,
 }
 
 impl ViewWindow {
@@ -641,27 +629,25 @@ impl ViewWindow {
             return None;
         }
 
-        let cam_scale = camera.scale();
-
         let overlay = OverlayGeometry::compute(camera, viewport_px, cfg.overlay_geometry_config())?;
 
-        // world x-range visible (plus margins)
-        let x_max = overlay.right_edge_world;
-        let x_min = overlay.left_edge_world;
+        // chart x-range visible (plus margins)
+        let x_max = overlay.right_edge_px;
+        let x_min = overlay.left_edge_px;
 
-        let col_w_world = input.cell.width_world();
+        let col_w_px = input.cell.width_px();
 
         // Strict buckets (what is actually visible)
-        let bucket_min_strict = (x_min / col_w_world).floor() as i64;
-        let bucket_max_strict = (x_max / col_w_world).ceil() as i64;
+        let bucket_min_strict = (x_min / col_w_px).floor() as i64;
+        let bucket_max_strict = (x_max / col_w_px).ceil() as i64;
 
         // Padded buckets (used for building content without edge artifacts)
         let bucket_min = bucket_min_strict.saturating_sub(2);
         let bucket_max = bucket_max_strict.saturating_add(2);
 
-        // world y-range visible
-        let y_min = overlay.top_edge_world;
-        let y_max = overlay.bottom_edge_world;
+        // chart y-range visible
+        let y_min = overlay.top_edge_px;
+        let y_max = overlay.bottom_edge_px;
 
         // time range derived from buckets
         let latest_time_for_view: u64 = input.latest_time_render.max(input.latest_time_data);
@@ -682,7 +668,7 @@ impl ViewWindow {
             return None;
         }
 
-        let row_h = input.cell.height_world();
+        let row_h = input.cell.height_px();
 
         let min_steps = (-(y_max) / row_h).floor() as i64;
         let max_steps = (-(y_min) / row_h).ceil() as i64;
@@ -691,13 +677,13 @@ impl ViewWindow {
         let highest = input.base_price.checked_add_steps(max_steps, input.step)?;
 
         // y-downsampling
-        let px_per_step = row_h * cam_scale;
+        let px_per_step = row_h;
         let mut steps_per_y_bin: i64 = 1;
         if px_per_step.is_finite() && px_per_step > 0.0 {
-            steps_per_y_bin = (MIN_ROW_PX / px_per_step).ceil() as i64;
+            steps_per_y_bin = (MIN_CELL_PX / px_per_step).ceil() as i64;
             steps_per_y_bin = steps_per_y_bin.clamp(1, cfg.max_steps_per_y_bin.max(1));
         }
-        let y_bin_h_world = row_h * steps_per_y_bin as f32;
+        let y_bin_h_px = row_h * steps_per_y_bin as f32;
 
         Some(ViewWindow {
             aggr_time: input.aggr_time,
@@ -706,15 +692,14 @@ impl ViewWindow {
             lowest,
             highest,
             row_h,
-            cam_scale,
-            column_width_world: col_w_world,
-            volume_profile_max_width: overlay.volume_profile_max_width_world,
-            depth_profile_max_width: overlay.depth_profile_max_width_world,
-            volume_area_max_height: overlay.volume_strip_height_world,
-            volume_area_bottom_y: overlay.bottom_edge_world,
-            left_edge_world: overlay.left_edge_world,
+            column_width_px: col_w_px,
+            volume_profile_max_width: overlay.volume_profile_max_width_px,
+            depth_profile_max_width: overlay.depth_profile_max_width_px,
+            volume_area_max_height: overlay.volume_strip_height_px,
+            volume_area_bottom_y: overlay.bottom_edge_px,
+            left_edge_px: overlay.left_edge_px,
             steps_per_y_bin,
-            y_bin_h_world,
+            y_bin_h_px,
         })
     }
 
@@ -760,10 +745,10 @@ impl ViewWindow {
 
     /// Shader-consistent y-center for a y-bin (center of the bin).
     pub fn y_center_for_bin(&self, y_bin: i64) -> f32 {
-        -((y_bin as f32 + 0.5) * self.y_bin_h_world)
+        -((y_bin as f32 + 0.5) * self.y_bin_h_px)
     }
 
-    /// Texture-aligned convenience: price -> y-center in world coordinates.
+    /// Texture-aligned convenience: price -> y-center in chart coordinates.
     pub fn y_center_for_price_texture_aligned(
         &self,
         price: Price,

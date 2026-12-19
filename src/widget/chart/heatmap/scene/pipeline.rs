@@ -37,7 +37,7 @@ mod bind {
     pub const HEATMAP_TEX_BINDING: u32 = 0;
 }
 
-const CAMERA_UNIFORM_BYTES: usize = 2 * 16; // 2 vec4<f32>
+const CAMERA_UNIFORM_BYTES: usize = 24;
 const PARAMS_UNIFORM_BYTES: usize = 8 * 16; // 8 vec4<f32>
 
 // Compile-time guarantees (fail build immediately on mismatch)
@@ -192,7 +192,7 @@ impl Pipeline {
                         array_stride: std::mem::size_of::<CircleInstance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &[
-                            // @location(1) y_world: f32
+                            // @location(1) y_px: f32
                             wgpu::VertexAttribute {
                                 offset: 0,
                                 shader_location: 1,
@@ -366,8 +366,10 @@ impl Pipeline {
                 device,
                 &self.camera_bind_group_layout,
                 CameraUniform {
-                    a: [1.0, 1.0, 0.0, 0.0],
-                    b: [1.0, 1.0, 0.0, 0.0],
+                    center_px: [0.0; 2],
+                    viewport_px: [1.0; 2],
+                    pixel_ratio: 1.0,
+                    origin_x: 0.0,
                 },
                 ParamsUniform::default(),
             );

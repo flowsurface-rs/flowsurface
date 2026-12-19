@@ -19,15 +19,15 @@ pub struct ParamsUniform {
     bid_rgb: [f32; 4],
     /// (r, g, b, alpha for indicator layouts)
     ask_rgb: [f32; 4],
-    /// (cell_w_world, cell_h_world, steps_per_y_bin, *pad*)
+    /// (cell_w_px, cell_h_px, steps_per_y_bin, *pad*)
     grid: [f32; 4],
-    /// (now_bucket_rel_with_phase, volume_min_w_world, volume_gap_frac, volume_x_shift_bucket)
+    /// (now_bucket_rel_with_phase, volume_min_w_px, volume_gap_frac, volume_x_shift_bucket)
     origin: [f32; 4],
     /// (latest_rel_bucket, y_start_bin, *pad*, latest_x_ring)
     heatmap_map: [f32; 4],
     /// (tex_w, tex_h, tex_w_mask=(tex_w-1, requires power-of-two width), inv_qty_scale)
     heatmap_tex: [f32; 4],
-    /// (x_left_world, width_world, alpha_min, alpha_max)
+    /// (x_left_px, width_px, alpha_min, alpha_max)
     fade: [f32; 4],
 }
 
@@ -47,7 +47,7 @@ impl Default for ParamsUniform {
 }
 
 impl ParamsUniform {
-    pub fn set_cell_world(&mut self, width: f32, height: f32) {
+    pub fn set_cell_px(&mut self, width: f32, height: f32) {
         self.grid[0] = width;
         self.grid[1] = height;
     }
@@ -107,7 +107,7 @@ impl ParamsUniform {
 
     pub fn set_trade_fade(&mut self, view_window: &ViewWindow) {
         let fade_start = view_window.volume_profile_max_width * PROFILE_FADE_START_MULT;
-        let fade_end = view_window.left_edge_world;
+        let fade_end = view_window.left_edge_px;
 
         let alpha_min = PROFILE_FADE_ALPHA_MIN;
         let alpha_max = PROFILE_FADE_ALPHA_MAX;

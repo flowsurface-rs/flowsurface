@@ -255,7 +255,7 @@ impl InstanceBuilder {
 
         for i in 0..len {
             let rel_y_bin = min_rel_y_bin + i as i64;
-            let y_world = w.y_center_for_bin(rel_y_bin);
+            let y_px = w.y_center_for_bin(rel_y_bin);
 
             let buy_qty = self.volume_profile_bid_acc[i];
             let sell_qty = self.volume_profile_ask_acc[i];
@@ -276,11 +276,11 @@ impl InstanceBuilder {
             let buy_w = total_w * (buy_qty_f32 / total_f32);
             let sell_w = total_w * (sell_qty_f32 / total_f32);
 
-            let mut x = w.left_edge_world;
+            let mut x = w.left_edge_px;
 
             if !sell_qty.is_zero() && sell_w > 0.0 {
                 rects.push(RectInstance::volume_profile_split_bar(
-                    y_world,
+                    y_px,
                     sell_w,
                     x,
                     w,
@@ -291,7 +291,7 @@ impl InstanceBuilder {
 
             if !buy_qty.is_zero() && buy_w > 0.0 {
                 rects.push(RectInstance::volume_profile_split_bar(
-                    y_world,
+                    y_px,
                     buy_w,
                     x,
                     w,
@@ -317,7 +317,7 @@ impl InstanceBuilder {
         let mut max_qty = Qty::ZERO;
         let size_in_quote_ccy = exchange::unit::qty::volume_size_unit() == SizeUnit::Quote;
         let trade_size_filter = config.trade_size_filter.max(0.0);
-        let fallback_radius_px = (0.5 * w.row_h * w.cam_scale).max(CircleInstance::R_MIN_PX);
+        let fallback_radius_px = (0.5 * w.row_h).max(CircleInstance::R_MIN_PX);
 
         for (bucket_time, dp) in trades
             .datapoints
@@ -452,8 +452,7 @@ impl InstanceBuilder {
         if w.volume_area_max_height <= 0.0 {
             return;
         }
-        let cols_per_x_bin =
-            super::scene::pipeline::rectangle::bar_buckets(w.cam_scale * w.column_width_world);
+        let cols_per_x_bin = super::scene::pipeline::rectangle::bar_buckets(w.column_width_px);
 
         let start_bucket = (w.earliest / w.aggr_time) as i64;
         let latest_bucket = (w.latest_vis / w.aggr_time) as i64;
