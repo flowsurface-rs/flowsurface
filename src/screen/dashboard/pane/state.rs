@@ -1017,7 +1017,7 @@ impl State {
             }
             Event::HeatmapBackground(message) => {
                 if let Content::ShaderHeatmap(HeatmapContent::Active(chart)) = &mut self.content {
-                    chart.update_background(message);
+                    chart.update_background(message, ticker_store);
                 }
             }
             Event::MiniTickersListInteraction(message) => {

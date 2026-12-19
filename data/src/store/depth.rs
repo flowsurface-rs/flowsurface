@@ -327,17 +327,31 @@ impl<'a> DepthHistoryView<'a> {
     }
 
     pub fn snapshot(self, projection: DepthProjection) -> DepthHistorySnapshot {
+        self.snapshot_window(projection, projection.start, projection.end)
+    }
+
+    pub fn snapshot_pair(
+        self,
+        grid: DepthProjection,
+        norm: DepthProjection,
+    ) -> DepthHistorySnapshot {
+        self.snapshot_window(grid, grid.start.min(norm.start), grid.end.max(norm.end))
+    }
+
+    fn snapshot_window(
+        self,
+        projection: DepthProjection,
+        start: UnixMs,
+        end: UnixMs,
+    ) -> DepthHistorySnapshot {
         let mut chunks: Vec<_> = self
             .0
             .chunks
             .iter()
-            .filter(|c| {
-                c.updates.last().unwrap().time >= projection.start
-                    && c.updates[0].time <= projection.end
-            })
+            .filter(|c| c.updates.last().unwrap().time >= start && c.updates[0].time <= end)
             .cloned()
             .collect();
-        if self.0.tail.updates[0].time <= projection.end {
+        if self.0.tail.updates[0].time <= end {
             chunks.push(Arc::new(self.0.tail.clone()));
         }
         DepthHistorySnapshot {
@@ -347,6 +361,7 @@ impl<'a> DepthHistoryView<'a> {
             watermark: self.0.last().seq,
         }
     }
+
     /// Visits the final observation in each occupied bucket in the inclusive time range.
     pub fn project(self, p: DepthProjection, mut visit: impl FnMut(DepthUpdate, &Depth)) {
         let _ = p.run(self.chunks(), |u, d| {
@@ -368,25 +383,6 @@ impl<'a> DepthHistoryView<'a> {
     ) {
         let _ = p.run_windows(self.chunks(), None, Some((low, high)), |u, d, _, _| {
             visit(u, d);
-            ControlFlow::Continue(())
-        });
-    }
-
-    /// Visit two inclusive windows with a common step and interval in one replay.
-    pub fn project_pair(
-        self,
-        grid: DepthProjection,
-        norm: DepthProjection,
-        mut render: impl FnMut(DepthUpdate, &Depth),
-        mut measure: impl FnMut(DepthUpdate, &Depth),
-    ) {
-        let _ = grid.run_windows(self.chunks(), Some(norm), None, |u, book, a, b| {
-            if a {
-                render(u, book);
-            }
-            if b {
-                measure(u, book);
-            }
             ControlFlow::Continue(())
         });
     }
@@ -425,6 +421,31 @@ impl DepthCursor {
 }
 
 impl DepthHistorySnapshot {
+    /// Visit two inclusive windows with a common step and interval in one replay.
+    pub fn project_pair(
+        &self,
+        cancelled: impl Fn() -> ControlFlow<()>,
+        norm: DepthProjection,
+        mut render: impl FnMut(DepthUpdate, &Depth),
+        mut measure: impl FnMut(DepthUpdate, &Depth),
+    ) -> ControlFlow<()> {
+        self.projection.run_windows(
+            self.chunks.iter().map(Arc::as_ref),
+            Some(norm),
+            None,
+            |u, book, a, b| {
+                cancelled()?;
+                if a {
+                    render(u, book);
+                }
+                if b {
+                    measure(u, book);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+    }
+
     pub fn at(&self, time: UnixMs) -> Option<Depth> {
         if time < self.projection.start || time > self.projection.end {
             return None;

@@ -1,5 +1,5 @@
-use crate::widget::chart::heatmap::view::{Peaks, passes_filter};
-use data::store::{DepthHistoryView, DepthProjection};
+use crate::widget::chart::heatmap::view::{NormRange, Peaks, passes_filter};
+use data::store::{DepthHistorySnapshot, DepthProjection};
 
 use exchange::adapter::MarketKind;
 use exchange::depth::Depth;
@@ -145,22 +145,23 @@ impl GridRing {
         &mut self,
         peaks: &mut Peaks,
         norm: DepthProjection,
-        history: DepthHistoryView<'_>,
-        p: DepthProjection,
+        history: &DepthHistorySnapshot,
+        cancelled: impl Fn() -> std::ops::ControlFlow<()>,
         anchor: Price,
         steps: i64,
         scale: f32,
-        market: &MarketKind,
-        quote: bool,
-        filter: f32,
-    ) {
+        range: NormRange,
+    ) -> std::ops::ControlFlow<()> {
+        peaks.reset(range, norm);
+        let p = history.projection;
+        self.ensure_layout(p.interval.to_milliseconds());
         self.clear_all();
         self.last_bucket = None;
         self.gap_origin = None;
         self.y_anchor = Some(anchor);
         self.steps_per_y_bin = steps;
         history.project_pair(
-            p,
+            cancelled,
             norm,
             |u, depth| {
                 let rounded = u.time.floor_to(p.interval).as_u64();
@@ -168,11 +169,19 @@ impl GridRing {
                     self.break_coverage((rounded / p.interval.to_milliseconds()) as i64);
                 }
                 self.ingest_snapshot(
-                    depth, rounded, p.step, scale, anchor, steps, market, quote, filter,
+                    depth,
+                    rounded,
+                    p.step,
+                    scale,
+                    anchor,
+                    steps,
+                    &range.market,
+                    range.filter.quote,
+                    range.filter.minimum,
                 );
             },
             |u, d| peaks.record(u.time, d),
-        );
+        )
     }
 
     pub fn ensure_layout(&mut self, aggr_time_ms: u64) {
@@ -418,9 +427,10 @@ impl GridRing {
 
     /// Time window (ms) required to fill the ring horizon ending at `latest_time_ms`.
     #[inline]
-    pub fn horizon_time_window_ms(&self, latest_time_ms: u64, aggr_time_ms: u64) -> (u64, u64) {
+    pub fn horizon_time_window_ms(latest_time_ms: u64, aggr_time_ms: u64) -> (u64, u64) {
         let aggr_time_ms = aggr_time_ms.max(1);
-        let horizon_ms = (self.tex_w.saturating_sub(1) as u64).saturating_mul(aggr_time_ms);
+        let horizon_ms = (data::chart::heatmap::HEATMAP_HISTORY_BUCKETS.saturating_sub(1) as u64)
+            .saturating_mul(aggr_time_ms);
         let oldest = latest_time_ms.saturating_sub(horizon_ms);
         (oldest, latest_time_ms)
     }

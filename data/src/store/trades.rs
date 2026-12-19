@@ -2,6 +2,7 @@ use super::TickerStore;
 use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
 use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 pub(super) const DISCONNECT_REPAIR_OVERLAP_MS: u64 = 2_000;
 
@@ -140,12 +141,12 @@ pub struct LiveTradeCursor(u64);
 #[derive(Debug)]
 struct LiveBatch {
     seq: u64,
-    rows: Box<[Trade]>,
+    rows: Arc<[Trade]>,
 }
 
 impl LiveBatch {
     fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.rows)
+        std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.rows) + 2 * size_of::<usize>()
     }
 }
 
@@ -514,6 +515,30 @@ impl TickerStore {
         }
     }
 
+    pub fn live_trade_snapshot(
+        &self,
+        ticker: TickerInfo,
+        cutoff: UnixMs,
+    ) -> (LiveTradeCursor, Vec<Arc<[Trade]>>) {
+        let Some(entry) = self.entries.get(&ticker) else {
+            return Default::default();
+        };
+        let batches = &entry.trades.live.batches;
+        let cursor = LiveTradeCursor(batches.back().map_or(0, |batch| batch.seq));
+        let rows = batches
+            .iter()
+            .filter(|batch| batch.rows.last().is_some_and(|trade| trade.time >= cutoff))
+            .map(|batch| Arc::clone(&batch.rows))
+            .collect();
+        (cursor, rows)
+    }
+
+    pub fn live_trades_evicted(&self, ticker: TickerInfo, cursor: LiveTradeCursor) -> bool {
+        self.entries
+            .get(&ticker)
+            .is_some_and(|entry| entry.trades.live.evicted_through > cursor.0)
+    }
+
     /// Marks all returned batches as read. New or lagging readers start at the oldest retained batch.
     pub fn live_trades<'a>(
         &'a self,
@@ -754,7 +779,7 @@ impl TickerStore {
         }
         trades.live.push(LiveBatch {
             seq,
-            rows: batch.into_boxed_slice(),
+            rows: batch.into(),
         });
     }
 }

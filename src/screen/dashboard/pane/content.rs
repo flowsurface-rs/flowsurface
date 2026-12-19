@@ -232,7 +232,7 @@ impl Content {
                 .rebuild_indicators(fetch_coordinator)
                 .map(|task| task.map(Event::KlineInteraction)),
             Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart
-                .rebuild_indicators(ticker_store)
+                .rebuild_heatmap(ticker_store)
                 .map(|task| task.map(Event::HeatmapBackground)),
             _ => None,
         }

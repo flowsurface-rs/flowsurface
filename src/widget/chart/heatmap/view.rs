@@ -790,34 +790,62 @@ pub fn passes_filter(market: MarketKind, quote: bool, filter: f32, price: Price,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepthFilter {
+    pub(super) quote: bool,
+    pub(super) minimum: f32,
+}
+
+impl DepthFilter {
+    pub fn new(minimum: f32) -> Self {
+        Self {
+            quote: exchange::unit::qty::volume_size_unit() == exchange::SizeUnit::Quote,
+            minimum: minimum.max(0.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NormRange {
     low: Price,
     high: Price,
-    market: MarketKind,
-    quote: bool,
-    filter: f32,
+    pub(super) market: MarketKind,
+    pub(super) filter: DepthFilter,
     step: PriceStep,
     interval: exchange::Timeframe,
 }
 
 impl NormRange {
-    pub fn new(w: &ViewWindow, p: DepthProjection, market: MarketKind, filter: f32) -> Self {
+    pub fn new(
+        w: &ViewWindow,
+        p: DepthProjection,
+        market: MarketKind,
+        filter: DepthFilter,
+    ) -> Self {
         Self {
             low: w.lowest,
             high: w.highest,
             market,
-            quote: exchange::unit::qty::volume_size_unit() == exchange::SizeUnit::Quote,
-            filter: filter.max(0.),
+            filter,
             step: p.step,
             interval: p.interval,
         }
+    }
+
+    fn accepts(self, price: Price, qty: Qty) -> bool {
+        passes_filter(
+            self.market,
+            self.filter.quote,
+            self.filter.minimum,
+            price,
+            qty,
+        )
     }
 
     fn peak(self, book: &Depth) -> Qty {
         let mut max = Qty::ZERO;
         for side in [&book.bids, &book.asks] {
             for (&price, &qty) in side.range(self.low..=self.high) {
-                if qty > max && passes_filter(self.market, self.quote, self.filter, price, qty) {
+                if qty > max && self.accepts(price, qty) {
                     max = qty;
                 }
             }
@@ -858,11 +886,7 @@ impl Peaks {
         };
         let mut peak = Qty::ZERO;
         for &(price, qty, _) in levels {
-            if price >= r.low
-                && price <= r.high
-                && qty > peak
-                && passes_filter(r.market, r.quote, r.filter, price, qty)
-            {
+            if price >= r.low && price <= r.high && qty > peak && r.accepts(price, qty) {
                 peak = qty;
             }
         }
@@ -1029,14 +1053,13 @@ impl DepthNormCache {
         is_interacting: bool,
     ) -> f32 {
         let key = self.make_key(w, latest_incl, step, order_size_filter);
-        if self.computed_range
-            != Some(NormRange::new(
-                w,
-                projection,
-                *market_type,
-                order_size_filter,
-            ))
-        {
+        let range = NormRange::new(
+            w,
+            projection,
+            *market_type,
+            DepthFilter::new(order_size_filter),
+        );
+        if self.computed_range != Some(range) {
             self.key = None;
         }
         let key_changed = self.key != Some(key);
@@ -1057,35 +1080,11 @@ impl DepthNormCache {
         }
 
         self.last_recompute = Some(now);
-        self.compute_with_key(
-            hist,
-            projection,
-            w,
-            latest_incl,
-            key,
-            market_type,
-            order_size_filter,
-            data_gen,
-        )
-    }
-
-    fn compute_with_key(
-        &mut self,
-        hist: DepthHistoryView<'_>,
-        projection: DepthProjection,
-        w: &ViewWindow,
-        latest_incl: u64,
-        key: NormKey,
-        market_type: &MarketKind,
-        order_size_filter: f32,
-        data_gen: u64,
-    ) -> f32 {
         if self.key == Some(key) && self.generation == data_gen {
             return self.value.max(1e-6);
         }
 
         let p = norm_projection(projection, w, latest_incl);
-        let range = NormRange::new(w, p, *market_type, order_size_filter);
         let max_qty = self.peaks.query(hist, p, range);
         self.computed_range = Some(range);
         self.key = Some(key);
