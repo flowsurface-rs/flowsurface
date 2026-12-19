@@ -1415,9 +1415,7 @@ impl DrawingTools {
     where
         Message: Clone + 'a,
     {
-        let mut tools = iced::widget::Column::new()
-            .spacing(6)
-            .height(iced::Length::Fill);
+        let mut tools = iced::widget::Column::new().spacing(6);
 
         for tool in DrawingTool::all().iter().copied() {
             let selected = self.active_tool == tool;
@@ -1443,7 +1441,15 @@ impl DrawingTools {
             tools = tools.push(tooltip(button, Some(tool.label()), TooltipPosition::Right));
         }
 
-        tools = tools.push(iced::widget::space::vertical());
+        let tools_scroll = iced::widget::scrollable::Scrollable::with_direction(
+            tools,
+            iced::widget::scrollable::Direction::Vertical(
+                iced::widget::scrollable::Scrollbar::new()
+                    .width(4)
+                    .scroller_width(4),
+            ),
+        )
+        .height(iced::Length::Fill);
 
         let magnet_enabled = self.magnet_enabled;
         let magnet_active = self.magnet_active();
@@ -1455,11 +1461,6 @@ impl DrawingTools {
         })
         .width(iced::Length::Fill)
         .on_press(on_sidebar_message(DrawingMessage::ToggleMagnet));
-        tools = tools.push(tooltip(
-            magnet_button,
-            Some("Magnet"),
-            TooltipPosition::Right,
-        ));
 
         let objects_button = iced::widget::button(
             style::icon_text(style::Icon::Layers, 16).align_x(iced::Alignment::Center),
@@ -1467,13 +1468,16 @@ impl DrawingTools {
         .style(|theme, status| style::button::transparent(theme, status, false))
         .width(iced::Length::Fill)
         .on_press(on_sidebar_message(DrawingMessage::ShowObjectListPage));
-        tools = tools.push(tooltip(
-            objects_button,
-            Some("Drawings"),
-            TooltipPosition::Right,
-        ));
 
-        iced::widget::container(tools)
+        let content = iced::widget::column![
+            tools_scroll,
+            tooltip(magnet_button, Some("Magnet"), TooltipPosition::Right),
+            tooltip(objects_button, Some("Drawings"), TooltipPosition::Right),
+        ]
+        .spacing(6)
+        .height(iced::Length::Fill);
+
+        iced::widget::container(content)
             .style(style::chart_sidebar_container)
             .width(SIDEBAR_WIDTH)
             .height(iced::Length::Fill)
