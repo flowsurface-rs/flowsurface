@@ -8,7 +8,7 @@ use super::{
     state::{Event, Message, TickMode},
 };
 use crate::{
-    connector::fetcher::{FetchCoordinator, FetchDemand, FetchKey},
+    connector::fetcher::{FetchCoordinator, FetchKey},
     screen::dashboard::pane::settings::{
         self, heatmap_shader_cfg_view, ladder_cfg_view, timesales_cfg_view,
     },
@@ -16,7 +16,7 @@ use crate::{
 };
 use data::chart::kline::indicators::manifest;
 use data::{
-    PaneSettingsSnapshot, PaneSettingsTransfer,
+    PaneSettingsSnapshot,
     chart::Basis,
     layout::pane::{ContentKind, Settings, VisualConfig},
 };
@@ -119,65 +119,40 @@ impl Content {
 
     pub fn settings_snapshot(
         &self,
-        transfer: PaneSettingsTransfer,
+        visual_config: Option<&VisualConfig>,
     ) -> Option<PaneSettingsSnapshot> {
-        match (transfer, self) {
-            (PaneSettingsTransfer::Visual(config), Content::ShaderHeatmap(heatmap)) => Some(
-                PaneSettingsSnapshot::Heatmap(data::chart::heatmap::SettingsSnapshot {
-                    config: config.as_ref().and_then(VisualConfig::heatmap),
+        match self {
+            Content::ShaderHeatmap(heatmap) => Some(PaneSettingsSnapshot::Heatmap(
+                data::chart::heatmap::SettingsSnapshot {
+                    config: match heatmap {
+                        HeatmapContent::Active(chart) => chart.visual_config(),
+                        HeatmapContent::Parked(_) => visual_config
+                            .and_then(VisualConfig::heatmap)
+                            .unwrap_or_default(),
+                    },
                     indicators: heatmap.indicator_config().clone(),
+                },
+            )),
+            Content::TimeAndSales(panel) => Some(PaneSettingsSnapshot::TimeAndSales(
+                panel.as_ref().map(|panel| panel.config).unwrap_or_else(|| {
+                    visual_config
+                        .and_then(VisualConfig::time_and_sales)
+                        .unwrap_or_default()
                 }),
-            ),
-            (PaneSettingsTransfer::Visual(config), Content::TimeAndSales(_)) => {
-                Some(PaneSettingsSnapshot::TimeAndSales(
-                    config.as_ref().and_then(VisualConfig::time_and_sales),
-                ))
-            }
-            (PaneSettingsTransfer::Visual(config), Content::Ladder(_)) => Some(
-                PaneSettingsSnapshot::Ladder(config.as_ref().and_then(VisualConfig::ladder)),
-            ),
-            (
-                PaneSettingsTransfer::Kline,
-                Content::Kline {
-                    chart: Some(chart), ..
-                },
-            ) => Some(PaneSettingsSnapshot::Kline(chart.settings_snapshot())),
-            _ => None,
-        }
-    }
-
-    pub fn can_apply_settings_snapshot(&self, snapshot: &PaneSettingsSnapshot) -> bool {
-        matches!(
-            (self, snapshot),
-            (Content::ShaderHeatmap(_), PaneSettingsSnapshot::Heatmap(_))
-                | (
-                    Content::Kline { chart: Some(_), .. },
-                    PaneSettingsSnapshot::Kline(_)
-                )
-                | (
-                    Content::TimeAndSales(_),
-                    PaneSettingsSnapshot::TimeAndSales(_)
-                )
-                | (Content::Ladder(_), PaneSettingsSnapshot::Ladder(_))
-        )
-    }
-
-    pub fn apply_settings_snapshot(
-        &mut self,
-        snapshot: &PaneSettingsSnapshot,
-        ticker_store: &data::TickerStore,
-    ) -> Option<Vec<FetchDemand>> {
-        match (self, snapshot) {
-            (Content::ShaderHeatmap(heatmap), PaneSettingsSnapshot::Heatmap(snapshot)) => {
-                heatmap.set_indicator_config(snapshot.indicators.clone());
-                None
-            }
-            (
-                Content::Kline {
-                    chart: Some(chart), ..
-                },
-                PaneSettingsSnapshot::Kline(snapshot),
-            ) => chart.apply_settings_snapshot(snapshot, ticker_store),
+            )),
+            Content::Ladder(panel) => Some(PaneSettingsSnapshot::Ladder(
+                panel.as_ref().map(|panel| panel.config).unwrap_or_else(|| {
+                    visual_config
+                        .and_then(VisualConfig::ladder)
+                        .unwrap_or_default()
+                }),
+            )),
+            Content::Kline {
+                chart: Some(chart), ..
+            } => Some(PaneSettingsSnapshot::Kline {
+                settings: Box::new(chart.preset_settings()),
+                selected_preset: chart.selected_preset,
+            }),
             _ => None,
         }
     }
@@ -325,19 +300,26 @@ impl Content {
         }
     }
 
-    pub fn change_visual_config(&mut self, config: VisualConfig) {
+    pub(super) fn change_visual_config(&mut self, config: &VisualConfig) -> bool {
         match (self, config) {
-            (Content::ShaderHeatmap(HeatmapContent::Active(c)), VisualConfig::Heatmap(cfg)) => {
-                c.set_visual_config(cfg);
+            (Content::ShaderHeatmap(heatmap), VisualConfig::Heatmap(config)) => {
+                if let HeatmapContent::Active(chart) = heatmap {
+                    chart.set_visual_config(*config);
+                }
             }
-            (Content::TimeAndSales(Some(panel)), VisualConfig::TimeAndSales(cfg)) => {
-                panel.set_config(cfg);
+            (Content::TimeAndSales(panel), VisualConfig::TimeAndSales(config)) => {
+                if let Some(panel) = panel {
+                    panel.set_config(*config);
+                }
             }
-            (Content::Ladder(Some(panel)), VisualConfig::Ladder(cfg)) => {
-                panel.config = cfg;
+            (Content::Ladder(panel), VisualConfig::Ladder(config)) => {
+                if let Some(panel) = panel {
+                    panel.config = *config;
+                }
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     pub fn kind(&self) -> ContentKind {

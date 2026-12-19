@@ -1,4 +1,6 @@
-use super::{ContentKind, Dashboard, Message, Task, TickerInfo, Timeframe, pane_grid, window};
+use super::{
+    ContentKind, Dashboard, Message, Task, TickerInfo, Timeframe, pane, pane_grid, window,
+};
 use crate::widget::chart::CrosshairLink;
 use data::{
     chart::Basis,
@@ -52,24 +54,27 @@ impl Dashboard {
         let Some(group) = state.link_group else {
             return Task::none();
         };
+        let kind = state.content.kind();
         let ticker = state.stream_pair();
-        let basis = state
-            .chart_basis()
-            .map(|basis| (state.content.kind(), basis));
+        let basis = state.chart_basis().map(|basis| (kind, basis));
         let previous = self.link_groups.insert(group, settings).unwrap_or_default();
         if settings.crosshair != previous.crosshair {
             self.crosshair = None;
         }
+        let mut tasks = Vec::new();
         if settings.ticker
             && !previous.ticker
             && let Some(ticker) = ticker
         {
-            return self.sync_group_ticker(store, main, group, ticker);
+            tasks.push(self.sync_group_ticker(store, main, group, ticker));
         }
         if settings.basis && !previous.basis {
-            return self.reconcile_basis(main, group, basis, store);
+            tasks.push(self.reconcile_basis(main, group, basis, store));
         }
-        Task::none()
+        if settings.settings && !previous.settings {
+            tasks.push(self.reconcile_settings(main, group, Some((kind, window, pane)), store));
+        }
+        Task::batch(tasks)
     }
 
     pub(super) fn join_group(
@@ -90,6 +95,7 @@ impl Dashboard {
         };
         let kind = state.content.kind();
         let current = state.stream_pair();
+        let link = self.link_settings(Some(group));
         let (ticker, basis) = {
             let peers = || {
                 self.iter_all_panes(main)
@@ -102,7 +108,7 @@ impl Dashboard {
                     .find_map(|(_, _, s)| s.chart_basis().map(|basis| (kind, basis))),
             )
         };
-        let task = if self.link_settings(Some(group)).ticker
+        let task = if link.ticker
             && let Some(ticker) = ticker
             && Some(ticker) != current
         {
@@ -110,7 +116,21 @@ impl Dashboard {
         } else {
             Task::none()
         };
-        Task::batch([task, self.reconcile_basis(main, group, basis, store)])
+        let settings_task = if link.settings
+            && let Some((_, snapshot)) =
+                self.group_settings_source(main, group, kind, None, Some((window, pane)))
+        {
+            self.apply_settings_snapshot_where(main, &snapshot, store, |w, p, _| {
+                (w, p) == (window, pane)
+            })
+        } else {
+            Task::none()
+        };
+        Task::batch([
+            task,
+            settings_task,
+            self.reconcile_basis(main, group, basis, store),
+        ])
     }
 
     pub(super) fn sync_group_ticker(
@@ -256,5 +276,119 @@ impl Dashboard {
             self.refresh_chart_data(main, demands),
             Task::batch(warnings),
         ])
+    }
+
+    pub(super) fn sync_selected_preset(
+        &mut self,
+        main: window::Id,
+        window: window::Id,
+        pane: pane_grid::Pane,
+        id: uuid::Uuid,
+    ) {
+        let Some(group) = self.get_pane(main, window, pane).and_then(|s| s.link_group) else {
+            return;
+        };
+        if !self.link_settings(Some(group)).settings {
+            return;
+        }
+        let source = (window, pane);
+        for (w, p, peer) in self.iter_all_panes_mut(main) {
+            if (w, p) != source
+                && peer.link_group == Some(group)
+                && let Some(chart) = peer.kline_chart_mut()
+            {
+                chart.selected_preset = Some(id);
+            }
+        }
+    }
+
+    pub(super) fn sync_pane_settings(
+        &mut self,
+        main: window::Id,
+        window: window::Id,
+        pane: pane_grid::Pane,
+        store: &data::TickerStore,
+    ) -> Task<Message> {
+        let Some(group) = self.get_pane(main, window, pane).and_then(|s| s.link_group) else {
+            return Task::none();
+        };
+        if !self.link_settings(Some(group)).settings {
+            return Task::none();
+        }
+        let Some(snapshot) = self
+            .get_pane(main, window, pane)
+            .and_then(pane::State::settings_snapshot)
+        else {
+            return Task::none();
+        };
+        self.sync_group_settings(main, group, (window, pane), &snapshot, store)
+    }
+
+    fn group_settings_source(
+        &self,
+        main: window::Id,
+        group: LinkGroup,
+        kind: ContentKind,
+        preferred: Option<(window::Id, pane_grid::Pane)>,
+        excluded: Option<(window::Id, pane_grid::Pane)>,
+    ) -> Option<((window::Id, pane_grid::Pane), data::PaneSettingsSnapshot)> {
+        let snapshot = |id, state: &pane::State| {
+            (Some(id) != excluded
+                && state.link_group == Some(group)
+                && state.content.kind() == kind)
+                .then(|| state.settings_snapshot().map(|snapshot| (id, snapshot)))
+                .flatten()
+        };
+        preferred
+            .and_then(|id| {
+                self.get_pane(main, id.0, id.1)
+                    .and_then(|state| snapshot(id, state))
+            })
+            .or_else(|| {
+                self.iter_all_panes(main)
+                    .find_map(|(w, p, state)| snapshot((w, p), state))
+            })
+    }
+
+    fn reconcile_settings(
+        &mut self,
+        main: window::Id,
+        group: LinkGroup,
+        requested_source: Option<(ContentKind, window::Id, pane_grid::Pane)>,
+        store: &data::TickerStore,
+    ) -> Task<Message> {
+        if !self.link_settings(Some(group)).settings {
+            return Task::none();
+        }
+        let tasks = [
+            ContentKind::CandlestickChart,
+            ContentKind::ShaderHeatmap,
+            ContentKind::Ladder,
+            ContentKind::TimeAndSales,
+        ]
+        .into_iter()
+        .filter_map(|kind| {
+            let preferred = requested_source
+                .filter(|(k, _, _)| *k == kind)
+                .map(|(_, w, p)| (w, p));
+            let (source, snapshot) =
+                self.group_settings_source(main, group, kind, preferred, None)?;
+            Some(self.sync_group_settings(main, group, source, &snapshot, store))
+        })
+        .collect::<Vec<_>>();
+        Task::batch(tasks)
+    }
+
+    fn sync_group_settings(
+        &mut self,
+        main: window::Id,
+        group: LinkGroup,
+        source: (window::Id, pane_grid::Pane),
+        snapshot: &data::PaneSettingsSnapshot,
+        store: &data::TickerStore,
+    ) -> Task<Message> {
+        self.apply_settings_snapshot_where(main, snapshot, store, |w, p, peer| {
+            (w, p) != source && peer.link_group == Some(group)
+        })
     }
 }

@@ -36,7 +36,7 @@ use crate::{
 };
 use data::layout::dashboard::LinkSettings;
 use data::{
-    PaneSettingsSnapshot, PaneSettingsTransfer, UserTimezone,
+    PaneSettingsSnapshot, UserTimezone,
     chart::{Basis, kline::ChartSettings},
     layout::pane::{ContentKind, LinkGroup, PaneSetup, Settings, VisualConfig},
     stream::{PersistStreamKind, ResolvedStream},
@@ -125,6 +125,7 @@ pub struct State {
     preset_editor: preset_editor::State,
     inspector: Option<InspectorPage>,
     id: uuid::Uuid,
+    settings_revision: u64,
     pub modal: Option<Modal>,
     pub content: Content,
     pub settings: Settings,
@@ -1081,6 +1082,7 @@ impl State {
             settings::Message::HeatmapIndicator(message) => {
                 if let Content::ShaderHeatmap(HeatmapContent::Active(chart)) = &mut self.content {
                     chart.update_indicator_settings(message);
+                    self.settings_revision = self.settings_revision.wrapping_add(1);
                 }
             }
             settings::Message::VisualConfigChanged { .. } => {}
@@ -1089,8 +1091,22 @@ impl State {
         None
     }
 
+    pub(crate) fn settings_revision(&self) -> u64 {
+        self.settings_revision
+            .wrapping_add(self.kline_chart().map_or(0, KlineChart::settings_revision))
+    }
+
     pub(crate) fn kline_chart(&self) -> Option<&KlineChart> {
         match &self.content {
+            Content::Kline {
+                chart: Some(chart), ..
+            } => Some(chart),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn kline_chart_mut(&mut self) -> Option<&mut KlineChart> {
+        match &mut self.content {
             Content::Kline {
                 chart: Some(chart), ..
             } => Some(chart),
@@ -1645,35 +1661,53 @@ impl State {
         self.id
     }
 
-    pub fn settings_snapshot(
-        &self,
-        transfer: PaneSettingsTransfer,
-    ) -> Option<PaneSettingsSnapshot> {
-        self.content.settings_snapshot(transfer)
+    pub fn settings_snapshot(&self) -> Option<PaneSettingsSnapshot> {
+        self.content
+            .settings_snapshot(self.settings.visual_config.as_ref())
+    }
+
+    pub(crate) fn set_visual_config(&mut self, config: VisualConfig) -> bool {
+        if !self.content.change_visual_config(&config) {
+            return false;
+        }
+        self.settings.visual_config = Some(config);
+        true
     }
 
     pub fn apply_settings_snapshot(
         &mut self,
         snapshot: &PaneSettingsSnapshot,
         ticker_store: &data::TickerStore,
-    ) -> Option<Vec<FetchDemand>> {
-        if !self.content.can_apply_settings_snapshot(snapshot) {
-            return None;
-        }
-
-        if !matches!(snapshot, PaneSettingsSnapshot::Kline(_)) {
-            let visual_config = snapshot.visual_config();
-            self.settings.visual_config = visual_config.clone();
-            if let Some(config) = visual_config {
-                self.content.change_visual_config(config);
+    ) -> (Vec<FetchDemand>, bool) {
+        match snapshot {
+            PaneSettingsSnapshot::Heatmap(snapshot) => {
+                if self.set_visual_config(VisualConfig::Heatmap(snapshot.config))
+                    && let Content::ShaderHeatmap(heatmap) = &mut self.content
+                {
+                    heatmap.set_indicator_config(snapshot.indicators.clone());
+                }
+            }
+            PaneSettingsSnapshot::TimeAndSales(config) => {
+                self.set_visual_config(VisualConfig::TimeAndSales(*config));
+            }
+            PaneSettingsSnapshot::Ladder(config) => {
+                self.set_visual_config(VisualConfig::Ladder(*config));
+            }
+            PaneSettingsSnapshot::Kline {
+                settings,
+                selected_preset,
+            } => {
+                let Some(chart) = self.kline_chart_mut() else {
+                    return (Vec::new(), false);
+                };
+                let demands = chart
+                    .apply_settings_snapshot(settings, *selected_preset, ticker_store)
+                    .unwrap_or_default();
+                self.reconcile_inspector();
+                return (demands, self.sync_kline_streams());
             }
         }
-
-        let requests = self.content.apply_settings_snapshot(snapshot, ticker_store);
-        self.reconcile_inspector();
-        self.sync_kline_streams();
-
-        requests
+        (Vec::new(), false)
     }
 }
 
@@ -1683,6 +1717,7 @@ impl Default for State {
             preset_editor: preset_editor::State::default(),
             inspector: None,
             id: uuid::Uuid::new_v4(),
+            settings_revision: 0,
             modal: None,
             content: Content::Starter,
             settings: Settings::default(),

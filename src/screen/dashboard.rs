@@ -232,23 +232,32 @@ impl Dashboard {
                     return (self.refresh_streams(main_window.id), None);
                 }
                 pane::Message::VisualConfigChanged(pane, cfg, to_sync) => {
+                    let applied = self
+                        .get_mut_pane(main_window.id, window, pane)
+                        .is_some_and(|state| state.set_visual_config(cfg));
+                    if !applied {
+                        return (Task::none(), None);
+                    }
                     if to_sync {
-                        let snapshot =
-                            self.get_pane(main_window.id, window, pane)
-                                .and_then(|state| {
-                                    state.settings_snapshot(data::PaneSettingsTransfer::Visual(
-                                        Some(cfg.clone()),
-                                    ))
-                                });
-                        if let Some(snapshot) = snapshot {
-                            self.iter_all_panes_mut(main_window.id)
-                                .for_each(|(_, _, state)| {
-                                    let _ = state.apply_settings_snapshot(&snapshot, ticker_store);
-                                });
+                        if let Some(snapshot) = self
+                            .get_pane(main_window.id, window, pane)
+                            .and_then(pane::State::settings_snapshot)
+                        {
+                            return (
+                                self.apply_settings_snapshot_where(
+                                    main_window.id,
+                                    &snapshot,
+                                    ticker_store,
+                                    |w, p, _| (w, p) != (window, pane),
+                                ),
+                                None,
+                            );
                         }
-                    } else if let Some(state) = self.get_mut_pane(main_window.id, window, pane) {
-                        state.settings.visual_config = Some(cfg.clone());
-                        state.content.change_visual_config(cfg);
+                    } else {
+                        return (
+                            self.sync_pane_settings(main_window.id, window, pane, ticker_store),
+                            None,
+                        );
                     }
                 }
                 pane::Message::SetLinkSettings(pane, settings) => {
@@ -287,10 +296,12 @@ impl Dashboard {
                 pane::Message::PaneEvent(pane, event) => {
                     let mut chart_settings = self.chart_settings;
                     let mut next_drawing_tool = None;
+                    let mut settings_changed = false;
                     let effect = self
                         .get_mut_pane(main_window.id, window, pane)
                         .map(|state| {
                             let before = state.drawing_tool_state();
+                            let before_settings = state.settings_revision();
                             let effect = state.update(
                                 event,
                                 &mut chart_settings,
@@ -302,6 +313,7 @@ impl Dashboard {
                             if after != before {
                                 next_drawing_tool = after;
                             }
+                            settings_changed = state.settings_revision() != before_settings;
                             effect
                         });
                     self.chart_settings = chart_settings;
@@ -311,13 +323,19 @@ impl Dashboard {
                         self.drawing_tool = tool_state;
                         self.sync_drawing_tool(main_window.id);
                     }
-                    return self.dispatch_pane_effect(
+                    let (task, out_event) = self.dispatch_pane_effect(
                         effect.flatten(),
                         main_window.id,
                         window,
                         pane,
                         ticker_store,
                     );
+                    if settings_changed {
+                        let sync_task =
+                            self.sync_pane_settings(main_window.id, window, pane, ticker_store);
+                        return (Task::batch([task, sync_task]), out_event);
+                    }
+                    return (task, out_event);
                 }
             },
             Message::RequestPalette => {
@@ -642,29 +660,6 @@ impl Dashboard {
         state.go_back()
     }
 
-    /// Borrow visual settings from an existing pane of the same content kind.
-    ///
-    /// `exclude` is the pane that is being initialized, it is skipped so that
-    /// a freshly-set placeholder (from `ContentSelected`) doesn't shadow an
-    /// already-configured pane of the same kind.
-    fn borrow_synced_settings(
-        &self,
-        main_window: window::Id,
-        content_kind: ContentKind,
-        exclude: Option<(window::Id, pane_grid::Pane)>,
-    ) -> Option<data::PaneSettingsSnapshot> {
-        self.iter_all_panes(main_window)
-            .find_map(|(win, pane, state)| {
-                if state.content.kind() == content_kind && (exclude != Some((win, pane))) {
-                    state.settings_snapshot(data::PaneSettingsTransfer::Visual(
-                        state.settings.visual_config.clone(),
-                    ))
-                } else {
-                    None
-                }
-            })
-    }
-
     fn init_pane(
         &mut self,
         ticker_store: &data::TickerStore,
@@ -678,31 +673,17 @@ impl Dashboard {
             return Task::none();
         }
         self.crosshair = None;
-        let synced =
-            self.borrow_synced_settings(main_window, content_kind, Some((window, selected_pane)));
 
         {
             let Some(state) = self.get_mut_pane(main_window, window, selected_pane) else {
                 return Task::none();
             };
 
-            if let Some(cfg) = synced
-                .as_ref()
-                .and_then(data::PaneSettingsSnapshot::visual_config)
-                && (state.settings.visual_config.is_none() || state.content.kind() != content_kind)
-            {
-                state.settings.visual_config = Some(cfg);
-            } else if state.content.kind() != content_kind {
+            if state.content.kind() != content_kind {
                 state.settings.visual_config = None;
             }
 
             state.set_content_and_streams(vec![ticker_info], content_kind, ticker_store);
-
-            if let Some(snapshot) = &synced {
-                let _ = state
-                    .content
-                    .apply_settings_snapshot(snapshot, ticker_store);
-            }
         }
 
         self.refresh_streams(main_window)
@@ -1224,22 +1205,32 @@ impl Dashboard {
             });
     }
 
-    fn apply_settings_snapshot_to_pane(
+    fn apply_settings_snapshot_where(
         &mut self,
         main_window: window::Id,
-        window: window::Id,
-        pane: pane_grid::Pane,
         snapshot: &data::PaneSettingsSnapshot,
         ticker_store: &data::TickerStore,
+        mut matches: impl FnMut(window::Id, pane_grid::Pane, &pane::State) -> bool,
     ) -> Task<Message> {
-        let Some(state) = self.get_mut_pane(main_window, window, pane) else {
-            return Task::none();
-        };
+        let mut demands = Vec::new();
+        let mut streams_changed = false;
 
-        match state.apply_settings_snapshot(snapshot, ticker_store) {
-            Some(demands) if !demands.is_empty() => Task::done(Message::DispatchFetches(demands))
-                .chain(self.refresh_streams(main_window)),
-            _ => self.refresh_streams(main_window),
+        for (window, pane, state) in self.iter_all_panes_mut(main_window) {
+            if matches(window, pane, state) {
+                let (requests, changed) = state.apply_settings_snapshot(snapshot, ticker_store);
+                for demand in requests {
+                    if !demands.contains(&demand) {
+                        demands.push(demand);
+                    }
+                }
+                streams_changed |= changed;
+            }
+        }
+
+        if !demands.is_empty() || streams_changed {
+            self.refresh_chart_data(main_window, demands)
+        } else {
+            Task::none()
         }
     }
 
@@ -1260,8 +1251,12 @@ impl Dashboard {
         pane: pane_grid::Pane,
         response: Result<Option<uuid::Uuid>, String>,
     ) {
+        let selected = response.as_ref().ok().copied().flatten();
         if let Some(state) = self.get_mut_pane(main_window, window, pane) {
             state.preset_command_completed(response);
+        }
+        if let Some(id) = selected {
+            self.sync_selected_preset(main_window, window, pane, id);
         }
     }
 
@@ -1354,21 +1349,13 @@ impl Dashboard {
         let Some(source) = self.get_pane(main_window, source_window, source_pane) else {
             return Task::none();
         };
-        let Some(snapshot) = source.settings_snapshot(data::PaneSettingsTransfer::Kline) else {
+        let Some(snapshot) = source.settings_snapshot() else {
             return Task::none();
         };
 
-        let targets = self
-            .iter_all_panes(main_window)
-            .filter(|(_, _, state)| {
-                matches!(state.content, pane::Content::Kline { chart: Some(_), .. })
-            })
-            .map(|(window, pane, _)| (window, pane))
-            .collect::<Vec<_>>();
-
-        Task::batch(targets.into_iter().map(|(window, pane)| {
-            self.apply_settings_snapshot_to_pane(main_window, window, pane, &snapshot, ticker_store)
-        }))
+        self.apply_settings_snapshot_where(main_window, &snapshot, ticker_store, |_, _, state| {
+            matches!(state.content, pane::Content::Kline { chart: Some(_), .. })
+        })
     }
 
     pub(crate) fn refresh_streams(&mut self, main_window: window::Id) -> Task<Message> {

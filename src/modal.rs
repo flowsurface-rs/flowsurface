@@ -78,9 +78,16 @@ where
         grid = grid.push(button_row);
     }
 
-    let content: Element<'a, Message> = if let Some(group) = selected_group {
-        let sync_col = column![
-            text(format!("Sync group {group}")),
+    let header = |label| {
+        text(label)
+            .size(style::text_size::SMALL)
+            .style(style::secondary_text)
+    };
+
+    let group_col = column![header("Link group"), grid].spacing(8);
+
+    let content: Element<'a, Message> = if selected_group.is_some() {
+        let checkboxes = column![
             checkbox(settings.ticker)
                 .label("Ticker")
                 .on_toggle(move |ticker| on_settings(LinkSettings { ticker, ..settings })),
@@ -95,11 +102,21 @@ where
                         ..settings
                     })
                 }),
+            checkbox(settings.settings)
+                .label("Settings")
+                .on_toggle(move |value| {
+                    on_settings(LinkSettings {
+                        settings: value,
+                        ..settings
+                    })
+                }),
         ]
         .spacing(6);
 
+        let sync_col = column![header("Sync"), checkboxes].spacing(8);
+
         row![
-            grid,
+            group_col,
             rule::vertical(1.0).style(style::split_ruler),
             sync_col
         ]
@@ -107,7 +124,7 @@ where
         .height(Length::Shrink)
         .into()
     } else {
-        grid.into()
+        group_col.into()
     };
 
     container(content)
