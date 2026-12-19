@@ -124,6 +124,11 @@ impl Scene {
         }
     }
 
+    pub(crate) fn upload_pending(&self) -> bool {
+        let uploaded = self.uploaded_generation.load(Ordering::Acquire);
+        uploaded != 0 && self.heatmap_upload.is_some() && uploaded < self.heatmap_tex_gen
+    }
+
     pub(crate) fn has_depth_upload(&self) -> bool {
         self.heatmap_upload.is_some()
     }
@@ -238,10 +243,7 @@ impl Scene {
             grid.force_full_upload();
             self.uploaded_generation
                 .store(self.heatmap_tex_gen, Ordering::Release);
-        } else if !grid.is_full_dirty()
-            && self.heatmap_upload.is_some()
-            && uploaded < self.heatmap_tex_gen
-        {
+        } else if !grid.is_full_dirty() && self.upload_pending() {
             return false;
         }
 

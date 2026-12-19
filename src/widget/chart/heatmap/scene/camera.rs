@@ -31,11 +31,7 @@ impl Default for Camera {
 }
 
 impl Camera {
-    pub fn reset_to_live_edge(&mut self, viewport_w: f32, reset_camera: bool, reset_y: bool) {
-        if reset_camera {
-            *self = Self::default();
-        }
-
+    pub fn reset_to_live_edge(&mut self, viewport_w: f32, reset_y: bool) {
         self.reset_offset_x(viewport_w);
 
         if reset_y {

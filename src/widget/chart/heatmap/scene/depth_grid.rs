@@ -141,6 +141,53 @@ impl GridRing {
         self.gap_origin = None;
     }
 
+    pub fn resume_start(&self, latest: u64, interval: u64) -> Option<u64> {
+        let last = u64::try_from(self.last_bucket?).ok()?;
+        if self.aggr_time_ms != interval
+            || (latest / interval).checked_sub(last)? >= u64::from(self.tex_w)
+        {
+            return None;
+        }
+        last.checked_mul(interval)
+    }
+
+    pub fn begin_replay(&mut self, interval: u64, anchor: Price, steps: i64) {
+        self.ensure_layout(interval);
+        self.reset();
+        self.y_anchor = Some(anchor);
+        self.steps_per_y_bin = steps;
+    }
+
+    pub fn replay_bounds(&self, step: PriceStep, range: NormRange) -> Option<(Price, Price)> {
+        self.price_bounds(self.y_anchor?, step)
+            .map(|bounds| range.include_in(bounds))
+    }
+
+    pub fn replay_column(
+        &mut self,
+        p: DepthProjection,
+        u: data::store::DepthUpdate,
+        depth: &Depth,
+        scale: f32,
+        range: NormRange,
+    ) {
+        let rounded = u.time.floor_to(p.interval).as_u64();
+        if u.discontinuity {
+            self.break_coverage((rounded / p.interval.to_milliseconds()) as i64);
+        }
+        self.ingest_snapshot(
+            depth,
+            rounded,
+            p.step,
+            scale,
+            self.y_anchor.expect("initialized replay"),
+            self.steps_per_y_bin,
+            &range.market,
+            range.filter.quote,
+            range.filter.minimum,
+        );
+    }
+
     pub fn rebuild_from_historical(
         &mut self,
         peaks: &mut Peaks,
@@ -154,37 +201,12 @@ impl GridRing {
     ) -> std::ops::ControlFlow<()> {
         peaks.reset(range, norm);
         let p = history.projection;
-        self.ensure_layout(p.interval.to_milliseconds());
-        self.clear_all();
-        self.last_bucket = None;
-        self.gap_origin = None;
-        self.y_anchor = Some(anchor);
-        self.steps_per_y_bin = steps;
-
-        let bounds = self
-            .price_bounds(anchor, p.step)
-            .map(|bounds| range.include_in(bounds));
+        self.begin_replay(p.interval.to_milliseconds(), anchor, steps);
         history.project_pair(
             cancelled,
             norm,
-            bounds,
-            |u, depth| {
-                let rounded = u.time.floor_to(p.interval).as_u64();
-                if u.discontinuity {
-                    self.break_coverage((rounded / p.interval.to_milliseconds()) as i64);
-                }
-                self.ingest_snapshot(
-                    depth,
-                    rounded,
-                    p.step,
-                    scale,
-                    anchor,
-                    steps,
-                    &range.market,
-                    range.filter.quote,
-                    range.filter.minimum,
-                );
-            },
+            self.replay_bounds(p.step, range),
+            |u, depth| self.replay_column(p, u, depth, scale, range),
             |u, d| peaks.record(u.time, d),
         )
     }

@@ -1,4 +1,5 @@
 mod rebuild;
+mod resume;
 use crate::widget::chart::heatmap::{
     self as heatmap_widget, DEFAULT_Y_AXIS_GUTTER, HeatmapShaderWidget, InstanceBuilder,
     scene::{
@@ -122,6 +123,7 @@ pub struct HeatmapShader {
     indicators: HeatmapIndicators,
     indicator_panels: EnumMap<HeatmapPanel, heatmap_widget::scene::indicator::Panel>,
     depth_distance_input: String,
+    resume: resume::Resume,
     reconstruction: rebuild::Reconstruction,
     replay: BackgroundJob<HeatmapReplay, DepthHistorySnapshot, (u64, u64, DepthReplayResult)>,
     replay_requested: Option<HeatmapReplay>,
@@ -150,6 +152,7 @@ impl HeatmapShader {
             indicators: HeatmapIndicators::new(indicators, ticker_info.exchange().venue()),
             indicator_panels: EnumMap::default(),
             depth_distance_input,
+            resume: Default::default(),
             reconstruction: Default::default(),
             replay: BackgroundJob::default(),
             replay_requested: None,
@@ -304,9 +307,7 @@ impl HeatmapShader {
             }
             Message::AxisXDoubleClicked => {
                 if let Some(size) = self.viewport_size_px() {
-                    self.scene
-                        .camera
-                        .reset_to_live_edge(size.width, false, false);
+                    self.scene.camera.reset_to_live_edge(size.width, false);
                     self.scene.set_default_column_width();
                     self.canvas_invalidation.mark_axis_x_motion();
 
@@ -319,8 +320,8 @@ impl HeatmapShader {
             }
             Message::PauseBtnClicked => {
                 if let Some(size) = self.viewport_size_px() {
-                    self.scene.camera.reset_to_live_edge(size.width, true, true);
-                    self.canvas_invalidation.mark_axis_x_motion();
+                    self.scene.camera.reset_to_live_edge(size.width, true);
+                    self.canvas_invalidation.mark_axes_motion();
 
                     let resumed = self.try_resume_if_x0_visible();
 
@@ -416,18 +417,21 @@ impl HeatmapShader {
         .with_y_axis_gutter(self.y_axis_gutter);
 
         let chart = iced::widget::container(chart).padding(1);
-        if self.reconstruction.is_active() {
-            iced::widget::stack![
-                chart,
-                iced::widget::center(
-                    iced::widget::text("Rebuilding heatmap...")
-                        .size(crate::style::text_size::TITLE)
-                )
-            ]
-            .into()
+        // Keep the chart at the same tree position so status changes preserve active drags.
+        let stack = iced::widget::stack![chart];
+        let status = if self.resume.in_progress() {
+            "Catching up..."
+        } else if self.reconstruction.is_active() {
+            "Rebuilding heatmap..."
         } else {
-            chart.into()
-        }
+            return stack.into();
+        };
+
+        stack
+            .push(iced::widget::center(
+                iced::widget::text(status).size(crate::style::text_size::TITLE),
+            ))
+            .into()
     }
 
     fn linked_crosshair(&self) -> Option<LinkedCrosshair> {
@@ -622,6 +626,7 @@ impl HeatmapShader {
     }
 
     fn reset_market(&mut self) {
+        self.resume = Default::default();
         self.replay.cancel();
         self.replay_requested = None;
         self.indicators = HeatmapIndicators::new(
@@ -666,7 +671,8 @@ impl HeatmapShader {
             return;
         };
         let (depth, latest) = history.latest();
-        let mut follows = self.depth_norm.peaks.follows(self.latest_time);
+        let mut follows =
+            !self.resume.in_progress() && self.depth_norm.peaks.follows(self.latest_time);
         match history.changes(&mut self.depth_cursor) {
             DepthChanges::Unchanged => return,
             DepthChanges::Reset => {
@@ -750,10 +756,12 @@ impl HeatmapShader {
             if start < u.time.floor_to(self.trades.interval) {
                 self.indicators.break_coverage(start);
             }
-            self.rebuild_policy = self
-                .rebuild_policy
-                .request_rebuild_from_historical()
-                .promote_to_immediate();
+            if !self.anchor.is_paused() && self.resume.is_idle() {
+                self.rebuild_policy = self
+                    .rebuild_policy
+                    .request_rebuild_from_historical()
+                    .promote_to_immediate();
+            }
         }
         self.indicators.observe_spread(u, self.trades.interval);
         self.latest_time = Some(u.time);
@@ -795,7 +803,7 @@ impl HeatmapShader {
             );
         }
 
-        if !paused && !self.reconstruction.is_active() {
+        if !paused && !self.reconstruction.is_active() && self.resume.is_idle() {
             if update.discontinuity {
                 self.depth_grid
                     .break_coverage((rounded_t_ms / aggr_time) as i64);
@@ -1014,6 +1022,9 @@ impl HeatmapShader {
         }
 
         if order_filter_changed {
+            if !self.resume.is_idle() {
+                self.resume = resume::Resume::Requested;
+            }
             self.data_gen = self.data_gen.wrapping_add(1);
             self.rebuild_policy = self
                 .rebuild_policy
@@ -1137,7 +1148,7 @@ impl HeatmapShader {
     }
 
     fn try_rebuild_instances(&mut self) {
-        if self.reconstruction.is_active() {
+        if !self.resume.is_idle() || self.reconstruction.is_active() {
             return;
         }
         let Some(size) = self.viewport_size_px() else {
@@ -1245,11 +1256,15 @@ impl HeatmapShader {
             None => return,
         };
 
-        self.scene.params.set_trade_fade(w);
         let Some(recenter_target) = self.scene.price_at_center(base_price, self.step) else {
             return;
         };
-        if !self.scene.has_depth_upload()
+        self.scene.params.set_trade_fade(w);
+        if !self.resume.is_idle() {
+            if !self.advance_resume(history, w, recenter_target) {
+                return;
+            }
+        } else if !self.scene.has_depth_upload()
             || self.depth_grid.should_recenter(recenter_target, self.step)
         {
             self.rebuild_policy = self
@@ -1350,13 +1365,7 @@ impl HeatmapShader {
             let (frame_time, _) = self.clock.time_at(Instant::now());
             self.anchor
                 .snap_live_timing(frame_time, self.trades.interval.to_milliseconds());
-            self.refresh_y_axis_gutter();
-            self.canvas_invalidation.mark_all();
-
-            self.rebuild_policy = self
-                .rebuild_policy
-                .request_rebuild_from_historical()
-                .promote_to_immediate();
+            self.auto_update_anchor(view::FollowStateChange::ResumedToLive);
         }
 
         resumed
@@ -1409,11 +1418,14 @@ impl HeatmapShader {
         self.canvas_invalidation.mark_all();
         self.rebuild_policy = self.rebuild_policy.promote_to_immediate();
 
-        if state_change == view::FollowStateChange::ResumedToLive {
-            self.rebuild_policy = self
-                .rebuild_policy
-                .request_rebuild_from_historical()
-                .promote_to_immediate();
+        if state_change == view::FollowStateChange::ResumedToLive
+            && !self.reconstruction.is_active()
+        {
+            self.scene.set_draw_list(Vec::new());
+            self.resume = resume::Resume::Requested;
+        } else if !self.resume.is_idle() {
+            self.resume = Default::default();
+            self.rebuild_policy = self.rebuild_policy.request_rebuild_from_historical();
         }
     }
 

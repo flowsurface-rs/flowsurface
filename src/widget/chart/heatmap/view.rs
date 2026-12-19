@@ -873,6 +873,24 @@ impl Peaks {
         self.values.clear();
     }
 
+    pub fn resume(&mut self, range: NormRange, p: DepthProjection) -> Option<UnixMs> {
+        if let Some((start, end)) = self.coverage
+            && self.range == Some(range)
+            && start <= p.start
+            && end >= p.start
+        {
+            return (end < p.end).then(|| end.floor_to(p.interval));
+        }
+        self.reset(range, p);
+        Some(p.start)
+    }
+
+    pub fn extend_through(&mut self, time: UnixMs) {
+        if let Some((_, end)) = &mut self.coverage {
+            *end = (*end).max(time);
+        }
+    }
+
     pub fn record(&mut self, time: UnixMs, book: &Depth) {
         if let Some(r) = self.range {
             self.values
@@ -1012,6 +1030,10 @@ impl DepthNormCache {
             generation: 0,
             last_recompute: None,
         }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.key = None;
     }
 
     fn make_key(

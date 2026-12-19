@@ -453,6 +453,33 @@ impl DepthCursor {
 }
 
 impl DepthHistorySnapshot {
+    /// Yield only after a complete bucket. Each chunk starts with an independent checkpoint.
+    pub fn replay_slice(
+        &mut self,
+        bounds: Option<(Price, Price)>,
+        mut visit: impl FnMut(DepthUpdate, &Depth) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let p = self.projection;
+        let first = self
+            .chunks
+            .partition_point(|c| c.updates.last().unwrap().time < p.start);
+        p.run_windows(
+            self.chunks[first..].iter().map(Arc::as_ref),
+            None,
+            bounds,
+            |u, book, _, _| {
+                if visit(u, book).is_break() {
+                    self.projection.start = u
+                        .time
+                        .floor_to(p.interval)
+                        .saturating_add(p.interval.to_milliseconds());
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        )
+    }
+
     /// Visit two inclusive windows with a common step and interval in one replay.
     pub fn project_pair(
         &self,
