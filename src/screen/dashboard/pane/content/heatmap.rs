@@ -514,31 +514,7 @@ impl HeatmapShader {
         let new_ms = interval.to_milliseconds();
         self.scene.camera.offset_px[0] *= old_ms as f32 / new_ms as f32;
         self.scene.camera.offset_px[1] *= self.step.units as f32 / step.units as f32;
-        match &mut self.anchor {
-            view::Anchor::Live {
-                scroll_ref_bucket,
-                render_latest_time,
-                x_phase_bucket,
-            }
-            | view::Anchor::Paused {
-                scroll_ref_bucket,
-                render_latest_time,
-                x_phase_bucket,
-                ..
-            } => {
-                let time = render_latest_time
-                    .saturating_add((*x_phase_bucket * old_ms as f32).round() as u64);
-                *render_latest_time = time / new_ms * new_ms;
-                *scroll_ref_bucket = (time / new_ms) as i64;
-                *x_phase_bucket = (time % new_ms) as f32 / new_ms as f32;
-            }
-        }
-        if let view::Anchor::Paused {
-            frozen_base_price, ..
-        } = &mut self.anchor
-        {
-            *frozen_base_price = frozen_base_price.map(|price| price.round_to_step(step));
-        }
+        self.anchor.change_basis(old_ms, new_ms, step);
         self.reconstruction.request();
         self.basis = basis;
         self.step = step;
@@ -735,8 +711,7 @@ impl HeatmapShader {
         if let Some((bid, ask)) = update.best_bid.zip(update.best_ask) {
             let mid = (bid + ask) / 2;
             let mid_rounded = mid.round_to_step(self.step);
-            self.anchor
-                .apply_mid_price(mid_rounded, &mut self.base_price);
+            self.base_price = Some(mid_rounded);
         }
 
         self.anchor
@@ -1312,15 +1287,12 @@ impl HeatmapShader {
             return false;
         }
 
-        let resumed = self.anchor.resume_to_live();
-        if resumed {
-            let (frame_time, _) = self.clock.time_at(Instant::now());
-            self.anchor
-                .snap_live_timing(frame_time, self.trades.interval.to_milliseconds());
-            self.auto_update_anchor(view::FollowStateChange::ResumedToLive);
-        }
-
-        resumed
+        let (frame_time, _) = self.clock.time_at(Instant::now());
+        let change = self
+            .anchor
+            .resume_to_live(frame_time, self.trades.interval.to_milliseconds());
+        self.auto_update_anchor(change);
+        change == view::FollowStateChange::ResumedToLive
     }
 
     fn update_live_ring_and_scene(&mut self, depth: &Depth, rounded_t: u64, is_interacting: bool) {

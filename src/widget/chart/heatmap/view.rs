@@ -41,17 +41,19 @@ use iced::time::{Duration, Instant};
 const NORM_RECOMPUTE_THROTTLE_MS: u64 = 100;
 const DEPTH_PROFILE_RIGHT_PAD_PX: f32 = 8.0;
 
-#[derive(Debug, Clone, Copy)]
-pub enum Anchor {
-    Live {
-        scroll_ref_bucket: i64,
-        render_latest_time: u64,
-        x_phase_bucket: f32,
-    },
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Anchor {
+    scroll_ref_bucket: i64,
+    render_latest_time: u64,
+    x_phase_bucket: f32,
+    follow: Follow,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+enum Follow {
+    #[default]
+    Live,
     Paused {
-        scroll_ref_bucket: i64,
-        render_latest_time: u64,
-        x_phase_bucket: f32,
         frozen_base_price: Option<Price>,
     },
 }
@@ -63,74 +65,43 @@ pub enum FollowStateChange {
     ResumedToLive,
 }
 
-impl Default for Anchor {
-    fn default() -> Self {
-        Anchor::Live {
-            scroll_ref_bucket: 0,
-            render_latest_time: 0,
-            x_phase_bucket: 0.0,
-        }
-    }
-}
-
 impl Anchor {
     pub fn is_paused(&self) -> bool {
-        matches!(self, Anchor::Paused { .. })
+        matches!(self.follow, Follow::Paused { .. })
     }
 
     pub fn scroll_ref_bucket(&self) -> i64 {
-        match self {
-            Anchor::Live {
-                scroll_ref_bucket, ..
-            } => *scroll_ref_bucket,
-            Anchor::Paused {
-                scroll_ref_bucket, ..
-            } => *scroll_ref_bucket,
-        }
+        self.scroll_ref_bucket
     }
 
     pub fn set_scroll_ref_bucket_if_zero(&mut self, v: i64) {
-        let slot = match self {
-            Anchor::Live {
-                scroll_ref_bucket, ..
-            } => scroll_ref_bucket,
-            Anchor::Paused {
-                scroll_ref_bucket, ..
-            } => scroll_ref_bucket,
-        };
-        if *slot == 0 {
-            *slot = v;
+        if self.scroll_ref_bucket == 0 {
+            self.scroll_ref_bucket = v;
         }
     }
 
     pub fn render_latest_time(&self) -> u64 {
-        match self {
-            Anchor::Live {
-                render_latest_time, ..
-            } => *render_latest_time,
-            Anchor::Paused {
-                render_latest_time, ..
-            } => *render_latest_time,
-        }
+        self.render_latest_time
     }
 
     pub fn x_phase_bucket(&self) -> f32 {
-        match self {
-            Anchor::Live { x_phase_bucket, .. } => *x_phase_bucket,
-            Anchor::Paused { x_phase_bucket, .. } => *x_phase_bucket,
-        }
+        self.x_phase_bucket
     }
 
-    /// Update monotonic render time + phase while Live.
-    pub fn update_live_timing(&mut self, bucketed_time: u64, phase_bucket: f32) {
-        if let Anchor::Live {
-            render_latest_time,
-            x_phase_bucket,
-            ..
-        } = self
-        {
-            *render_latest_time = (*render_latest_time).max(bucketed_time);
-            *x_phase_bucket = phase_bucket;
+    fn align_to(&mut self, time: u64, interval: u64) {
+        let interval = interval.max(1);
+        self.render_latest_time = time / interval * interval;
+        self.scroll_ref_bucket = (time / interval) as i64;
+        self.x_phase_bucket = (time % interval) as f32 / interval as f32;
+    }
+
+    pub fn change_basis(&mut self, old_ms: u64, new_ms: u64, step: PriceStep) {
+        let time = self
+            .render_latest_time
+            .saturating_add((self.x_phase_bucket * old_ms as f32).round() as u64);
+        self.align_to(time, new_ms);
+        if let Follow::Paused { frozen_base_price } = &mut self.follow {
+            *frozen_base_price = frozen_base_price.map(|price| price.round_to_step(step));
         }
     }
 
@@ -148,62 +119,9 @@ impl Anchor {
     /// Base price used for rendering.
     /// While paused, use the frozen base-price snapshot.
     pub fn effective_base_price(&self, live_base_price: Option<Price>) -> Option<Price> {
-        match self {
-            Anchor::Live { .. } => live_base_price,
-            Anchor::Paused {
-                frozen_base_price, ..
-            } => *frozen_base_price,
-        }
-    }
-
-    /// Updates anchor state based on x=0 visibility.
-    /// Returns true if follow state changed.
-    pub fn update_auto_follow(
-        &mut self,
-        x0_visible: bool,
-        live_render_latest_time: u64,
-        live_x_phase_bucket: f32,
-        current_base_price: Option<Price>,
-    ) -> bool {
-        match self {
-            Anchor::Live {
-                scroll_ref_bucket,
-                render_latest_time,
-                x_phase_bucket,
-                ..
-            } => {
-                if !x0_visible {
-                    // Transition to Paused
-                    *self = Anchor::Paused {
-                        render_latest_time: live_render_latest_time.max(*render_latest_time),
-                        x_phase_bucket: live_x_phase_bucket.max(*x_phase_bucket),
-                        frozen_base_price: current_base_price,
-                        scroll_ref_bucket: *scroll_ref_bucket,
-                    };
-                    true
-                } else {
-                    false
-                }
-            }
-            Anchor::Paused {
-                scroll_ref_bucket,
-                render_latest_time,
-                x_phase_bucket,
-                ..
-            } => {
-                if x0_visible {
-                    // Transition to Live
-                    *self = Anchor::Live {
-                        scroll_ref_bucket: *scroll_ref_bucket,
-                        render_latest_time: *render_latest_time,
-                        x_phase_bucket: *x_phase_bucket,
-                    };
-
-                    true
-                } else {
-                    false
-                }
-            }
+        match self.follow {
+            Follow::Live => live_base_price,
+            Follow::Paused { frozen_base_price } => frozen_base_price,
         }
     }
 
@@ -217,75 +135,44 @@ impl Anchor {
         current_base_price: Option<Price>,
         clock_jumped: bool,
     ) -> FollowStateChange {
-        if clock_jumped {
-            self.snap_live_timing(frame_time, aggr_time);
-        }
-        let (bucketed_time, render_latest_time, phase_bucket) =
-            self.live_timing(frame_time, aggr_time);
-        self.update_live_timing(bucketed_time, phase_bucket);
-
-        let changed = self.update_auto_follow(
-            x0_visible,
-            render_latest_time,
-            phase_bucket,
-            current_base_price,
-        );
-
-        if !changed {
-            return FollowStateChange::Unchanged;
-        }
-
-        let state_change = if self.is_paused() {
-            FollowStateChange::PausedFromLive
-        } else {
-            FollowStateChange::ResumedToLive
-        };
-
-        if state_change == FollowStateChange::ResumedToLive {
-            self.snap_live_timing(frame_time, aggr_time);
-        }
-
-        state_change
-    }
-
-    pub fn snap_live_timing(&mut self, frame_time: Duration, aggr_time: u64) {
-        let aggr_time = aggr_time.max(1);
-        let millis = frame_time.as_millis() as u64;
-        if !self.is_paused() {
-            *self = Anchor::Live {
-                scroll_ref_bucket: (millis / aggr_time) as i64,
-                render_latest_time: round_time_to_bucket(millis, aggr_time),
-                x_phase_bucket: (millis % aggr_time) as f32 / aggr_time as f32,
+        if self.is_paused() {
+            return if x0_visible {
+                self.resume_to_live(frame_time, aggr_time)
+            } else {
+                FollowStateChange::Unchanged
             };
         }
-    }
 
-    /// Explicitly resume from paused state (used by pause/resume button).
-    pub fn resume_to_live(&mut self) -> bool {
-        match self {
-            Anchor::Paused {
-                scroll_ref_bucket,
-                render_latest_time,
-                x_phase_bucket,
-                ..
-            } => {
-                *self = Anchor::Live {
-                    scroll_ref_bucket: *scroll_ref_bucket,
-                    render_latest_time: *render_latest_time,
-                    x_phase_bucket: *x_phase_bucket,
-                };
-
-                true
-            }
-            Anchor::Live { .. } => false,
+        let interval = aggr_time.max(1);
+        let millis = frame_time.as_millis() as u64;
+        let bucket = millis / interval;
+        let start = bucket * interval;
+        if clock_jumped {
+            self.scroll_ref_bucket = bucket as i64;
+            self.render_latest_time = start;
+        } else {
+            self.render_latest_time = self.render_latest_time.max(start);
         }
+        let phase = frame_time.saturating_sub(Duration::from_millis(self.render_latest_time));
+        self.x_phase_bucket =
+            (phase.as_secs_f32() * 1000.0 / interval as f32).clamp(0.0, 0.999_999);
+
+        if x0_visible {
+            return FollowStateChange::Unchanged;
+        }
+        self.follow = Follow::Paused {
+            frozen_base_price: current_base_price,
+        };
+        FollowStateChange::PausedFromLive
     }
 
-    /// Apply a new mid price update.
-    /// Keep live base price updated regardless of pause state.
-    pub fn apply_mid_price(&mut self, mid_rounded: Price, base_price: &mut Option<Price>) {
-        let _ = self;
-        *base_price = Some(mid_rounded);
+    pub fn resume_to_live(&mut self, frame_time: Duration, interval: u64) -> FollowStateChange {
+        if !self.is_paused() {
+            return FollowStateChange::Unchanged;
+        }
+        self.follow = Follow::Live;
+        self.align_to(frame_time.as_millis() as u64, interval);
+        FollowStateChange::ResumedToLive
     }
 
     /// Ensure scroll_ref_bucket is initialized and compute origin.x (bucket delta + phase).
@@ -298,32 +185,6 @@ impl Anchor {
         let origin_x: f32 = (delta_buckets as f32) + self.x_phase_bucket();
 
         (scroll_ref_bucket, origin_x)
-    }
-
-    /// Computes "live" render timing from the frame timestamp
-    ///
-    /// Returns:
-    /// - `bucketed`: exchange_now rounded down to bucket start
-    /// - `live_render_latest_time`: monotonic render latest time while live (paused stays frozen)
-    /// - `live_phase_bucket`: fractional phase within the current bucket [0, 1)
-    fn live_timing(&self, frame_time: Duration, aggr_time: u64) -> (u64, u64, f32) {
-        let aggr_time = aggr_time.max(1);
-        let bucketed = round_time_to_bucket(frame_time.as_millis() as u64, aggr_time);
-
-        let live_render_latest_time = match &self {
-            Anchor::Live {
-                render_latest_time, ..
-            } => render_latest_time.max(&bucketed),
-            Anchor::Paused {
-                render_latest_time, ..
-            } => render_latest_time,
-        };
-
-        let phase = frame_time.saturating_sub(Duration::from_millis(*live_render_latest_time));
-        let live_phase_bucket =
-            (phase.as_secs_f32() * 1000.0 / aggr_time as f32).clamp(0.0, 0.999_999);
-
-        (bucketed, *live_render_latest_time, live_phase_bucket)
     }
 }
 
@@ -1088,12 +949,6 @@ impl DepthNormCache {
 
         max_qty
     }
-}
-
-/// Round a millisecond timestamp down to the start of its aggregation bucket
-pub fn round_time_to_bucket(t_ms: u64, aggr_time: u64) -> u64 {
-    let aggr_time = aggr_time.max(1);
-    (t_ms / aggr_time) * aggr_time
 }
 
 pub fn norm_projection(
