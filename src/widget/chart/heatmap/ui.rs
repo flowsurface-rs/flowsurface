@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use super::CrosshairGeometry;
 
 pub mod axisx;
 pub mod axisy;
@@ -22,51 +22,13 @@ pub struct CanvasCaches {
     pub x_axis: iced::widget::canvas::Cache,
     pub overlay: iced::widget::canvas::Cache,
     pub scale_labels: iced::widget::canvas::Cache,
-    crosshair: Cell<CrosshairGeometry>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct CrosshairGeometry {
-    time: Option<(exchange::UnixMs, f32)>,
-    row: Option<(i64, f32)>,
-    tooltip: Option<iced::Point>,
-    window: (i64, i64, f32),
-    panning: bool,
-}
-
-impl CanvasCaches {
-    pub(super) fn update_crosshair(
-        &self,
-        time: Option<(exchange::UnixMs, f32)>,
-        row: Option<(i64, f32)>,
-        tooltip: Option<iced::Point>,
-        window: (i64, i64, f32),
-        panning: bool,
-    ) {
-        let previous = self.crosshair.replace(CrosshairGeometry {
-            time,
-            row,
-            tooltip,
-            window,
-            panning,
-        });
-        if previous.time != time {
-            self.x_axis.clear();
-        }
-        if previous.row != row {
-            self.y_axis.clear();
-        }
-        if previous.window != window || previous.tooltip != tooltip || previous.panning != panning {
-            self.overlay.clear();
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct CanvasInvalidation {
-    x_axis: bool,
-    y_axis: bool,
-    overlay_tooltip: bool,
+    pub(super) x_axis: bool,
+    pub(super) y_axis: bool,
+    pub(super) overlay_tooltip: bool,
     overlay_scale_labels: bool,
 }
 
@@ -82,6 +44,23 @@ impl Default for CanvasInvalidation {
 }
 
 impl CanvasInvalidation {
+    pub(super) fn crosshair(
+        previous: Option<CrosshairGeometry>,
+        current: CrosshairGeometry,
+    ) -> Self {
+        let previous = previous.filter(|old| old.scene_id == current.scene_id);
+        Self {
+            x_axis: previous.is_none_or(|old| old.time != current.time),
+            y_axis: previous.is_none_or(|old| old.row != current.row),
+            overlay_tooltip: previous.is_none_or(|old| {
+                old.window != current.window
+                    || old.tooltip != current.tooltip
+                    || old.panning != current.panning
+            }),
+            overlay_scale_labels: false,
+        }
+    }
+
     pub fn mark_all(&mut self) {
         *self = Self::default();
     }

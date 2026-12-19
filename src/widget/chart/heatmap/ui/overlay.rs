@@ -26,11 +26,6 @@ const HIGHLIGHT_CROSSHAIR_GAP_PX: f32 = 1.0;
 const HIGHLIGHT_BORDER_WIDTH_PX: f32 = 1.0;
 const HIGHLIGHT_BORDER_ALPHA: f32 = 0.95;
 
-const PAUSED_CTRL_TEXT: &str = "Paused";
-const PAUSED_CTRL_ICON_GAP_PX: f32 = 6.0;
-const PAUSED_CTRL_LABEL_TEXT_SIZE: f32 = style::text_size::SMALL;
-const PAUSED_CTRL_BG_PAD_X: f32 = 6.0;
-
 #[derive(Debug, Clone, Copy)]
 struct TooltipLayout {
     rect: Rectangle,
@@ -171,109 +166,64 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                     self.draw_paused_control(frame, theme, bounds, cursor);
                 }
 
-                let strip_h_px = self
-                    .geometry
-                    .map(|g| (g.volume_strip_height_px).max(0.0))
-                    .unwrap_or(0.0)
-                    .clamp(0.0, bounds.height);
-                let strip_top_y = (bounds.height - strip_h_px).clamp(0.0, bounds.height);
-
-                // Volume strip denom label:
-                // HUD-anchored to the overlay bounds (top-right of the whole overlay).
+                let Some(geometry) = self.geometry else {
+                    return;
+                };
+                let width = bounds.width;
+                let pad = OVERLAY_LABEL_PAD_PX;
+                let mut label =
+                    |qty: Qty, position: Point, horizontal: Alignment, vertical: Alignment| {
+                        frame.fill_text(canvas::Text {
+                            content: abbr_large_numbers(f64::from(qty)),
+                            position,
+                            size: iced::Pixels(OVERLAY_SCALE_LABEL_TEXT_SIZE),
+                            color: palette.background.base.text.scale_alpha(0.85),
+                            font: style::AZERET_MONO,
+                            align_x: horizontal.into(),
+                            align_y: vertical.into(),
+                            ..canvas::Text::default()
+                        });
+                    };
+                let strip = geometry.volume_strip_height_px.clamp(0.0, bounds.height);
                 if let Some(qty) = self.volume_strip_max_qty
-                    && strip_h_px >= 16.0
+                    && strip >= 16.0
                 {
-                    let x_pos = bounds.width - OVERLAY_LABEL_PAD_PX;
-
-                    frame.fill_text(canvas::Text {
-                        content: abbr_large_numbers(f64::from(qty)),
-                        position: Point::new(x_pos, strip_top_y),
-                        size: iced::Pixels(OVERLAY_SCALE_LABEL_TEXT_SIZE),
-                        color: palette.background.base.text.scale_alpha(0.85),
-                        font: style::AZERET_MONO,
-                        align_x: Alignment::End.into(),
-                        align_y: Alignment::Center.into(),
-                        ..canvas::Text::default()
-                    });
+                    label(
+                        qty,
+                        Point::new(width - pad, bounds.height - strip),
+                        Alignment::End,
+                        Alignment::Center,
+                    );
                 }
-
-                // Depth profile denom label:
-                // anchored to the *chart-space end* of the profile scale (x = profile_max_w_px).
-                if let Some(qty) = self.depth_profile_max_qty {
-                    let vw_px = bounds.width;
-
-                    let profile_max_w_px = self
-                        .geometry
-                        .map(|g| g.depth_profile_max_width_px)
-                        .unwrap_or(0.0);
-
-                    if profile_max_w_px > 0.0 {
-                        // Profile ends at chart x = profile_max_w_px (since it starts at x=0)
-                        let profile_end_px_x =
-                            self.scene.camera.chart_to_screen_x(profile_max_w_px, vw_px);
-
-                        // Only draw if visible.
-                        if (0.0..=vw_px).contains(&profile_end_px_x) {
-                            let tx = profile_end_px_x;
-                            let ty = OVERLAY_LABEL_PAD_PX;
-
-                            frame.fill_text(canvas::Text {
-                                content: abbr_large_numbers(f64::from(qty)),
-                                position: Point::new(tx, ty),
-                                size: iced::Pixels(OVERLAY_SCALE_LABEL_TEXT_SIZE),
-                                color: palette.background.base.text.scale_alpha(0.85),
-                                font: style::AZERET_MONO,
-                                align_x: Alignment::End.into(),
-                                align_y: Alignment::Start.into(),
-                                ..canvas::Text::default()
-                            });
-                        }
+                if let Some(qty) = self.depth_profile_max_qty
+                    && geometry.depth_profile_max_width_px > 0.0
+                {
+                    let x = self
+                        .scene
+                        .camera
+                        .chart_to_screen_x(geometry.depth_profile_max_width_px, width);
+                    if (0.0..=width).contains(&x) {
+                        label(qty, Point::new(x, pad), Alignment::End, Alignment::Start);
                     }
                 }
-
-                // Trade profile denom label:
-                // anchored to the *chart-space end* of the volume-profile zone.
-                if let Some(qty) = self.volume_profile_max_qty {
-                    let vw_px = bounds.width;
-
-                    let left_edge_px = self.geometry.map(|g| g.left_edge_px);
-                    let volume_profile_max_w_px =
-                        self.geometry.map(|g| g.volume_profile_max_width_px);
-
-                    if let (Some(left_edge_px), Some(volume_profile_max_w_px)) =
-                        (left_edge_px, volume_profile_max_w_px)
-                        && left_edge_px.is_finite()
-                        && volume_profile_max_w_px.is_finite()
-                        && volume_profile_max_w_px > 0.0
-                    {
-                        let volume_profile_end_chart_x = left_edge_px + volume_profile_max_w_px;
-
-                        let end_px_x = self
-                            .scene
-                            .camera
-                            .chart_to_screen_x(volume_profile_end_chart_x, vw_px);
-
-                        if end_px_x.is_finite() && (0.0..=vw_px).contains(&end_px_x) {
-                            let tx = (end_px_x - OVERLAY_LABEL_PAD_PX).clamp(0.0, vw_px);
-                            let ty = OVERLAY_LABEL_PAD_PX;
-
-                            frame.fill_text(canvas::Text {
-                                content: abbr_large_numbers(f64::from(qty)),
-                                position: Point::new(tx, ty),
-                                size: iced::Pixels(OVERLAY_SCALE_LABEL_TEXT_SIZE),
-                                color: palette.background.base.text.scale_alpha(0.85),
-                                font: style::AZERET_MONO,
-                                align_x: Alignment::Start.into(),
-                                align_y: Alignment::Start.into(),
-                                ..canvas::Text::default()
-                            });
-                        }
+                if let Some(qty) = self.volume_profile_max_qty
+                    && geometry.volume_profile_max_width_px > 0.0
+                {
+                    let end = geometry.left_edge_px + geometry.volume_profile_max_width_px;
+                    let x = self.scene.camera.chart_to_screen_x(end, width);
+                    if (0.0..=width).contains(&x) {
+                        label(
+                            qty,
+                            Point::new((x - pad).clamp(0.0, width), pad),
+                            Alignment::Start,
+                            Alignment::Start,
+                        );
                     }
                 }
             });
 
         let (local_x, local_y) = if let Some(pos) = cursor.position_over(bounds) {
-            if self.is_paused && self.paused_control_contains(bounds, pos) {
+            if self.is_paused && ui::paused_control_rect(bounds).contains(pos) {
                 return vec![scale_labels];
             }
             (pos.x - bounds.x, pos.y - bounds.y)
@@ -326,7 +276,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
             let y = (snap_px_y.round() + 0.5).clamp(0.0, bounds.height);
 
             if *panning {
-                self.draw_full_crosshair(frame, theme, bounds, x, y);
+                self.draw_crosshair(frame, theme, bounds, x, y, None);
                 return;
             }
 
@@ -347,7 +297,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
             });
 
             if cells.iter().flatten().all(Option::is_none) {
-                self.draw_full_crosshair(frame, theme, bounds, x, y);
+                self.draw_crosshair(frame, theme, bounds, x, y, None);
                 return;
             }
 
@@ -357,10 +307,10 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 base_rel_y_bin,
                 base_bucket_abs,
             ) {
-                self.draw_crosshair_around_rect(frame, theme, bounds, x, y, neighborhood_rect);
+                self.draw_crosshair(frame, theme, bounds, x, y, Some(neighborhood_rect));
                 self.draw_neighborhood_outline(frame, theme, neighborhood_rect);
             } else {
-                self.draw_full_crosshair(frame, theme, bounds, x, y);
+                self.draw_crosshair(frame, theme, bounds, x, y, None);
             }
 
             let palette = theme.extended_palette();
@@ -415,7 +365,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
         if let Some(pos) = cursor.position_over(bounds) {
-            if self.is_paused && self.paused_control_contains(bounds, pos) {
+            if self.is_paused && ui::paused_control_rect(bounds).contains(pos) {
                 return mouse::Interaction::Pointer;
             }
 
@@ -431,19 +381,12 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 }
 
 impl<'a> OverlayCanvas<'a> {
-    fn paused_control_contains(&self, bounds: Rectangle, point_abs: Point) -> bool {
-        ui::paused_control_rect(bounds).contains(point_abs)
-    }
-
     fn paused_control_local_rect(&self, bounds: Rectangle) -> Rectangle {
-        let control_abs = ui::paused_control_rect(bounds);
-
-        Rectangle {
-            x: control_abs.x - bounds.x,
-            y: control_abs.y - bounds.y,
-            width: control_abs.width,
-            height: control_abs.height,
-        }
+        ui::paused_control_rect(Rectangle {
+            x: 0.0,
+            y: 0.0,
+            ..bounds
+        })
     }
 
     fn draw_paused_control(
@@ -458,16 +401,13 @@ impl<'a> OverlayCanvas<'a> {
 
         let icon_size = ui::pause_icon_size(bounds);
         let icon_rect = Rectangle {
-            x: control_rect.x + control_rect.width - PAUSED_CTRL_BG_PAD_X - icon_size,
+            x: control_rect.x + control_rect.width - ui::PAUSED_CTRL_BG_PAD_X - icon_size,
             y: control_rect.y + ((control_rect.height - icon_size) * 0.5),
             width: icon_size,
             height: icon_size,
         };
 
-        let hovered = cursor
-            .position_over(bounds)
-            .map(|p| self.paused_control_contains(bounds, p))
-            .unwrap_or(false);
+        let hovered = ui::paused_control_hovered(self.is_paused, Some(bounds), cursor);
 
         let alpha = if hovered { 0.72 } else { 0.50 };
         let bg_alpha = if hovered { 0.66 } else { 0.54 };
@@ -498,12 +438,12 @@ impl<'a> OverlayCanvas<'a> {
         frame.fill(&b.build(), palette.primary.strong.color.scale_alpha(alpha));
 
         frame.fill_text(canvas::Text {
-            content: PAUSED_CTRL_TEXT.to_owned(),
+            content: ui::PAUSED_CTRL_TEXT.to_owned(),
             position: Point::new(
-                icon_rect.x - PAUSED_CTRL_ICON_GAP_PX,
+                icon_rect.x - ui::PAUSED_CTRL_ICON_GAP_PX,
                 control_rect.y + (control_rect.height * 0.5),
             ),
-            size: iced::Pixels(PAUSED_CTRL_LABEL_TEXT_SIZE),
+            size: iced::Pixels(ui::PAUSED_CTRL_LABEL_TEXT_SIZE),
             color: palette.background.base.text.scale_alpha(0.82),
             font: style::AZERET_MONO,
             align_x: Alignment::End.into(),
@@ -512,82 +452,39 @@ impl<'a> OverlayCanvas<'a> {
         });
     }
 
-    fn draw_full_crosshair(
+    fn draw_crosshair(
         &self,
         frame: &mut canvas::Frame,
         theme: &Theme,
         bounds: Rectangle,
         x: f32,
         y: f32,
+        exclude: Option<Rectangle>,
     ) {
         let stroke = style::chart_crosshair(theme);
-
-        frame.stroke(
-            &Path::line(Point::new(x, 0.0), Point::new(x, bounds.height)),
-            stroke,
-        );
-        frame.stroke(
-            &Path::line(Point::new(0.0, y), Point::new(bounds.width, y)),
-            stroke,
-        );
-    }
-
-    fn draw_crosshair_around_rect(
-        &self,
-        frame: &mut canvas::Frame,
-        theme: &Theme,
-        bounds: Rectangle,
-        x: f32,
-        y: f32,
-        rect: Rectangle,
-    ) {
-        let stroke = style::chart_crosshair(theme);
-
-        let cut_left = (rect.x - HIGHLIGHT_CROSSHAIR_GAP_PX).clamp(0.0, bounds.width);
-        let cut_right = (rect.x + rect.width + HIGHLIGHT_CROSSHAIR_GAP_PX).clamp(0.0, bounds.width);
-        let cut_top = (rect.y - HIGHLIGHT_CROSSHAIR_GAP_PX).clamp(0.0, bounds.height);
-        let cut_bottom =
-            (rect.y + rect.height + HIGHLIGHT_CROSSHAIR_GAP_PX).clamp(0.0, bounds.height);
-
-        if (cut_left..=cut_right).contains(&x) {
-            if cut_top > 0.0 {
-                frame.stroke(
-                    &Path::line(Point::new(x, 0.0), Point::new(x, cut_top)),
-                    stroke,
-                );
-            }
-            if cut_bottom < bounds.height {
-                frame.stroke(
-                    &Path::line(Point::new(x, cut_bottom), Point::new(x, bounds.height)),
-                    stroke,
-                );
-            }
-        } else {
-            frame.stroke(
-                &Path::line(Point::new(x, 0.0), Point::new(x, bounds.height)),
-                stroke,
-            );
-        }
-
-        if (cut_top..=cut_bottom).contains(&y) {
-            if cut_left > 0.0 {
-                frame.stroke(
-                    &Path::line(Point::new(0.0, y), Point::new(cut_left, y)),
-                    stroke,
-                );
-            }
-            if cut_right < bounds.width {
-                frame.stroke(
-                    &Path::line(Point::new(cut_right, y), Point::new(bounds.width, y)),
-                    stroke,
-                );
-            }
-        } else {
-            frame.stroke(
-                &Path::line(Point::new(0.0, y), Point::new(bounds.width, y)),
-                stroke,
-            );
-        }
+        let mut line =
+            |length: f32, point: fn(f32, f32) -> Point, fixed: f32, gap: Option<(f32, f32)>| {
+                let mut segment = |start, end| {
+                    if end > start {
+                        frame.stroke(&Path::line(point(fixed, start), point(fixed, end)), stroke);
+                    }
+                };
+                if let Some((start, end)) = gap {
+                    segment(0.0, start);
+                    segment(end, length);
+                } else {
+                    segment(0.0, length);
+                }
+            };
+        let gap = HIGHLIGHT_CROSSHAIR_GAP_PX;
+        let vertical = exclude
+            .filter(|r| (r.x - gap..=r.x + r.width + gap).contains(&x))
+            .map(|r| (r.y - gap, r.y + r.height + gap));
+        let horizontal = exclude
+            .filter(|r| (r.y - gap..=r.y + r.height + gap).contains(&y))
+            .map(|r| (r.x - gap, r.x + r.width + gap));
+        line(bounds.height, Point::new, x, vertical);
+        line(bounds.width, |y, x| Point::new(x, y), y, horizontal);
     }
 
     fn draw_neighborhood_outline(&self, frame: &mut canvas::Frame, theme: &Theme, rect: Rectangle) {

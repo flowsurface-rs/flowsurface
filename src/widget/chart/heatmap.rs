@@ -8,10 +8,10 @@ pub mod view;
 pub use instance::InstanceBuilder;
 
 use crate::widget::chart::heatmap::scene::Scene;
-use crate::widget::chart::heatmap::ui::CanvasCaches;
 use crate::widget::chart::heatmap::ui::axisx::AxisXLabelCanvas;
 use crate::widget::chart::heatmap::ui::axisy::AxisYLabelCanvas;
 use crate::widget::chart::heatmap::ui::overlay::OverlayCanvas;
+use crate::widget::chart::heatmap::ui::{CanvasCaches, CanvasInvalidation};
 
 use self::layout::HeatmapLayout;
 use crate::widget::chart::PANEL_SPLITTER_HEIGHT;
@@ -80,6 +80,38 @@ pub struct HeatmapShaderWidget<'a> {
 }
 
 impl<'a> HeatmapShaderWidget<'a> {
+    fn project_crosshair(
+        &self,
+        plot_bounds: Rectangle,
+        local: Option<Point>,
+        panning: bool,
+    ) -> CrosshairGeometry {
+        let linked = self.crosshair.cursor().filter(|_| local.is_none());
+        let linked_time = linked.and_then(|link| {
+            let x = self.x_axis.time.screen_x(link.time, plot_bounds.width);
+            (0.0..=plot_bounds.width)
+                .contains(&x)
+                .then_some((link.time, x))
+        });
+        let linked_row = linked
+            .filter(|link| link.ticker == self.ticker_info.ticker)
+            .and_then(|link| link.price)
+            .and_then(|price| self.y_axis.prices?.linked_row(price, plot_bounds.height));
+        let linked_tooltip = linked_time
+            .zip(linked_row)
+            .map(|((_, x), (_, y))| Point::new(x, y));
+        let time = self.overlay.time;
+        let window = self.scene.params.depth_window(time.reference_bucket);
+        CrosshairGeometry {
+            scene_id: self.scene.id,
+            time: linked_time,
+            row: linked_row,
+            tooltip: linked_tooltip,
+            window: (*window.start(), *window.end(), time.origin),
+            panning,
+        }
+    }
+
     pub fn new(
         scene: &'a Scene,
         x_axis: AxisXLabelCanvas<'a>,
@@ -113,8 +145,19 @@ impl<'a> HeatmapShaderWidget<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct CrosshairGeometry {
+    scene_id: u64,
+    time: Option<(exchange::UnixMs, f32)>,
+    row: Option<(i64, f32)>,
+    tooltip: Option<iced::Point>,
+    window: (i64, i64, f32),
+    panning: bool,
+}
+
 #[derive(Default)]
 struct State {
+    last_crosshair: Option<CrosshairGeometry>,
     x_click: Option<Click>,
     y_click: Option<Click>,
     last_bounds: Option<(Rectangle, Rectangle)>,
@@ -489,6 +532,18 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             state.was_cursor_in_stack = cursor_pos.is_some();
         }
 
+        if matches!(
+            event,
+            Event::Window(iced::window::Event::RedrawRequested(_))
+        ) && plot_bounds.width >= 1.0
+            && plot_bounds.height >= 1.0
+        {
+            let panning = matches!(state.gesture, Some(Gesture::Pan(_)));
+            let current = self.project_crosshair(plot_bounds, cursor_pos, panning);
+            let previous = state.last_crosshair.replace(current);
+            CanvasInvalidation::crosshair(previous, current).apply(self.caches);
+        }
+
         match event {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if matches!(
@@ -533,39 +588,29 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
 
         let stack_bounds = geometry.stack_bounds();
         let local = cursor.position_in(stack_bounds);
-        let linked = self.crosshair.cursor().filter(|_| local.is_none());
-        let linked_time = linked.and_then(|link| {
-            let x = self.x_axis.time.screen_x(link.time, plot_bounds.width);
-            (0.0..=plot_bounds.width)
-                .contains(&x)
-                .then_some((link.time, x))
-        });
-        let linked_row = linked
-            .filter(|link| link.ticker == self.ticker_info.ticker)
-            .and_then(|link| link.price)
-            .and_then(|price| self.y_axis.prices?.linked_row(price, plot_bounds.height));
-        let linked_tooltip = linked_time
-            .zip(linked_row)
-            .map(|((_, x), (_, y))| Point::new(x, y));
         let state = tree.state.downcast_ref::<State>();
         let panning = matches!(state.gesture, Some(Gesture::Pan(_)));
-        let time = self.overlay.time;
-        let window = self.scene.params.depth_window(time.reference_bucket);
-        self.caches.update_crosshair(
-            linked_time,
-            linked_row,
-            linked_tooltip,
-            (*window.start(), *window.end(), time.origin),
-            panning,
-        );
-
+        let projected = self.project_crosshair(plot_bounds, local, panning);
+        // A draw without a matching redraw update must leave the prepared caches intact.
+        let stale = CanvasInvalidation::crosshair(state.last_crosshair, projected);
+        let x_cache = stale.x_axis.then(canvas::Cache::default);
+        let y_cache = stale.y_axis.then(canvas::Cache::default);
+        let tooltip_cache = stale.overlay_tooltip.then(canvas::Cache::default);
+        let CrosshairGeometry {
+            time: linked_time,
+            row: linked_row,
+            tooltip: linked_tooltip,
+            ..
+        } = projected;
         let linked_time = linked_time.map(|(time, _)| time);
         let x_axis = AxisXLabelCanvas {
+            cache: x_cache.as_ref().unwrap_or(self.x_axis.cache),
             plot_bounds: Some(stack_bounds),
             linked_time,
             ..self.x_axis
         };
         let y_axis = AxisYLabelCanvas {
+            cache: y_cache.as_ref().unwrap_or(self.y_axis.cache),
             plot_bounds: Some(plot_bounds),
             linked_step: linked_row.map(|(step, _)| step),
             ..self.y_axis
@@ -586,6 +631,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             use iced_wgpu::graphics::geometry::Renderer as _;
 
             let overlay = OverlayCanvas {
+                tooltip_cache: tooltip_cache.as_ref().unwrap_or(self.overlay.tooltip_cache),
                 linked_cursor: linked_tooltip,
                 ..self.overlay
             };

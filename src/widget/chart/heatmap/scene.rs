@@ -51,7 +51,7 @@ impl Default for Scene {
 }
 
 pub struct Scene {
-    id: u64,
+    pub(super) id: u64,
 
     overlays: Option<Arc<OverlayBuild>>,
     overlay_gen: u64,

@@ -20,7 +20,7 @@ pub struct ParamsUniform {
     bid_rgb: [f32; 4],
     /// (r, g, b, alpha for indicator layouts)
     ask_rgb: [f32; 4],
-    /// (cell_w_px, cell_h_px, steps_per_y_bin, *pad*)
+    /// (cell_w_px, cell_h_px, steps_per_y_bin, padding)
     grid: [f32; 4],
     /// (now_bucket_rel_with_phase, volume_min_w_px, volume_gap_frac, volume_x_shift_bucket)
     origin: [f32; 4],
