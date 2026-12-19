@@ -347,6 +347,8 @@ pub enum Message {
     LegendVisibilityChanged(LegendVisibility),
     ResetFootprintSettings,
     ResetSeriesSettings(TickerInfo),
+    ResetStudyInputs(KlineStudyId),
+    ResetStudyStyle(KlineStudyId),
     StudyTabSelected(inspector::InspectorTab),
     Study(KlineStudy),
     Indicator {
@@ -1650,13 +1652,12 @@ impl SettingsTarget {
             )),
             SettingsTarget::Series(ticker) => Some(Message::ResetSeriesSettings(*ticker)),
             SettingsTarget::Study(modal) => {
-                let study = context.studies.study(modal.study_id())?;
-                let defaults = match scope {
-                    ResetScope::Inputs => study.with_default_inputs(context.basis),
-                    ResetScope::Style => study.with_default_style(),
-                    ResetScope::All => return None,
-                };
-                Some(Message::Study(defaults))
+                context.studies.study(modal.study_id())?;
+                match scope {
+                    ResetScope::Inputs => Some(Message::ResetStudyInputs(modal.study_id())),
+                    ResetScope::Style => Some(Message::ResetStudyStyle(modal.study_id())),
+                    ResetScope::All => None,
+                }
             }
         }
     }
@@ -2135,6 +2136,16 @@ impl InspectorState {
             }
             Message::ResetSeriesSettings(ticker_info) => {
                 return InspectorEffect::Command(ChartCommand::ResetSeriesSettings { ticker_info });
+            }
+            Message::ResetStudyInputs(id) => {
+                return InspectorEffect::Command(ChartCommand::Study(
+                    super::StudyCommand::ResetInputs(id),
+                ));
+            }
+            Message::ResetStudyStyle(id) => {
+                return InspectorEffect::Command(ChartCommand::Study(
+                    super::StudyCommand::ResetStyle(id),
+                ));
             }
             Message::Study(message) => return InspectorEffect::StudyConfigurator(message),
             Message::SeriesEditor(_) => return InspectorEffect::None,

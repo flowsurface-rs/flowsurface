@@ -114,7 +114,7 @@ struct PreparedSettings {
 }
 
 impl PreparedSettings {
-    fn from_snapshot(snapshot: &SettingsSnapshot, basis: Basis) -> Result<Self, String> {
+    fn from_snapshot(snapshot: &SettingsSnapshot) -> Result<Self, String> {
         let instances = snapshot.indicator_instance_store();
         let composition = if snapshot.panels.is_empty() {
             let mut composition = ChartComposition::prototype_kline();
@@ -143,7 +143,7 @@ impl PreparedSettings {
             primary_scale_inverted: snapshot.primary_scale_inverted,
             primary_series_style: snapshot.primary_series_style,
             options: snapshot.options,
-            studies: StudySnapshot::from_settings(snapshot).normalized_for_basis(basis),
+            studies: StudySnapshot::from_settings(snapshot),
             composition,
             instances,
         })
@@ -161,8 +161,8 @@ impl PreparedSettings {
                 .map(persisted::panel_config_from_spec)
                 .collect(),
             splits: self.composition.splits.clone(),
-            active_studies: self.studies.active.clone(),
-            study_configs: self.studies.configs.clone(),
+            active_studies: self.studies.settings.active.clone(),
+            study_configs: self.studies.settings.configs.clone(),
             tpo_profile_edits: self.studies.edits.clone(),
             indicator_instances: self.instances.instances().to_vec(),
         }
@@ -1544,7 +1544,7 @@ impl KlineChart {
                 }
             }
             InspectorEffect::StudyConfigurator(message) => {
-                let command = self.studies.update_configurator(message)?;
+                let command = StudyCommand::Configure(message);
                 let _ = self.apply_command_inner(ChartCommand::Study(command), ticker_store);
                 None
             }
@@ -1679,7 +1679,10 @@ impl KlineChart {
                 request_fetch = fetch;
                 policy
             }
-            ChartCommand::Study(command) => self.apply_study_command(command),
+            ChartCommand::Study(command) => self
+                .studies
+                .apply(command, self.basis, self.trade_data_enabled())
+                .policy(),
             ChartCommand::StudyInteraction(event) => {
                 self.studies
                     .apply_interaction(event, self.basis, &self.data);
@@ -1761,32 +1764,6 @@ impl KlineChart {
         changed
     }
 
-    fn apply_study_command(&mut self, command: StudyCommand) -> Option<UpdatePolicy> {
-        let previous_ids = self
-            .studies
-            .active()
-            .map(|study| study.id())
-            .collect::<Vec<_>>();
-        let change = self
-            .studies
-            .apply(command, self.basis, self.trade_data_enabled());
-        let policy = match change {
-            StudyChange::Unchanged => return None,
-            StudyChange::Visual => UpdatePolicy::Redraw,
-            StudyChange::Reconfigure => UpdatePolicy::DeferredReconfigure,
-        };
-        Some(
-            if previous_ids
-                .into_iter()
-                .eq(self.studies.active().map(|study| study.id()))
-            {
-                policy
-            } else {
-                UpdatePolicy::ImmediateReconfigure
-            },
-        )
-    }
-
     fn apply_shared_settings(&mut self, settings: PreparedSettings) {
         self.settings_reconfigure_pending = false;
         let previous_requirements = self.data_requirements();
@@ -1804,13 +1781,13 @@ impl KlineChart {
         }
 
         self.options = settings.options;
-        self.studies.restore_snapshot(settings.studies);
+        self.studies.restore_snapshot(settings.studies, self.basis);
 
         self.reconcile_data_requirements(previous_requirements);
     }
 
     fn apply_persisted_config(&mut self, config: &persisted::Config) {
-        let Ok(settings) = PreparedSettings::from_snapshot(&config.settings, self.basis) else {
+        let Ok(settings) = PreparedSettings::from_snapshot(&config.settings) else {
             log::error!("Ignoring saved chart with an invalid panel composition");
             return;
         };
@@ -1870,7 +1847,7 @@ impl KlineChart {
         snapshot: &SettingsSnapshot,
         ticker_store: &data::TickerStore,
     ) -> Option<Vec<FetchDemand>> {
-        let settings = PreparedSettings::from_snapshot(snapshot, self.basis).ok()?;
+        let settings = PreparedSettings::from_snapshot(snapshot).ok()?;
         self.apply_prepared_settings(settings, ticker_store)
     }
 
@@ -1945,7 +1922,7 @@ impl KlineChart {
     }
 
     pub fn preset_modified(&self, settings: &SettingsSnapshot) -> bool {
-        let Ok(applied) = PreparedSettings::from_snapshot(settings, self.basis) else {
+        let Ok(applied) = PreparedSettings::from_snapshot(settings) else {
             return true;
         };
         let mut applied = applied.settings_snapshot().preset_settings();
@@ -1972,9 +1949,8 @@ impl KlineChart {
             ));
         }
 
-        let prepared =
-            PreparedSettings::from_snapshot(&settings.clone().normalized_preset(), self.basis)
-                .map_err(|_| "This preset must have exactly one price panel.".to_string())?;
+        let prepared = PreparedSettings::from_snapshot(&settings.clone().normalized_preset())
+            .map_err(|_| "This preset must have exactly one price panel.".to_string())?;
         let active = prepared.composition.selected_indicators();
         if prepared.instances.instances().len() != settings.indicator_instances.len() {
             return Err(
@@ -2034,8 +2010,8 @@ impl KlineChart {
                 .map(persisted::panel_config_from_spec)
                 .collect(),
             splits: self.indicators.composition.splits.clone(),
-            active_studies: studies.active,
-            study_configs: studies.configs,
+            active_studies: studies.settings.active,
+            study_configs: studies.settings.configs,
             tpo_profile_edits: studies.edits,
             indicator_instances: self.indicators.instances.instances().to_vec(),
         }
@@ -2227,6 +2203,17 @@ enum UpdatePolicy {
     Redraw,
     DeferredReconfigure,
     ImmediateReconfigure,
+}
+
+impl StudyChange {
+    fn policy(self) -> Option<UpdatePolicy> {
+        match self {
+            Self::Unchanged => None,
+            Self::Visual => Some(UpdatePolicy::Redraw),
+            Self::Reconfigure => Some(UpdatePolicy::DeferredReconfigure),
+            Self::Membership => Some(UpdatePolicy::ImmediateReconfigure),
+        }
+    }
 }
 
 impl ChartCommand {
