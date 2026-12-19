@@ -1092,11 +1092,7 @@ impl HeatmapShader {
                 .is_enabled(HeatmapIndicator::Volume),
         );
 
-        let draw_list = built.draw_list();
-
-        self.scene.set_circles(built.circles);
-        self.scene.set_rectangles(built.rects);
-        self.scene.set_draw_list(draw_list);
+        self.scene.set_overlays(built);
         self.last_overlay_frame = Some((self.data_gen, *w));
         self.canvas_invalidation.mark_overlay_scale_labels();
     }
@@ -1377,7 +1373,7 @@ impl HeatmapShader {
         if state_change == view::FollowStateChange::ResumedToLive
             && !self.reconstruction.is_active()
         {
-            self.scene.set_draw_list(Vec::new());
+            self.scene.hide();
             self.resume = resume::Resume::Requested;
         } else if !self.resume.is_idle() {
             self.resume = Default::default();

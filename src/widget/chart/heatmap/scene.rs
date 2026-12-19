@@ -6,14 +6,12 @@ pub mod pipeline;
 mod uniform;
 
 use super::Message;
+use super::instance::OverlayBuild;
 use crate::window::PixelRatio;
 use cell::Cell;
 pub use cell::ZoomAxis;
 use exchange::unit::{Price, PriceStep};
-use pipeline::DrawItem;
 use pipeline::Pipeline;
-use pipeline::circle::CircleInstance;
-use pipeline::rectangle::RectInstance;
 use uniform::ParamsUniform;
 
 use iced::Rectangle;
@@ -60,13 +58,8 @@ impl Default for Scene {
 pub struct Scene {
     pub id: u64,
 
-    pub rectangles: Arc<[RectInstance]>,
-    pub rectangles_gen: u64,
-
-    pub circles: Arc<[CircleInstance]>,
-    pub circles_gen: u64,
-
-    pub draw_list: Arc<[DrawItem]>,
+    overlays: Option<Arc<OverlayBuild>>,
+    overlay_gen: u64,
 
     pub camera: camera::Camera,
     pub params: ParamsUniform,
@@ -111,11 +104,8 @@ impl Scene {
 
         Self {
             id: next_scene_id(),
-            rectangles: Arc::from(Vec::<RectInstance>::new()),
-            rectangles_gen: 1,
-            circles: Arc::from(Vec::<CircleInstance>::new()),
-            circles_gen: 1,
-            draw_list: Arc::from(Vec::<DrawItem>::new()),
+            overlays: None,
+            overlay_gen: 0,
             camera: camera::Camera::default(),
             params,
             heatmap_tex_gen: 1,
@@ -135,26 +125,17 @@ impl Scene {
     }
 
     pub fn clear(&mut self) {
-        self.set_rectangles(vec![]);
-        self.set_circles(vec![]);
-        self.set_draw_list(vec![]);
+        self.hide();
         self.heatmap_upload = None;
     }
 
-    pub fn set_rectangles(&mut self, rectangles: Vec<RectInstance>) {
-        self.rectangles = Arc::from(rectangles);
-        self.rectangles_gen = self.rectangles_gen.wrapping_add(1);
+    pub fn hide(&mut self) {
+        self.overlays = None;
     }
 
-    pub fn set_circles(&mut self, circles: Vec<CircleInstance>) {
-        self.circles = Arc::from(circles);
-        self.circles_gen = self.circles_gen.wrapping_add(1);
-    }
-
-    /// Layering API: the draw order is *only* defined by `draw_list`.
-    pub fn set_draw_list(&mut self, mut draw_list: Vec<DrawItem>) {
-        draw_list.sort_by_key(|d| d.layer);
-        self.draw_list = Arc::from(draw_list);
+    pub(crate) fn set_overlays(&mut self, built: OverlayBuild) {
+        self.overlays = Some(Arc::new(built));
+        self.overlay_gen = self.overlay_gen.wrapping_add(1);
     }
 
     fn bump_heatmap_gen(&mut self) -> u64 {
@@ -370,18 +351,15 @@ impl shader::Program<Message> for Scene {
         _cursor: mouse::Cursor,
         _bounds: Rectangle,
     ) -> Self::Primitive {
-        Primitive::new(
-            self.id,
-            self.rectangles.clone(),
-            self.rectangles_gen,
-            self.circles.clone(),
-            self.circles_gen,
-            self.draw_list.clone(),
-            self.camera,
-            self.params,
-            self.heatmap_upload.clone(),
-            self.uploaded_generation.clone(),
-        )
+        Primitive {
+            id: self.id,
+            camera: self.camera,
+            params: self.params,
+            overlays: self.overlays.clone(),
+            overlay_gen: self.overlay_gen,
+            heatmap_upload: self.heatmap_upload.clone(),
+            uploaded_generation: self.uploaded_generation.clone(),
+        }
     }
 
     fn mouse_interaction(
@@ -401,44 +379,10 @@ pub struct Primitive {
     camera: camera::Camera,
     params: ParamsUniform,
 
-    rectangles: Arc<[RectInstance]>,
-    rectangles_gen: u64,
-
-    circles: Arc<[CircleInstance]>,
-    circles_gen: u64,
-
-    draw_list: Arc<[DrawItem]>,
-
+    overlays: Option<Arc<OverlayBuild>>,
+    overlay_gen: u64,
     heatmap_upload: Option<(u64, HeatmapUpload)>,
     uploaded_generation: Arc<AtomicU64>,
-}
-
-impl Primitive {
-    fn new(
-        id: u64,
-        rectangles: Arc<[RectInstance]>,
-        rectangles_gen: u64,
-        circles: Arc<[CircleInstance]>,
-        circles_gen: u64,
-        draw_list: Arc<[DrawItem]>,
-        camera: camera::Camera,
-        params: ParamsUniform,
-        heatmap_upload: Option<(u64, HeatmapUpload)>,
-        uploaded_generation: Arc<AtomicU64>,
-    ) -> Self {
-        Self {
-            id,
-            rectangles,
-            rectangles_gen,
-            circles,
-            circles_gen,
-            draw_list,
-            camera,
-            params,
-            heatmap_upload,
-            uploaded_generation,
-        }
-    }
 }
 
 impl shader::Primitive for Primitive {
@@ -461,20 +405,16 @@ impl shader::Primitive for Primitive {
         pipeline.update_camera(self.id, device, queue, &cam_u);
         pipeline.update_params(self.id, device, queue, &self.params);
 
-        pipeline.update_rect_instances(
-            self.id,
-            device,
-            queue,
-            self.rectangles.as_ref(),
-            self.rectangles_gen,
-        );
-        pipeline.update_circle_instances(
-            self.id,
-            device,
-            queue,
-            self.circles.as_ref(),
-            self.circles_gen,
-        );
+        if let Some(built) = &self.overlays {
+            pipeline.update_rect_instances(self.id, device, queue, &built.rects, self.overlay_gen);
+            pipeline.update_circle_instances(
+                self.id,
+                device,
+                queue,
+                &built.circles,
+                self.overlay_gen,
+            );
+        }
 
         if let Some((generation, upload)) = &self.heatmap_upload {
             match upload {
@@ -520,13 +460,9 @@ impl shader::Primitive for Primitive {
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        pipeline.draw_ordered(
-            self.id,
-            pass,
-            self.rectangles.len() as u32,
-            self.circles.len() as u32,
-            self.draw_list.as_ref(),
-        );
+        if let Some(built) = &self.overlays {
+            pipeline.draw_ordered(self.id, pass, built);
+        }
         true
     }
 }

@@ -1,7 +1,6 @@
 use crate::widget::chart::heatmap::scene::depth_grid::HeatmapPalette;
 use crate::widget::chart::heatmap::scene::pipeline::circle::CircleInstance;
 use crate::widget::chart::heatmap::scene::pipeline::rectangle::RectInstance;
-use crate::widget::chart::heatmap::scene::pipeline::{DrawItem, DrawLayer, DrawOp};
 use crate::widget::chart::heatmap::view::ViewWindow;
 
 use data::chart::heatmap::{Config, HeatmapTrades, ProfileKind};
@@ -15,68 +14,9 @@ pub struct OverlayBuild {
     pub circles: Vec<CircleInstance>,
     pub rects: Vec<RectInstance>,
 
-    // Ranges into `rects` for typed layering.
     pub rect_depth_profile: std::ops::Range<u32>,
     pub rect_volume: std::ops::Range<u32>,
     pub rect_volume_profile: std::ops::Range<u32>,
-}
-
-impl OverlayBuild {
-    fn count(r: &std::ops::Range<u32>) -> u32 {
-        r.end.saturating_sub(r.start)
-    }
-
-    pub fn draw_list(&self) -> Vec<DrawItem> {
-        let mut out = Vec::new();
-
-        // Background
-        out.push(DrawItem::new(DrawLayer::HEATMAP, DrawOp::Heatmap));
-
-        // Behind circles
-        if Self::count(&self.rect_depth_profile) > 0 {
-            out.push(DrawItem::new(
-                DrawLayer::DEPTH_PROFILE,
-                DrawOp::Rects {
-                    start: self.rect_depth_profile.start,
-                    count: Self::count(&self.rect_depth_profile),
-                },
-            ));
-        }
-
-        // Circles
-        if !self.circles.is_empty() {
-            out.push(DrawItem::new(
-                DrawLayer::CIRCLES,
-                DrawOp::Circles {
-                    start: 0,
-                    count: self.circles.len() as u32,
-                },
-            ));
-        }
-
-        // Foreground overlays
-        if Self::count(&self.rect_volume) > 0 {
-            out.push(DrawItem::new(
-                DrawLayer::VOLUME,
-                DrawOp::Rects {
-                    start: self.rect_volume.start,
-                    count: Self::count(&self.rect_volume),
-                },
-            ));
-        }
-
-        if Self::count(&self.rect_volume_profile) > 0 {
-            out.push(DrawItem::new(
-                DrawLayer::VOLUME_PROFILE,
-                DrawOp::Rects {
-                    start: self.rect_volume_profile.start,
-                    count: Self::count(&self.rect_volume_profile),
-                },
-            ));
-        }
-
-        out
-    }
 }
 
 #[derive(Default)]
@@ -131,7 +71,6 @@ impl InstanceBuilder {
 
         let mut rects: Vec<RectInstance> = Vec::new();
 
-        let prof_start = rects.len() as u32;
         self.build_depth_profile_rects(
             w,
             latest_depth,
@@ -143,13 +82,11 @@ impl InstanceBuilder {
         );
         let prof_end = rects.len() as u32;
 
-        let vol_start = rects.len() as u32;
         if show_volume_strip {
             self.build_volume_strip_rects(w, trades, scroll_ref_bucket, palette, &mut rects);
         }
         let vol_end = rects.len() as u32;
 
-        let tp_start = rects.len() as u32;
         if let Some(kind) = profile_kind {
             self.build_volume_profile_rects(
                 w,
@@ -168,9 +105,9 @@ impl InstanceBuilder {
         OverlayBuild {
             circles,
             rects,
-            rect_depth_profile: prof_start..prof_end,
-            rect_volume: vol_start..vol_end,
-            rect_volume_profile: tp_start..tp_end,
+            rect_depth_profile: 0..prof_end,
+            rect_volume: prof_end..vol_end,
+            rect_volume_profile: vol_end..tp_end,
         }
     }
 

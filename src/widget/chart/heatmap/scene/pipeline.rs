@@ -50,37 +50,6 @@ fn validate_host_layouts() {
     debug_assert_eq!(std::mem::size_of::<ParamsUniform>(), PARAMS_UNIFORM_BYTES);
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DrawLayer(pub i16);
-
-impl DrawLayer {
-    pub const HEATMAP: Self = Self(0);
-    pub const DEPTH_PROFILE: Self = Self(10);
-    pub const CIRCLES: Self = Self(20);
-    pub const VOLUME: Self = Self(30);
-    pub const VOLUME_PROFILE: Self = Self(40);
-}
-
-#[derive(Copy, Clone, Debug)]
-pub enum DrawOp {
-    Heatmap,
-    Rects { start: u32, count: u32 },
-    Circles { start: u32, count: u32 },
-}
-
-#[derive(Copy, Clone, Debug)]
-pub struct DrawItem {
-    pub layer: DrawLayer,
-    pub op: DrawOp,
-}
-
-impl DrawItem {
-    #[inline]
-    pub fn new(layer: DrawLayer, op: DrawOp) -> Self {
-        Self { layer, op }
-    }
-}
-
 struct PerSceneGpu {
     rect_instance_buffer: wgpu::Buffer,
     rect_instance_capacity: usize,
@@ -168,8 +137,6 @@ impl Pipeline {
             bind_group_layouts: &[&camera_bind_group_layout],
             push_constant_ranges: &[],
         });
-
-        let rect_pipeline = rectangle::pipeline(device, format, &camera_bind_group_layout);
 
         // -- circle pipeline
         let circle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -270,6 +237,8 @@ impl Pipeline {
                     count: None,
                 }],
             });
+
+        let rect_pipeline = rectangle::pipeline(device, format, &camera_bind_group_layout);
 
         let heatmap_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -558,7 +527,7 @@ impl Pipeline {
         width: u32,
         height: u32,
         bid_col_u32: &[u32], // len == width*height
-        ask_col_u32: &[u32], // len == width*height
+        ask_col_u32: &[u32],
         generation: u64,
     ) {
         {
@@ -763,9 +732,7 @@ impl Pipeline {
         &self,
         id: u64,
         pass: &mut wgpu::RenderPass<'_>,
-        rect_total_instances: u32,
-        circle_total_instances: u32,
-        draw_list: &[DrawItem],
+        built: &super::OverlayBuild,
     ) {
         let Some(gpu) = self.per_scene.get(&id) else {
             return;
@@ -773,60 +740,37 @@ impl Pipeline {
 
         pass.set_bind_group(bind::CAMERA_GROUP, &gpu.uniforms.bind_group, &[]);
 
-        let rect_stride = std::mem::size_of::<RectInstance>() as u64;
-        let circle_stride = std::mem::size_of::<CircleInstance>() as u64;
-
-        for item in draw_list {
-            match item.op {
-                DrawOp::Heatmap => {
-                    pass.set_pipeline(&self.heatmap_pipeline);
-                    pass.set_bind_group(bind::HEATMAP_GROUP, &gpu.heatmap_tex_bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.heatmap_vertex_buffer.slice(..));
-                    pass.set_index_buffer(
-                        self.heatmap_index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint16,
-                    );
-                    pass.draw_indexed(0..self.heatmap_num_indices, 0, 0..1);
-                }
-                DrawOp::Rects { start, count } => {
-                    let start = start.min(rect_total_instances);
-                    let count = count.min(rect_total_instances.saturating_sub(start));
-                    if count == 0 {
-                        continue;
-                    }
-
-                    let a = (start as u64) * rect_stride;
-                    let b = a + (count as u64) * rect_stride;
-
-                    pass.set_pipeline(&self.rect_pipeline);
-                    pass.set_vertex_buffer(0, self.rect_vertex_buffer.slice(..));
-                    pass.set_vertex_buffer(1, gpu.rect_instance_buffer.slice(a..b));
-                    pass.set_index_buffer(
-                        self.rect_index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint16,
-                    );
-                    pass.draw_indexed(0..self.rect_num_indices, 0, 0..count);
-                }
-                DrawOp::Circles { start, count } => {
-                    let start = start.min(circle_total_instances);
-                    let count = count.min(circle_total_instances.saturating_sub(start));
-                    if count == 0 {
-                        continue;
-                    }
-
-                    let a = (start as u64) * circle_stride;
-                    let b = a + (count as u64) * circle_stride;
-
-                    pass.set_pipeline(&self.circle_pipeline);
-                    pass.set_vertex_buffer(0, self.circle_vertex_buffer.slice(..));
-                    pass.set_vertex_buffer(1, gpu.circle_instance_buffer.slice(a..b));
-                    pass.set_index_buffer(
-                        self.circle_index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint16,
-                    );
-                    pass.draw_indexed(0..self.circle_num_indices, 0, 0..count);
-                }
+        pass.set_pipeline(&self.heatmap_pipeline);
+        pass.set_bind_group(bind::HEATMAP_GROUP, &gpu.heatmap_tex_bind_group, &[]);
+        pass.set_vertex_buffer(0, self.heatmap_vertex_buffer.slice(..));
+        pass.set_index_buffer(
+            self.heatmap_index_buffer.slice(..),
+            wgpu::IndexFormat::Uint16,
+        );
+        pass.draw_indexed(0..self.heatmap_num_indices, 0, 0..1);
+        let draw_rects = |pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>| {
+            if range.is_empty() {
+                return;
             }
+            pass.set_pipeline(&self.rect_pipeline);
+            pass.set_vertex_buffer(0, self.rect_vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, gpu.rect_instance_buffer.slice(..));
+            pass.set_index_buffer(self.rect_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..self.rect_num_indices, 0, range);
+        };
+        draw_rects(pass, built.rect_depth_profile.clone());
+        if !built.circles.is_empty() {
+            pass.set_pipeline(&self.circle_pipeline);
+            pass.set_vertex_buffer(0, self.circle_vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, gpu.circle_instance_buffer.slice(..));
+            pass.set_index_buffer(
+                self.circle_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint16,
+            );
+
+            pass.draw_indexed(0..self.circle_num_indices, 0, 0..built.circles.len() as u32);
         }
+        draw_rects(pass, built.rect_volume.clone());
+        draw_rects(pass, built.rect_volume_profile.clone());
     }
 }
