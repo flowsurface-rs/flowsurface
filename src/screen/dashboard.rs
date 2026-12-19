@@ -3,10 +3,7 @@ pub mod pane;
 use super::DashboardError;
 use crate::layout::{ChartResourcesMessage, SharedChartResources};
 use crate::{
-    connector::{
-        fetcher::{self, FetchDemand, FetchKey},
-        stream::ResolvedStream,
-    },
+    connector::fetcher::{self, FetchDemand, FetchKey},
     screen::tickers_table::TickersTable,
     style,
     theme::ThemeState,
@@ -17,7 +14,7 @@ use data::{
     UserTimezone,
     chart::kline::{ChartSettings, indicators::manifest},
     layout::{WindowSpec, pane::ContentKind, presets},
-    stream::PersistStreamKind,
+    stream::{PersistStreamKind, ResolvedStream},
 };
 use exchange::{
     PushFrequency, StreamPairKind, TickerInfo, Timeframe,
@@ -810,7 +807,33 @@ impl Dashboard {
         }
     }
 
-    pub fn active_tickers(&self, main_window: window::Id) -> Vec<TickerInfo> {
+    pub fn market_policy(&self, main_window: window::Id) -> crate::connector::market::MarketPolicy {
+        crate::connector::market::MarketPolicy {
+            pinned_tickers: self.active_tickers(main_window),
+            historical_trade_tickers: self.historical_trade_tickers(main_window),
+            active_fetch_keys: self.active_fetch_keys(main_window),
+            depths: self.active_depths(main_window),
+            heatmaps: self.heatmap_tickers(main_window),
+        }
+    }
+
+    pub fn maintenance_demands(
+        &self,
+        store: &data::TickerStore,
+        main_window: window::Id,
+    ) -> crate::connector::market::MaintenanceDemands {
+        crate::connector::market::MaintenanceDemands {
+            trade_interests: self.trade_fetch_interests(main_window),
+            trade_gaps: self.trade_fetch_demands(
+                store,
+                main_window,
+                fetcher::is_trade_fetch_enabled(),
+            ),
+            kline_timeframes: self.all_active_kline_timeframes(main_window),
+        }
+    }
+
+    fn active_tickers(&self, main_window: window::Id) -> Vec<TickerInfo> {
         let mut tickers = Vec::new();
         for (_, _, pane_state) in self.iter_all_panes(main_window) {
             for stream in pane_state.streams.ready_iter().into_iter().flatten() {
@@ -823,7 +846,7 @@ impl Dashboard {
         tickers
     }
 
-    pub fn trade_fetch_interests(&self, main_window: window::Id) -> Vec<fetcher::TradeInterest> {
+    fn trade_fetch_interests(&self, main_window: window::Id) -> Vec<fetcher::TradeInterest> {
         fetcher::TradeInterest::merge(
             self.iter_all_panes(main_window)
                 .flat_map(|(_, _, state)| match &state.content {
@@ -836,7 +859,7 @@ impl Dashboard {
         )
     }
 
-    pub fn trade_fetch_demands(
+    fn trade_fetch_demands(
         &self,
         store: &data::TickerStore,
         main_window: window::Id,
@@ -860,7 +883,7 @@ impl Dashboard {
             .collect()
     }
 
-    pub fn active_fetch_keys(&self, main_window: window::Id) -> rustc_hash::FxHashSet<FetchKey> {
+    fn active_fetch_keys(&self, main_window: window::Id) -> rustc_hash::FxHashSet<FetchKey> {
         let mut keys = rustc_hash::FxHashSet::default();
         for (_, _, pane_state) in self.iter_all_panes(main_window) {
             pane_state.collect_active_fetch_keys(&mut keys);
@@ -868,7 +891,7 @@ impl Dashboard {
         keys
     }
 
-    pub fn all_active_kline_timeframes(
+    fn all_active_kline_timeframes(
         &self,
         main_window: window::Id,
     ) -> rustc_hash::FxHashMap<TickerInfo, rustc_hash::FxHashSet<Timeframe>> {
@@ -888,7 +911,7 @@ impl Dashboard {
         by_ticker
     }
 
-    pub fn historical_trade_tickers(
+    fn historical_trade_tickers(
         &self,
         main_window: window::Id,
     ) -> rustc_hash::FxHashSet<TickerInfo> {
@@ -906,7 +929,7 @@ impl Dashboard {
         tickers
     }
 
-    pub fn active_depths(
+    fn active_depths(
         &self,
         main_window: window::Id,
     ) -> rustc_hash::FxHashSet<data::store::DepthSubscription> {
@@ -921,7 +944,7 @@ impl Dashboard {
             .collect()
     }
 
-    pub fn heatmap_tickers(&self, main_window: window::Id) -> rustc_hash::FxHashSet<TickerInfo> {
+    fn heatmap_tickers(&self, main_window: window::Id) -> rustc_hash::FxHashSet<TickerInfo> {
         self.iter_all_panes(main_window)
             .filter(|(_, _, pane)| matches!(pane.content, pane::Content::ShaderHeatmap(_)))
             .flat_map(|(_, _, pane)| {

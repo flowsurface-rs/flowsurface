@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::RwLock;
 use uuid::Uuid;
 
-use crate::connector::client::{DataSources, ServerClient};
+use super::server::ServerClient;
 
 pub use data::TradeFetchMode;
 pub use data::chart::kline::FetchRange;
@@ -231,8 +231,9 @@ enum UnsupportedTradeFetch {
     UnsupportedExchange(Exchange),
 }
 
-#[derive(Default)]
 pub struct FetchCoordinator {
+    exchange: AdapterHandles,
+    server: Option<ServerClient>,
     entries: FxHashMap<FetchKey, Vec<RangeState>>,
     warned_unsupported_trades: FxHashSet<UnsupportedTradeFetch>,
 }
@@ -242,9 +243,17 @@ impl FetchCoordinator {
     const TRADE_SETTLE_MS: u64 = 5_000;
     const KLINE_SETTLE_MS: u64 = 5_000;
 
+    pub fn new(exchange: AdapterHandles, server: Option<ServerClient>) -> Self {
+        Self {
+            exchange,
+            server,
+            entries: FxHashMap::default(),
+            warned_unsupported_trades: FxHashSet::default(),
+        }
+    }
+
     pub fn dispatch(
         &mut self,
-        sources: &DataSources,
         store: &TickerStore,
         demands: impl IntoIterator<Item = FetchDemand>,
     ) -> Task<FetchEvent> {
@@ -255,7 +264,6 @@ impl FetchCoordinator {
             match demand.key {
                 FetchKey::Kline { ticker, timeframe } => {
                     self.dispatch_kline(
-                        sources,
                         store,
                         ticker,
                         timeframe,
@@ -267,7 +275,6 @@ impl FetchCoordinator {
                 }
                 FetchKey::OpenInterest { ticker, timeframe } => {
                     self.dispatch_oi(
-                        sources,
                         store,
                         ticker,
                         timeframe,
@@ -278,15 +285,7 @@ impl FetchCoordinator {
                     );
                 }
                 FetchKey::Trades { ticker } => {
-                    self.dispatch_trades(
-                        sources,
-                        store,
-                        ticker,
-                        demand.from,
-                        demand.to,
-                        now,
-                        &mut tasks,
-                    );
+                    self.dispatch_trades(store, ticker, demand.from, demand.to, now, &mut tasks);
                 }
             }
         }
@@ -296,7 +295,6 @@ impl FetchCoordinator {
 
     pub fn dispatch_trade_interests(
         &mut self,
-        sources: &DataSources,
         store: &TickerStore,
         interests: &[TradeInterest],
         gaps: impl IntoIterator<Item = FetchDemand>,
@@ -331,7 +329,7 @@ impl FetchCoordinator {
                     })
                 })
                 .collect();
-            self.dispatch(sources, store, clipped)
+            self.dispatch(store, clipped)
         } else {
             Task::none()
         }
@@ -564,7 +562,6 @@ impl FetchCoordinator {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_kline(
         &mut self,
-        sources: &DataSources,
         store: &TickerStore,
         ticker: TickerInfo,
         timeframe: Timeframe,
@@ -582,18 +579,12 @@ impl FetchCoordinator {
             let key = FetchKey::Kline { ticker, timeframe };
             let to_fetch = self.subtract_tracked(key, missing, now);
             if !to_fetch.is_empty() {
-                self.spawn_kline_ranges(
-                    sources.exchange.clone(),
-                    ticker,
-                    timeframe,
-                    to_fetch,
-                    tasks,
-                );
+                self.spawn_kline_ranges(self.exchange.clone(), ticker, timeframe, to_fetch, tasks);
             }
         }
 
         let tail = self.missing_live_1m_tail(store, ticker, timeframe, raw_to, now, settled);
-        self.dispatch_m1_tail(sources, ticker, tail, now, tasks);
+        self.dispatch_m1_tail(ticker, tail, now, tasks);
     }
 
     fn missing_live_1m_tail(
@@ -621,7 +612,6 @@ impl FetchCoordinator {
 
     fn dispatch_m1_tail(
         &mut self,
-        sources: &DataSources,
         ticker: TickerInfo,
         missing: Vec<(UnixMs, UnixMs)>,
         now: UnixMs,
@@ -634,7 +624,7 @@ impl FetchCoordinator {
         let key = FetchKey::Kline { ticker, timeframe };
         let ranges = self.subtract_tracked(key, missing, now);
         if !ranges.is_empty() {
-            self.spawn_kline_ranges(sources.exchange.clone(), ticker, timeframe, ranges, tasks);
+            self.spawn_kline_ranges(self.exchange.clone(), ticker, timeframe, ranges, tasks);
         }
     }
 
@@ -695,7 +685,6 @@ impl FetchCoordinator {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_oi(
         &mut self,
-        sources: &DataSources,
         store: &TickerStore,
         ticker: TickerInfo,
         timeframe: Timeframe,
@@ -723,7 +712,7 @@ impl FetchCoordinator {
 
         let id = Uuid::new_v4();
         let tracked_ranges = to_fetch.clone();
-        let handles = sources.exchange.clone();
+        let handles = self.exchange.clone();
 
         let (task, handle) = Task::sip(
             sipper(async move |mut progress| {
@@ -774,7 +763,6 @@ impl FetchCoordinator {
 
     fn dispatch_trades(
         &mut self,
-        sources: &DataSources,
         store: &TickerStore,
         ticker: TickerInfo,
         from: UnixMs,
@@ -806,18 +794,18 @@ impl FetchCoordinator {
             return;
         };
 
-        if !self.check_trade_fetch_support(ticker, sources.server.is_some()) {
+        if !self.check_trade_fetch_support(ticker, self.server.is_some()) {
             return;
         }
 
-        let server = sources.server.clone();
+        let server = self.server.clone();
         let data_path = data::data_path(Some("market_data/binance/"));
         let id = Uuid::new_v4();
         let dispatched = store.live_trade_cursor();
         let (task, handle) = Task::sip(
             fetch_trades_paged(
                 server,
-                sources.exchange.clone(),
+                self.exchange.clone(),
                 ticker,
                 span_from,
                 span_to,

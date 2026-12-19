@@ -6,87 +6,10 @@ use exchange::{TickerInfo, Trade, UnixMs};
 use arrow_array::{Array, BooleanArray, Float64Array, Int64Array, RecordBatch};
 use arrow_ipc::reader::StreamReader;
 
-use exchange::adapter::{AdapterHandles, Venue};
-use exchange::proxy::Proxy;
-
-#[derive(Clone)]
-pub struct DataSources {
-    pub api_http: reqwest::Client,
-    pub exchange: AdapterHandles,
-    pub server: Option<ServerClient>,
-}
-
-impl DataSources {
-    /// Build HTTP clients, spawn exchange adapter handles, and optionally
-    /// create a market-data server client from the persisted configuration.
-    pub fn new(network: &data::Network) -> Self {
-        let proxy = network.proxy.as_ref();
-
-        let exchange_http = http_client("exchange", proxy, |builder| builder);
-        let server_http = http_client("server", proxy, |builder| {
-            builder.danger_accept_invalid_certs(true)
-        });
-        let api_http = http_client("flowsurface api", proxy, |builder| {
-            builder
-                .user_agent(concat!(
-                    env!("CARGO_PKG_NAME"),
-                    "/",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .redirect(reqwest::redirect::Policy::none())
-        });
-
-        let server = ServerClient::from_mode(&server_http, network);
-        let exchange = AdapterHandles::spawn_venues(&exchange_http, Venue::ALL, proxy);
-
-        Self {
-            exchange,
-            server,
-            api_http,
-        }
-    }
-}
-
-/// Build a proxy-aware HTTP client with the timeouts shared by every transport.
-///
-/// `name` labels the failure logs and the panic message.
-///
-/// # Panics
-///
-/// Panics if `reqwest::Client::builder().build()` fails.
-fn http_client(
-    name: &str,
-    proxy_cfg: Option<&Proxy>,
-    configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
-) -> reqwest::Client {
-    let builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .connect_timeout(std::time::Duration::from_secs(10));
-
-    exchange::adapter::proxy::try_apply_proxy(configure(builder), proxy_cfg)
-        .build()
-        .unwrap_or_else(|e| {
-            log::error!(
-                "Fatal: failed to build {name} HTTP client - TLS backend missing, \
-                 resource exhaustion, or invalid proxy config?\n  {e}"
-            );
-            panic!("Failed to build {name} HTTP client: {e}");
-        })
-}
-
-impl std::fmt::Debug for DataSources {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DataSources")
-            .field("exchange", &"…")
-            .field("server", &self.server.as_ref().map(|_| "…"))
-            .finish()
-    }
-}
-
 /// A handle to a remote market-data HTTP server.
 ///
 /// The server is expected to expose a `GET /trades.arrow` endpoint that
-/// returns Arrow IPC streams of trade data.  Query parameters:
+/// returns Arrow IPC streams of trade data. Query parameters:
 /// `venue`, `market`, `symbol`, `from`, `limit`.
 #[derive(Debug, Clone)]
 pub struct ServerClient {
@@ -96,64 +19,35 @@ pub struct ServerClient {
 }
 
 impl ServerClient {
-    /// Create a new client targeting the given base URL
-    /// (e.g. `http://127.0.0.1:8080`).
+    /// Build a [`ServerClient`] from the persisted network configuration.
     ///
-    /// The `client` is a shared `reqwest::Client` that carries the
-    /// application-wide proxy and TLS configuration — it is **not** owned
-    /// by this struct.
-    ///
-    /// An optional bearer token is sent as
-    /// `Authorization: Bearer <token>` on every request.
-    /// Trailing slashes are stripped. Returns `None` if the URL is empty
-    /// or invalid.
-    fn new(base_url: &str, auth_token: Option<String>, client: reqwest::Client) -> Option<Self> {
-        let trimmed = base_url.trim().trim_end_matches('/');
+    /// Returns `None` when the mode is not [`data::TradeFetchMode::Server`]
+    /// or the configured URL is empty or invalid.
+    pub fn from_network(network: &data::Network) -> Option<Self> {
+        if network.trade_fetch_mode != data::TradeFetchMode::Server {
+            return None;
+        }
+
+        let trimmed = network.server_url.as_deref()?.trim().trim_end_matches('/');
 
         if trimmed.is_empty() {
             return None;
         }
 
-        let _ = trimmed
+        trimmed
             .parse::<url::Url>()
             .map_err(|e| log::warn!("Invalid server base URL '{trimmed}': {e}"))
             .ok()?;
 
+        let client = super::http_client("server", network.proxy.as_ref(), |builder| {
+            builder.danger_accept_invalid_certs(true)
+        });
+
         Some(Self {
             base_url: trimmed.to_string(),
             client,
-            auth_token,
+            auth_token: network.server_auth_token.clone(),
         })
-    }
-
-    /// Base URL of the market-data server.
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
-    /// The shared `reqwest::Client` carrying proxy & TLS settings.
-    fn http_client(&self) -> &reqwest::Client {
-        &self.client
-    }
-
-    /// Optional bearer token sent as `Authorization: Bearer <token>`.
-    fn auth_token(&self) -> Option<&str> {
-        self.auth_token.as_deref()
-    }
-
-    /// Build a [`ServerClient`] from the shared HTTP client and the current
-    /// network configuration.
-    ///
-    /// Returns `None` when the mode is not [`TradeFetchMode::Server`] or the
-    /// URL is empty/invalid.
-    fn from_mode(http_client: &reqwest::Client, network: &data::Network) -> Option<Self> {
-        match &network.trade_fetch_mode {
-            data::TradeFetchMode::Server => {
-                let url = network.server_url.as_deref()?;
-                Self::new(url, network.server_auth_token.clone(), http_client.clone())
-            }
-            _ => None,
-        }
     }
 
     /// Fetch trades from the server's **Arrow IPC** endpoint (`/trades.arrow`).
@@ -178,14 +72,14 @@ impl ServerClient {
             ticker_info.ticker.to_string().to_lowercase()
         };
 
-        let url = format!("{}/trades.arrow", self.base_url());
+        let url = format!("{}/trades.arrow", self.base_url);
 
         log::debug!(
             "Querying server (arrow): {url} | venue={venue} market={market} symbol={symbol} from={from} to={to} limit={limit}",
         );
 
         let mut request = self
-            .http_client()
+            .client
             .get(&url)
             .query(&[
                 ("venue", venue.as_str()),
@@ -196,7 +90,7 @@ impl ServerClient {
             .query(&[("to", to.saturating_sub(1).as_u64().to_string())])
             .query(&[("limit", limit.to_string())]);
 
-        if let Some(token) = self.auth_token() {
+        if let Some(token) = self.auth_token.as_deref() {
             request = request.header("Authorization", &format!("Bearer {token}"));
         }
 

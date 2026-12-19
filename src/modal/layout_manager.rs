@@ -157,6 +157,11 @@ impl LayoutManager {
         self.get_mut(id).map(|e| &mut e.dashboard)
     }
 
+    pub fn active_dashboard(&self) -> Option<&Dashboard> {
+        let active_id = self.active_layout_id()?.unique;
+        self.get(active_id).map(|e| &e.dashboard)
+    }
+
     pub fn active_dashboard_mut(&mut self) -> Option<&mut Dashboard> {
         let active_id = self.active_layout_id()?.unique;
         self.mut_dashboard(active_id)
