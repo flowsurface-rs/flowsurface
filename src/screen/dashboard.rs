@@ -823,9 +823,8 @@ impl Dashboard {
 
         for (_, _, pane) in self.iter_all_panes(main_window) {
             if let pane::Content::ShaderHeatmap(pane::HeatmapContent::Active(chart)) = &pane.content
-                && let data::chart::Basis::Time(interval) = chart.basis
             {
-                policy.retain_heatmap(chart.ticker_info, chart.depth_subscription(), interval);
+                policy.retain_heatmap(chart.ticker_info, chart.depth_subscription());
             }
         }
         policy

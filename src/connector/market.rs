@@ -22,22 +22,14 @@ pub struct MarketPolicy {
     pub historical_trade_tickers: FxHashSet<TickerInfo>,
     pub active_fetch_keys: FxHashSet<FetchKey>,
     pub depths: FxHashMap<DepthSubscription, DepthRetention>,
-    pub heatmap_trades: FxHashMap<TickerInfo, Timeframe>,
+    pub heatmap_trades: FxHashSet<TickerInfo>,
 }
 
 impl MarketPolicy {
-    pub fn retain_heatmap(
-        &mut self,
-        ticker: TickerInfo,
-        depth: Option<DepthSubscription>,
-        interval: Timeframe,
-    ) {
-        let trades = self.heatmap_trades.entry(ticker).or_insert(interval);
-        *trades = (*trades).max(interval);
-
+    pub fn retain_heatmap(&mut self, ticker: TickerInfo, depth: Option<DepthSubscription>) {
+        self.heatmap_trades.insert(ticker);
         if let Some(depth) = depth {
-            let retention = self.depths.entry(depth).or_insert(DepthRetention::Live);
-            *retention = (*retention).max(DepthRetention::Heatmap(interval));
+            self.depths.insert(depth, DepthRetention::Heatmap);
         }
     }
 }

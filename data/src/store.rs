@@ -19,7 +19,8 @@ use klines::{StoredKlines, StoredOi};
 use rustc_hash::{FxHashMap, FxHashSet};
 use trades::StoredTrades;
 
-const MAX_STORE_BYTES: usize = 256 << 20;
+const MAX_STORE_BYTES: usize = 2 << 30;
+const HEATMAP_HISTORY_MS: u64 = 4_096_000;
 
 #[derive(Debug, Default)]
 pub struct TickerStore {
@@ -92,14 +93,12 @@ impl TickerStore {
             entry.depths.evict_inactive(&mut total, limit);
         }
 
-        // The budget is soft when active heatmaps need more history.
-        let mut live: usize = self.entries.values().map(TickerEntry::live_bytes).sum();
-        self.trim_depth_history(&mut live, limit);
+        self.trim_depth_history(&mut total, limit);
         for entry in self.entries.values_mut() {
-            if live <= limit {
+            if total <= limit {
                 break;
             }
-            entry.trades.trim_live_history(&mut live, limit);
+            entry.trades.trim_live_history(&mut total, limit);
         }
     }
 }
@@ -114,10 +113,6 @@ struct TickerEntry {
 }
 
 impl TickerEntry {
-    fn live_bytes(&self) -> usize {
-        self.depths.approx_bytes() + self.trades.live_bytes()
-    }
-
     fn approx_bytes(&self) -> usize {
         self.klines.approx_bytes()
             + self.oi.approx_bytes()

@@ -33,11 +33,12 @@ impl DepthSubscription {
 
 const HORIZON_MS: u64 = 8_192_000;
 const MAX_BYTES: usize = 32 << 20;
+const MAX_HEATMAP_BYTES: usize = 1 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DepthRetention {
     Live,
-    Heatmap(Timeframe),
+    Heatmap,
 }
 
 #[derive(Debug, Default)]
@@ -47,23 +48,15 @@ struct DepthStream {
 }
 
 impl DepthStream {
-    fn interval(&self) -> Option<Timeframe> {
-        match self.retention {
-            Some(DepthRetention::Heatmap(interval)) => Some(interval),
-            _ => None,
-        }
-    }
-
     fn set_retention(&mut self, retention: Option<DepthRetention>) {
         if self.retention == retention {
             return;
         }
 
         self.retention = retention;
-        let interval = self.interval();
         if let Some(history) = &mut self.history {
             history.broken |= retention.is_none();
-            history.trim(interval);
+            history.trim(retention);
         }
     }
 }
@@ -110,6 +103,10 @@ struct Chunk {
 }
 
 impl Chunk {
+    fn stored_bytes(&self) -> usize {
+        self.bytes() + size_of::<Self>() + 16
+    }
+
     fn bytes(&self) -> usize {
         self.updates.capacity() * size_of::<DepthUpdate>()
             + self.changes.capacity() * size_of::<RunChange>()
@@ -153,6 +150,7 @@ struct StoredDepth {
     evicted: u64,
     broken: bool,
     chunks: VecDeque<Arc<Chunk>>,
+    sealed_bytes: usize,
     tail: Chunk,
 }
 
@@ -162,13 +160,7 @@ impl StoredDepth {
     }
 
     fn bytes(&self) -> usize {
-        let sealed_bytes: usize = self
-            .chunks
-            .iter()
-            .map(|c| c.bytes() + size_of::<Chunk>() + 16)
-            .sum();
-
-        sealed_bytes
+        self.sealed_bytes
             + self.tail.bytes()
             + self.chunks.capacity() * size_of::<Arc<Chunk>>()
             + (self.latest.bids.len() + self.latest.asks.len()) * (size_of::<(Price, Qty)>() + 16)
@@ -176,12 +168,21 @@ impl StoredDepth {
             + 16
     }
 
-    fn prune(&mut self) {
+    fn prune(&mut self) -> usize {
         let chunk = self.chunks.pop_front().unwrap();
         self.evicted = chunk.updates.last().unwrap().seq;
+        let bytes = chunk.stored_bytes();
+        self.sealed_bytes -= bytes;
+        bytes
     }
 
-    fn push(&mut self, depth: Arc<Depth>, time: UnixMs, seq: u64, interval: Option<Timeframe>) {
+    fn push(
+        &mut self,
+        depth: Arc<Depth>,
+        time: UnixMs,
+        seq: u64,
+        retention: Option<DepthRetention>,
+    ) {
         if !self.tail.updates.is_empty()
             && (self.tail.updates.len() >= 128
                 || self.tail.bytes() >= 512 << 10
@@ -190,6 +191,7 @@ impl StoredDepth {
         {
             self.tail.changes.shrink_to_fit();
             self.tail.updates.shrink_to_fit();
+            self.sealed_bytes += self.tail.stored_bytes();
             self.chunks
                 .push_back(Arc::new(std::mem::take(&mut self.tail)));
         }
@@ -214,19 +216,21 @@ impl StoredDepth {
         });
         self.latest = depth;
 
-        self.trim(interval);
+        self.trim(retention);
     }
 
-    fn trim(&mut self, interval: Option<Timeframe>) {
+    fn trim(&mut self, retention: Option<DepthRetention>) {
         let time = self.last().time;
-        let cutoff = interval.map_or_else(
-            || time.saturating_sub(HORIZON_MS),
-            |interval| crate::chart::heatmap::history_cutoff(time, interval),
-        );
-        while self.chunks.front().is_some_and(|c| {
-            c.updates.last().unwrap().time < cutoff
-                || (interval.is_none() && self.bytes() > MAX_BYTES)
-        }) {
+        let (horizon, limit) = match retention {
+            Some(DepthRetention::Heatmap) => (super::HEATMAP_HISTORY_MS, MAX_HEATMAP_BYTES),
+            _ => (HORIZON_MS, MAX_BYTES),
+        };
+        let cutoff = time.saturating_sub(horizon);
+        while self
+            .chunks
+            .front()
+            .is_some_and(|c| c.updates.last().unwrap().time < cutoff || self.bytes() > limit)
+        {
             self.prune();
         }
     }
@@ -535,22 +539,19 @@ impl DepthProjection {
 }
 
 impl TickerStore {
-    pub(super) fn trim_depth_history(&mut self, live: &mut usize, limit: usize) {
-        while *live > limit {
+    pub(super) fn trim_depth_history(&mut self, total: &mut usize, limit: usize) {
+        while *total > limit {
             let oldest = self
                 .entries
                 .values_mut()
                 .flat_map(|entry| entry.depths.0.values_mut())
-                .filter(|stream| stream.interval().is_none())
                 .filter_map(|stream| stream.history.as_mut())
                 .filter_map(|depth| Some((depth.chunks.front()?.updates[0].seq, depth)))
                 .min_by_key(|(seq, _)| *seq);
             let Some((_, depth)) = oldest else {
                 break;
             };
-            let before = depth.bytes();
-            depth.prune();
-            *live -= before - depth.bytes();
+            *total -= depth.prune();
         }
     }
 
@@ -566,19 +567,19 @@ impl TickerStore {
             .0
             .entry((subscription.depth_aggr, subscription.push_freq))
             .or_default();
-        let interval = stream.interval();
         let stored = stream.history.get_or_insert_with(|| StoredDepth {
             latest: depth.clone(),
             generation: seq,
             evicted: 0,
             broken: false,
             chunks: Default::default(),
+            sealed_bytes: 0,
             tail: Default::default(),
         });
         if stored.tail.updates.last().is_some_and(|u| time < u.time) {
             return None;
         }
-        stored.push(depth, time, seq, interval);
+        stored.push(depth, time, seq, stream.retention);
         Some(seq)
     }
 
