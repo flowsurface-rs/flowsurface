@@ -10,6 +10,7 @@ use crate::{
     widget::toast::Toast,
     window::{self, PixelRatio, Window},
 };
+use data::layout::dashboard::LinkGroups;
 use data::{
     UserTimezone,
     chart::kline::{ChartSettings, indicators::manifest},
@@ -50,6 +51,7 @@ pub struct Dashboard {
     pub popout: HashMap<window::Id, (pane_grid::State<pane::State>, WindowSpec)>,
     pub streams: UniqueStreams,
     pub chart_settings: ChartSettings,
+    pub link_groups: LinkGroups,
 }
 
 impl Default for Dashboard {
@@ -60,6 +62,7 @@ impl Default for Dashboard {
             streams: UniqueStreams::default(),
             popout: HashMap::new(),
             chart_settings: ChartSettings::default(),
+            link_groups: LinkGroups::default(),
         }
     }
 }
@@ -87,6 +90,7 @@ impl Dashboard {
         panes: Configuration<pane::State>,
         popout_windows: Vec<(Configuration<pane::State>, WindowSpec)>,
         chart_settings: ChartSettings,
+        link_groups: LinkGroups,
     ) -> Self {
         let panes = pane_grid::State::with_configuration(panes);
 
@@ -107,6 +111,7 @@ impl Dashboard {
             streams: UniqueStreams::default(),
             popout,
             chart_settings,
+            link_groups,
         }
     }
 

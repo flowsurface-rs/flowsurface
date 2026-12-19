@@ -505,6 +505,7 @@ impl Flowsurface {
                                 configuration(ser_dashboard.pane.clone()),
                                 popout_windows,
                                 ser_dashboard.chart_settings,
+                                ser_dashboard.link_groups,
                             );
 
                             manager.insert_layout(new_layout.clone(), dashboard);

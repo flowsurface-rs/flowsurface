@@ -198,6 +198,7 @@ impl From<&Dashboard> for data::Dashboard {
                 .map(|(pane, window_spec)| (pane.clone(), *window_spec))
                 .collect(),
             chart_settings: dashboard.chart_settings,
+            link_groups: dashboard.link_groups.clone(),
         }
     }
 }
@@ -339,6 +340,7 @@ pub fn load_saved_state() -> SavedState {
                     configuration(layout.dashboard.pane.clone()),
                     popout_windows,
                     layout.dashboard.chart_settings,
+                    layout.dashboard.link_groups.clone(),
                 );
 
                 de_layouts.push((layout.name.clone(), layout_id, dashboard));
