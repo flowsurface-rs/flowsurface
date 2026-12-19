@@ -7,9 +7,6 @@ use iced_core::mouse;
 
 const MIN_DRAG_ZOOM_WIDTH_PX: f32 = 200.0;
 const DRAG_ZOOM_SENS: f32 = 1.5;
-const PHASE_MAX: f64 = 0.999_999;
-const COL_EPS: f64 = 1e-18;
-const BUCKET_EPS: f64 = 1e-9;
 const APPROX_CHAR_WIDTH_RATIO: f32 = 0.62;
 const DRAW_MARGIN_EXTRA_PX: f32 = 6.0;
 const TARGET_LABEL_SPACING_PX: f32 = 110.0;
@@ -129,54 +126,17 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
             let vw = bounds.width;
             let vh = bounds.height;
 
-            let vh_f = vh as f64;
-            let col_f = self.time.column_px as f64;
             let aggr_time_ms = i64::try_from(self.time.interval_ms).unwrap_or(i64::MAX);
-
-            let phase = {
-                let mut phase = self.time.phase as f64;
-                if !phase.is_finite() {
-                    phase = 0.0;
-                }
-
-                phase.clamp(0.0, PHASE_MAX)
-            };
-
-            let (x_px_left_f32, x_px_right_f32) = self.time.camera.x_px_bounds(vw);
-            let x_px_left = x_px_left_f32 as f64;
-            let x_px_right = x_px_right_f32 as f64;
-
-            let inv_col = 1.0f64 / col_f.max(COL_EPS);
-
-            let latest_bucket: i64 = self.time.latest_bucket;
-            let (b_min0, b_max0) =
-                bucket_bounds(x_px_left, x_px_right, inv_col, phase, latest_bucket);
-
-            let fmt = {
-                let visible_buckets0 = (b_max0 - b_min0).max(0);
-
-                let visible_span = visible_buckets0.saturating_mul(aggr_time_ms);
-                let visible_span_ms0 = visible_span.clamp(0, i64::MAX);
-
-                pick_time_format(visible_span_ms0)
-            };
-
-            let half_label_w_px = 0.5 * approx_text_width_px(max_label_chars(fmt));
-            let draw_margin_px = half_label_w_px + DRAW_MARGIN_EXTRA_PX;
-            let margin_chart = draw_margin_px as f64;
-
-            let x_px_left_p = x_px_left - margin_chart;
-            let x_px_right_p = x_px_right + margin_chart;
-
-            let (b_min, b_max) =
-                bucket_bounds(x_px_left_p, x_px_right_p, inv_col, phase, latest_bucket);
-
+            let (first, last) = self.time.label_bounds(vw, 0.0);
+            let span = last
+                .saturating_sub(first)
+                .max(0)
+                .saturating_mul(aggr_time_ms);
+            let (fmt, chars) = time_label(span);
+            let draw_margin_px = 0.5 * approx_text_width_px(chars) + DRAW_MARGIN_EXTRA_PX;
+            let (b_min, b_max) = self.time.label_bounds(vw, draw_margin_px);
             let text_color = palette.background.base.text;
-
-            let chart_to_screen_x =
-                |chart_x: f64| -> f32 { self.time.camera.chart_to_screen_x(chart_x as f32, vw) };
-
-            let y = (0.5 * vh_f) as f32;
+            let y = vh * 0.5;
 
             let suppress_cursor_label =
                 super::paused_control_hovered(self.is_paused, self.plot_bounds, cursor);
@@ -218,7 +178,7 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
             };
 
             let every = {
-                let px_per_bucket = (col_f).max(1e-9);
+                let px_per_bucket = f64::from(self.time.column_px).max(1e-9);
                 let rough = (TARGET_LABEL_SPACING_PX as f64 / px_per_bucket)
                     .ceil()
                     .max(1.0);
@@ -231,10 +191,7 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
             }
 
             while b <= b_max {
-                let rel = b - latest_bucket;
-
-                let chart_x = ((rel as f64) - phase) * col_f;
-                let x_px = chart_to_screen_x(chart_x);
+                let x_px = self.time.label_x(b, vw);
 
                 if x_px >= -draw_margin_px && x_px <= (vw + draw_margin_px) {
                     let t_ms = b.saturating_mul(aggr_time_ms);
@@ -332,16 +289,15 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
     }
 }
 
-fn pick_time_format(visible_span_ms: i64) -> &'static str {
-    // Pick shorter/longer formats based on current visible time span.
-    if visible_span_ms <= 10_000 {
-        "%H:%M:%S%.3f" // up to ~10s: show milliseconds
-    } else if visible_span_ms <= 10 * 60_000 {
-        "%H:%M:%S" // up to ~10m: seconds
-    } else if visible_span_ms <= 24 * 3_600_000 {
-        "%H:%M" // up to ~1d: minutes
+fn time_label(span_ms: i64) -> (&'static str, usize) {
+    if span_ms <= 10_000 {
+        ("%H:%M:%S%.3f", 12)
+    } else if span_ms <= 600_000 {
+        ("%H:%M:%S", 8)
+    } else if span_ms <= 86_400_000 {
+        ("%H:%M", 5)
     } else {
-        "%m-%d %H:%M" // zoomed way out: include date
+        ("%m-%d %H:%M", 11)
     }
 }
 
@@ -352,32 +308,6 @@ struct CursorLabel {
     height: f32,
 }
 
-fn max_label_chars(fmt: &str) -> usize {
-    match fmt {
-        "%H:%M:%S%.3f" => 12,
-        "%H:%M:%S" => 8,
-        "%H:%M" => 5,
-        "%m-%d %H:%M" => 11,
-        _ => 16,
-    }
-}
-
 fn approx_text_width_px(chars: usize) -> f32 {
     chars as f32 * (AXIS_TEXT_SIZE * APPROX_CHAR_WIDTH_RATIO)
-}
-
-fn bucket_bounds(
-    x_px_left: f64,
-    x_px_right: f64,
-    inv_col: f64,
-    phase: f64,
-    latest_bucket: i64,
-) -> (i64, i64) {
-    let u_min = ((x_px_left * inv_col) + phase + BUCKET_EPS).floor() as i64;
-    let u_max = ((x_px_right * inv_col) + phase - BUCKET_EPS).ceil() as i64;
-
-    (
-        latest_bucket.saturating_add(u_min),
-        latest_bucket.saturating_add(u_max),
-    )
 }

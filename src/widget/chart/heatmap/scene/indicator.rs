@@ -147,11 +147,9 @@ impl Panel {
         .ceil()
         .clamp(1.0, rectangle::MAX_BAR_BUCKETS as f32) as u64;
 
-        let first =
-            time.time_at_x(0.0, bounds.width).as_u64() / time.interval_ms / buckets * buckets;
-        let last = time.time_at_x(bounds.width, bounds.width).as_u64() / time.interval_ms / buckets
-            * buckets;
-        let latest = time.latest_bucket.max(0) as u64;
+        let first = time.bucket_at_x(0.0, bounds.width) / buckets * buckets;
+        let last = time.bucket_at_x(bounds.width, bounds.width) / buckets * buckets;
+        let latest = time.reference_bucket.max(0) as u64;
 
         let colors =
             crate::widget::chart::heatmap::panel_colors(kind, theme).map(iced::Color::into_linear);
@@ -267,7 +265,7 @@ impl Panel {
         camera.center_px[1] *= pixels_per_unit;
         params.set_cell_px(time.column_px, pixels_per_unit);
         params.set_palette_rgba(colors[0], colors[1]);
-        params.set_origin_x((latest as i64 - first as i64) as f32 + time.phase);
+        params.set_origin_x((latest as i64 - first as i64) as f32 + time.origin);
 
         (
             Primitive {

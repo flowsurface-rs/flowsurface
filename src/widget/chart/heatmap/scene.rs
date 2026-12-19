@@ -118,10 +118,7 @@ impl Scene {
             return true;
         }
 
-        let y = self.camera.offset_px[1];
-        let [sx, _sy] = self.camera.chart_to_screen(0.0, y, vw_px, vh_px);
-
-        sx.is_finite() && (0.0..=vw_px).contains(&sx)
+        (0.0..=vw_px).contains(&self.camera.chart_to_screen_x(0.0, vw_px))
     }
 
     /// Pulls an upload from the grid and schedules it on the scene.
@@ -190,9 +187,7 @@ impl Scene {
             return false;
         }
 
-        let [x, y] = self
-            .camera
-            .screen_to_chart(anchor.x, anchor.y, size.width, size.height);
+        let [x, y] = self.camera.screen_to_chart(anchor.x, anchor.y, size);
         self.camera.offset_px[0] += x * (ratio_x - 1.0);
         self.camera.offset_px[1] += y * (ratio_y - 1.0);
         true

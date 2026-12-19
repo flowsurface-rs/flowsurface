@@ -144,7 +144,7 @@ pub struct OverlayCanvas<'a> {
     pub depth_grid: &'a GridRing,
     pub base_price: Option<Price>,
     pub step: PriceStep,
-    pub scroll_ref_bucket: i64,
+    pub time: view::TimeView<'a>,
     pub qty_scale: f32,
 
     pub geometry: Option<view::OverlayGeometry>,
@@ -325,7 +325,6 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
         };
 
         let tooltip = self.tooltip_cache.draw(renderer, bounds.size(), |frame| {
-            let cell_width = self.scene.cell.width_px();
             let cell_height = self.scene.cell.height_px();
 
             let tex_w = self.depth_grid.tex_w() as i64;
@@ -335,23 +334,20 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 return;
             }
 
-            let origin0 = self.scene.params.origin_x();
-            if !origin0.is_finite() || cell_width <= 0.0 || cell_height <= 0.0 {
+            if !self.time.origin.is_finite() {
                 return;
             }
 
             let [chart_x, chart_y] =
                 self.scene
                     .camera
-                    .screen_to_chart(local_x, local_y, bounds.width, bounds.height);
+                    .screen_to_chart(local_x, local_y, bounds.size());
 
-            let x_bin_rel_f = (chart_x / cell_width) + origin0;
-            if !x_bin_rel_f.is_finite() {
+            if !chart_x.is_finite() {
                 return;
             }
-
-            let x_bin_rel = x_bin_rel_f.round();
-            let snapped_chart_x = (x_bin_rel - origin0) * cell_width;
+            let base_bucket_abs = self.time.bucket_at_chart_x(chart_x);
+            let snapped_chart_x = self.time.chart_x(base_bucket_abs);
 
             let steps_per_y_bin = self.scene.params.steps_per_y_bin();
             let base_rel_y_bin = {
@@ -366,10 +362,10 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 .scene
                 .camera
                 .chart_to_screen_x(snapped_chart_x, bounds.width);
-            let snap_px_y =
-                self.scene
-                    .camera
-                    .chart_to_screen_y(snapped_chart_y, bounds.width, bounds.height);
+            let snap_px_y = self
+                .scene
+                .camera
+                .chart_to_screen_y(snapped_chart_y, bounds.height);
 
             let x = (snap_px_x.round() + 0.5).clamp(0.0, bounds.width);
             let y = (snap_px_y.round() + 0.5).clamp(0.0, bounds.height);
@@ -378,10 +374,6 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 self.draw_full_crosshair(frame, theme, bounds, x, y);
                 return;
             }
-
-            let base_bucket_abs = self
-                .scroll_ref_bucket
-                .saturating_add(x_bin_rel_f.round() as i64);
 
             let y_start_bin = self.scene.params.heatmap_start_bin();
 
@@ -400,8 +392,6 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
             if let Some(neighborhood_rect) = self.tooltip_neighborhood_rect_px(
                 bounds,
-                origin0,
-                cell_width,
                 cell_height,
                 steps_per_y_bin,
                 base_rel_y_bin,
@@ -735,8 +725,6 @@ impl<'a> OverlayCanvas<'a> {
     fn tooltip_neighborhood_rect_px(
         &self,
         bounds: Rectangle,
-        origin0: f32,
-        cell_width: f32,
         cell_height: f32,
         steps_per_y_bin: i64,
         base_rel_y_bin: i64,
@@ -750,9 +738,8 @@ impl<'a> OverlayCanvas<'a> {
         let left_bucket = base_bucket_abs.saturating_add(min_col);
         let right_bucket_excl = base_bucket_abs.saturating_add(max_col.saturating_add(1));
 
-        let left_chart_x = (((left_bucket - self.scroll_ref_bucket) as f32) - origin0) * cell_width;
-        let right_chart_x =
-            (((right_bucket_excl - self.scroll_ref_bucket) as f32) - origin0) * cell_width;
+        let left_chart_x = self.time.chart_x(left_bucket);
+        let right_chart_x = self.time.chart_x(right_bucket_excl);
 
         let min_rel_y_bin = base_rel_y_bin.saturating_add(min_row);
         let max_rel_y_bin = base_rel_y_bin.saturating_add(max_row);
@@ -761,18 +748,14 @@ impl<'a> OverlayCanvas<'a> {
         let top_chart_y = -((max_rel_y_bin as f32 + 1.0) * y_bin_h_px);
         let bottom_chart_y = -((min_rel_y_bin as f32) * y_bin_h_px);
 
-        let [x0_px, y0_px] = self.scene.camera.chart_to_screen(
-            left_chart_x,
-            top_chart_y,
-            bounds.width,
-            bounds.height,
-        );
-        let [x1_px, y1_px] = self.scene.camera.chart_to_screen(
-            right_chart_x,
-            bottom_chart_y,
-            bounds.width,
-            bounds.height,
-        );
+        let [x0_px, y0_px] =
+            self.scene
+                .camera
+                .chart_to_screen(left_chart_x, top_chart_y, bounds.size());
+        let [x1_px, y1_px] =
+            self.scene
+                .camera
+                .chart_to_screen(right_chart_x, bottom_chart_y, bounds.size());
 
         if !x0_px.is_finite() || !y0_px.is_finite() || !x1_px.is_finite() || !y1_px.is_finite() {
             return None;

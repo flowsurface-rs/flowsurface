@@ -247,15 +247,15 @@ impl HeatmapShader {
                 self.finish_navigation(ZoomAxis::Vertical);
             }
             Message::AxisXDoubleClicked => {
-                if let Some(size) = self.viewport_size_px() {
-                    self.scene.camera.reset_to_live_edge(size.width, false);
+                if self.viewport.is_some() {
+                    self.scene.camera.reset_to_live_edge(false);
                     self.scene.cell.set_default_width();
                     self.finish_navigation(ZoomAxis::Horizontal);
                 }
             }
             Message::PauseBtnClicked => {
-                if let Some(size) = self.viewport_size_px() {
-                    self.scene.camera.reset_to_live_edge(size.width, true);
+                if self.viewport.is_some() {
+                    self.scene.camera.reset_to_live_edge(true);
                     self.finish_navigation(ZoomAxis::Both);
                 }
             }
@@ -317,7 +317,12 @@ impl HeatmapShader {
             depth_grid: &self.depth_grid,
             base_price: render_base_price,
             step: self.step,
-            scroll_ref_bucket,
+            // Tooltip sampling uses the same relative bucket origin as the depth texture.
+            time: view::TimeView {
+                reference_bucket: scroll_ref_bucket,
+                origin: self.scene.params.origin_x(),
+                ..time
+            },
             qty_scale: self.qty_scale,
             tooltip_cache: &self.canvas_caches.overlay,
             scale_labels_cache: &self.canvas_caches.scale_labels,
@@ -379,10 +384,10 @@ impl HeatmapShader {
         let interval_ms = self.trades.interval.to_milliseconds();
         view::TimeView {
             camera: &self.scene.camera,
-            latest_bucket: (self.anchor.render_latest_time() / interval_ms) as i64,
+            reference_bucket: (self.anchor.render_latest_time() / interval_ms) as i64,
             interval_ms,
             column_px: self.scene.cell.width_px(),
-            phase: self.anchor.x_phase_bucket(),
+            origin: self.anchor.x_phase_bucket(),
         }
     }
 

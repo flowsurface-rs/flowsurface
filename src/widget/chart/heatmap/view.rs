@@ -10,27 +10,61 @@ use exchange::{UnixMs, depth::Depth, unit::Qty};
 #[derive(Clone, Copy)]
 pub struct TimeView<'a> {
     pub camera: &'a Camera,
-    pub latest_bucket: i64,
+    pub reference_bucket: i64,
     pub interval_ms: u64,
     pub column_px: f32,
-    pub phase: f32,
+    pub origin: f32,
 }
 
 impl TimeView<'_> {
     pub fn screen_x(self, time: UnixMs, width: f32) -> f32 {
         let bucket = (time.as_u64() / self.interval_ms.max(1)) as i64;
-        self.camera.chart_to_screen_x(
-            ((bucket - self.latest_bucket) as f32 - self.phase) * self.column_px,
-            width,
-        )
+        self.camera.chart_to_screen_x(self.chart_x(bucket), width)
+    }
+
+    pub fn chart_x(self, bucket: i64) -> f32 {
+        ((bucket - self.reference_bucket) as f32 - self.origin) * self.column_px
+    }
+
+    pub fn bucket_at_chart_x(self, x: f32) -> i64 {
+        let relative = (x / self.column_px.max(f32::EPSILON) + self.origin).round();
+        self.reference_bucket.saturating_add(relative as i64)
+    }
+
+    pub fn bucket_at_x(self, x: f32, width: f32) -> u64 {
+        self.bucket_at_chart_x(self.camera.screen_to_chart_x(x, width))
+            .max(0) as u64
     }
 
     pub fn time_at_x(self, x: f32, width: f32) -> UnixMs {
-        let chart = self.camera.screen_to_chart_x(x, width);
-        let relative = (chart / self.column_px.max(f32::EPSILON) + self.phase).round() as i64;
-        UnixMs::new(
-            (self.latest_bucket.saturating_add(relative).max(0) as u64)
-                .saturating_mul(self.interval_ms),
+        UnixMs::new(self.bucket_at_x(x, width).saturating_mul(self.interval_ms))
+    }
+
+    fn label_phase(self) -> f64 {
+        if self.origin.is_finite() {
+            f64::from(self.origin).clamp(0.0, 0.999_999)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn label_x(self, bucket: i64, width: f32) -> f32 {
+        let x = ((bucket - self.reference_bucket) as f64 - self.label_phase())
+            * f64::from(self.column_px);
+        self.camera.chart_to_screen_x(x as f32, width)
+    }
+
+    pub fn label_bounds(self, width: f32, margin: f32) -> (i64, i64) {
+        const EPS: f64 = 1e-9;
+        let (left, right) = self.camera.x_px_bounds(width);
+        let inv = 1.0 / f64::from(self.column_px).max(1e-18);
+        let start = (f64::from(left) - f64::from(margin)) * inv + self.label_phase();
+        let end = (f64::from(right) + f64::from(margin)) * inv + self.label_phase();
+        (
+            self.reference_bucket
+                .saturating_add((start + EPS).floor() as i64),
+            self.reference_bucket
+                .saturating_add((end - EPS).ceil() as i64),
         )
     }
 }

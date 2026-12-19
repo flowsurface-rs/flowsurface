@@ -63,13 +63,11 @@ impl AxisYLabelCanvas<'_> {
     }
 
     fn chart_to_px_y(&self, y_px: f32, bounds: Rectangle) -> f32 {
-        self.camera
-            .chart_to_screen_y(y_px, bounds.width, bounds.height)
+        self.camera.chart_to_screen_y(y_px, bounds.height)
     }
 
     fn px_to_chart_y(&self, y_px: f32, bounds: Rectangle) -> f32 {
-        self.camera
-            .screen_to_chart_y(y_px, bounds.width, bounds.height)
+        self.camera.screen_to_chart_y(y_px, bounds.height)
     }
 
     pub fn width(base_price: Option<Price>, label_precision: MinTicksize) -> Option<iced::Length> {
