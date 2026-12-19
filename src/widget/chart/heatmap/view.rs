@@ -191,11 +191,11 @@ impl Anchor {
 #[derive(Default, Debug, Clone, Copy)]
 pub enum RebuildPolicy {
     /// Full rebuild should run immediately
-    Immediate { force_rebuild_from_historical: bool },
+    Immediate { from_history: bool },
     /// Full rebuild should run once interaction settles
     Debounced {
         last_input: Instant,
-        force_rebuild_from_historical: bool,
+        from_history: bool,
     },
     /// No pending rebuild requested.
     #[default]
@@ -203,85 +203,51 @@ pub enum RebuildPolicy {
 }
 
 impl RebuildPolicy {
-    #[inline]
     pub fn immediate() -> Self {
-        RebuildPolicy::Immediate {
-            force_rebuild_from_historical: false,
-        }
+        Self::Idle.promote_to_immediate()
     }
 
-    /// Promote current policy to Immediate while preserving any pending "force from historical".
-    #[inline]
-    pub fn promote_to_immediate(self) -> Self {
+    fn requires_history(self) -> bool {
         match self {
-            RebuildPolicy::Idle => RebuildPolicy::immediate(),
-            RebuildPolicy::Immediate {
-                force_rebuild_from_historical,
-            } => RebuildPolicy::Immediate {
-                force_rebuild_from_historical,
-            },
-            RebuildPolicy::Debounced {
-                force_rebuild_from_historical,
-                ..
-            } => RebuildPolicy::Immediate {
-                force_rebuild_from_historical,
-            },
+            Self::Idle => false,
+            Self::Immediate { from_history } | Self::Debounced { from_history, .. } => from_history,
         }
     }
 
-    /// Request that the next full rebuild is done by rebuilding from historical (one-shot).
-    /// If currently Idle, this also schedules an Immediate rebuild.
-    #[inline]
+    pub fn promote_to_immediate(self) -> Self {
+        Self::Immediate {
+            from_history: self.requires_history(),
+        }
+    }
+
     pub fn request_rebuild_from_historical(self) -> Self {
         match self {
-            RebuildPolicy::Idle => RebuildPolicy::Immediate {
-                force_rebuild_from_historical: true,
-            },
-            RebuildPolicy::Immediate { .. } => RebuildPolicy::Immediate {
-                force_rebuild_from_historical: true,
-            },
-            RebuildPolicy::Debounced { last_input, .. } => RebuildPolicy::Debounced {
+            Self::Debounced { last_input, .. } => Self::Debounced {
                 last_input,
-                force_rebuild_from_historical: true,
+                from_history: true,
             },
+            _ => Self::Immediate { from_history: true },
         }
     }
 
-    /// Consume the one-shot directive (used by `rebuild_all()`).
-    #[inline]
     pub fn take_force_rebuild_from_historical(&mut self) -> bool {
         match self {
-            RebuildPolicy::Immediate {
-                force_rebuild_from_historical,
-            } => std::mem::replace(force_rebuild_from_historical, false),
-            RebuildPolicy::Debounced {
-                force_rebuild_from_historical,
-                ..
-            } => std::mem::replace(force_rebuild_from_historical, false),
-            RebuildPolicy::Idle => false,
+            Self::Idle => false,
+            Self::Immediate { from_history } | Self::Debounced { from_history, .. } => {
+                std::mem::take(from_history)
+            }
         }
     }
 
     pub fn mark_input(self, now: Instant) -> Self {
-        match self {
-            RebuildPolicy::Immediate {
-                force_rebuild_from_historical,
-            } => RebuildPolicy::Debounced {
-                last_input: now,
-                force_rebuild_from_historical,
-            },
-            RebuildPolicy::Debounced {
-                force_rebuild_from_historical,
-                ..
-            } => RebuildPolicy::Debounced {
-                last_input: now,
-                force_rebuild_from_historical,
-            },
-            RebuildPolicy::Idle => RebuildPolicy::Debounced {
-                last_input: now,
-                force_rebuild_from_historical: false,
-            },
+        Self::Debounced {
+            last_input: now,
+            from_history: self.requires_history(),
         }
+    }
+
+    pub fn is_interacting(self) -> bool {
+        matches!(self, Self::Debounced { .. })
     }
 
     #[inline]

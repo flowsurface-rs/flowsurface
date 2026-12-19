@@ -196,6 +196,10 @@ impl HeatmapShader {
         if !self.scene.zoom_at(axis, factor, anchor, size) {
             return;
         }
+        self.finish_navigation(axis);
+    }
+
+    fn finish_navigation(&mut self, axis: ZoomAxis) {
         match axis {
             ZoomAxis::Horizontal => self.canvas_invalidation.mark_axis_x_motion(),
             ZoomAxis::Vertical => self.canvas_invalidation.mark_axis_y_motion(),
@@ -203,9 +207,6 @@ impl HeatmapShader {
         }
         let resumed = axis != ZoomAxis::Vertical && self.try_resume_if_x0_visible();
         self.try_rebuild_instances();
-        if axis != ZoomAxis::Horizontal {
-            self.force_rebuild_if_ybin_changed();
-        }
         if !resumed {
             self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
         }
@@ -230,13 +231,7 @@ impl HeatmapShader {
             Message::PanDeltaPx(delta_px) => {
                 self.scene.camera.offset_px[0] -= delta_px.x;
                 self.scene.camera.offset_px[1] -= delta_px.y;
-                self.canvas_invalidation.mark_axes_motion();
-
-                let resumed = self.try_resume_if_x0_visible();
-                self.try_rebuild_instances();
-                if !resumed {
-                    self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                }
+                self.finish_navigation(ZoomAxis::Both);
             }
             Message::ZoomAt { factor, cursor } => self.zoom_at(ZoomAxis::Both, factor, cursor),
             Message::ScrolledAxisY { factor, cursor_y } => {
@@ -249,38 +244,19 @@ impl HeatmapShader {
             ),
             Message::AxisYDoubleClicked => {
                 self.scene.camera.offset_px[1] = 0.0;
-                self.canvas_invalidation.mark_axis_y_motion();
-
-                self.try_rebuild_instances();
-                self.force_rebuild_if_ybin_changed();
-
-                self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
+                self.finish_navigation(ZoomAxis::Vertical);
             }
             Message::AxisXDoubleClicked => {
                 if let Some(size) = self.viewport_size_px() {
                     self.scene.camera.reset_to_live_edge(size.width, false);
                     self.scene.set_default_column_width();
-                    self.canvas_invalidation.mark_axis_x_motion();
-
-                    let resumed = self.try_resume_if_x0_visible();
-                    self.try_rebuild_instances();
-                    if !resumed {
-                        self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                    }
+                    self.finish_navigation(ZoomAxis::Horizontal);
                 }
             }
             Message::PauseBtnClicked => {
                 if let Some(size) = self.viewport_size_px() {
                     self.scene.camera.reset_to_live_edge(size.width, true);
-                    self.canvas_invalidation.mark_axes_motion();
-
-                    let resumed = self.try_resume_if_x0_visible();
-
-                    self.try_rebuild_instances();
-
-                    if !resumed {
-                        self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                    }
+                    self.finish_navigation(ZoomAxis::Both);
                 }
             }
             Message::CursorMoved(pos) => {
@@ -701,7 +677,7 @@ impl HeatmapShader {
         let prev_effective_base = self.anchor.effective_base_price(self.base_price);
 
         let paused = self.anchor.is_paused();
-        let is_interacting = matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. });
+        let is_interacting = self.rebuild_policy.is_interacting();
 
         let aggr_interval = self.trades.interval;
         let aggr_time = aggr_interval.to_milliseconds();
@@ -1035,7 +1011,7 @@ impl HeatmapShader {
 
         // If we are interacting (debounced), keep overlays on the *same* y-binning
         let mut effective_window = *w;
-        if matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. }) {
+        if self.rebuild_policy.is_interacting() {
             let heatmap_steps_per_y_bin: i64 = self.scene.params.steps_per_y_bin();
 
             if effective_window.steps_per_y_bin != heatmap_steps_per_y_bin {
@@ -1142,25 +1118,6 @@ impl HeatmapShader {
         self.rebuild_instances(&w);
     }
 
-    /// If the y-binning (steps_per_y_bin) would change, we must rebuild the heatmap texture.
-    fn force_rebuild_if_ybin_changed(&mut self) {
-        if matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. }) {
-            return;
-        }
-
-        let Some(viewport_size) = self.viewport_size_px() else {
-            return;
-        };
-        let Some(w) = self.compute_view_window(viewport_size) else {
-            return;
-        };
-
-        let cur_steps_per_y_bin: i64 = self.scene.params.steps_per_y_bin();
-        if w.steps_per_y_bin != cur_steps_per_y_bin {
-            self.rebuild_policy = self.rebuild_policy.promote_to_immediate();
-        }
-    }
-
     fn viewport_size_px(&self) -> Option<iced::Size<f32>> {
         self.viewport.map(|r| r.size())
     }
@@ -1227,7 +1184,7 @@ impl HeatmapShader {
         {
             self.rebuild_all(*w, history, recenter_target);
             self.rebuild_policy = view::RebuildPolicy::Idle;
-        } else if matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. })
+        } else if self.rebuild_policy.is_interacting()
             && self.last_overlay_frame != Some((self.data_gen, *w))
         {
             // Input and trade updates build immediately. Frames only need to catch up
@@ -1248,7 +1205,7 @@ impl HeatmapShader {
         history: DepthHistoryView<'_>,
     ) {
         let latest_incl = w.latest_vis.saturating_add(w.aggr_time);
-        let is_interacting = matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. });
+        let is_interacting = self.rebuild_policy.is_interacting();
 
         let norm_gen = if is_interacting || self.anchor.is_paused() {
             self.data_gen
