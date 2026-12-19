@@ -1,5 +1,6 @@
 use super::{
     camera::CameraUniform,
+    pipeline::InstanceBuffer,
     pipeline::rectangle::{self, RECT_INDICES, RECT_VERTICES, RectInstance, RectXLayout},
     uniform::{GpuUniforms, ParamsUniform},
 };
@@ -294,9 +295,7 @@ pub struct Primitive {
 
 struct PanelGpu {
     lifetime: Weak<()>,
-    instances: wgpu::Buffer,
-    capacity: usize,
-    generation: Option<u64>,
+    instances: InstanceBuffer<RectInstance>,
     uniforms: GpuUniforms,
 }
 
@@ -354,12 +353,9 @@ impl shader::Primitive for Primitive {
         let gpu = pipeline.panels.entry(self.id).or_insert_with(|| {
             let uniforms = GpuUniforms::new(device, &pipeline.layout, camera, self.params);
 
-            let capacity = self.instances.len().max(1).next_power_of_two();
             PanelGpu {
                 lifetime: Arc::downgrade(&self.lifetime),
-                instances: instance_buffer(device, capacity),
-                capacity,
-                generation: None,
+                instances: InstanceBuffer::new(device, self.instances.len()),
                 uniforms,
             }
         });
@@ -367,18 +363,8 @@ impl shader::Primitive for Primitive {
         gpu.uniforms.update_camera(queue, &camera);
         gpu.uniforms.update_params(queue, &self.params);
 
-        if gpu.generation != Some(self.generation) {
-            if self.instances.len() > gpu.capacity {
-                gpu.capacity = self.instances.len().next_power_of_two();
-                gpu.instances = instance_buffer(device, gpu.capacity);
-            }
-
-            if !self.instances.is_empty() {
-                queue.write_buffer(&gpu.instances, 0, bytemuck::cast_slice(&self.instances));
-            }
-
-            gpu.generation = Some(self.generation);
-        }
+        gpu.instances
+            .upload(device, queue, &self.instances, self.generation);
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -391,7 +377,7 @@ impl shader::Primitive for Primitive {
         pass.set_pipeline(&pipeline.pipeline);
         pass.set_bind_group(0, &gpu.uniforms.bind_group, &[]);
         pass.set_vertex_buffer(0, pipeline.vertices.slice(..));
-        pass.set_vertex_buffer(1, gpu.instances.slice(..));
+        pass.set_vertex_buffer(1, gpu.instances.buffer.slice(..));
         pass.set_index_buffer(pipeline.indices.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(
             0..RECT_INDICES.len() as u32,
@@ -400,13 +386,4 @@ impl shader::Primitive for Primitive {
         );
         true
     }
-}
-
-fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("indicator bars"),
-        size: (capacity * std::mem::size_of::<RectInstance>()) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
 }

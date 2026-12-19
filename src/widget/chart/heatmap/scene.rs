@@ -406,14 +406,7 @@ impl shader::Primitive for Primitive {
         pipeline.update_params(self.id, device, queue, &self.params);
 
         if let Some(built) = &self.overlays {
-            pipeline.update_rect_instances(self.id, device, queue, &built.rects, self.overlay_gen);
-            pipeline.update_circle_instances(
-                self.id,
-                device,
-                queue,
-                &built.circles,
-                self.overlay_gen,
-            );
+            pipeline.upload_overlays(self.id, device, queue, built, self.overlay_gen);
         }
 
         if let Some((generation, upload)) = &self.heatmap_upload {

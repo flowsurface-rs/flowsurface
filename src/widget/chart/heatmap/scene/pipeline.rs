@@ -50,15 +50,52 @@ fn validate_host_layouts() {
     debug_assert_eq!(std::mem::size_of::<ParamsUniform>(), PARAMS_UNIFORM_BYTES);
 }
 
+pub(super) struct InstanceBuffer<T> {
+    pub(super) buffer: wgpu::Buffer,
+    generation: Option<u64>,
+    marker: std::marker::PhantomData<T>,
+}
+
+impl<T: bytemuck::Pod> InstanceBuffer<T> {
+    pub(super) fn new(device: &wgpu::Device, count: usize) -> Self {
+        let capacity = count.max(1).next_power_of_two();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(std::any::type_name::<T>()),
+            size: (capacity * std::mem::size_of::<T>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            generation: None,
+            marker: std::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[T],
+        generation: u64,
+    ) {
+        if self.generation == Some(generation) {
+            return;
+        }
+        let bytes = bytemuck::cast_slice(instances);
+        if bytes.len() as u64 > self.buffer.size() {
+            *self = Self::new(device, instances.len());
+        }
+        if !bytes.is_empty() {
+            queue.write_buffer(&self.buffer, 0, bytes);
+        }
+        self.generation = Some(generation);
+    }
+}
+
 struct PerSceneGpu {
-    rect_instance_buffer: wgpu::Buffer,
-    rect_instance_capacity: usize,
-    rect_uploaded_gen: u64,
-
-    circle_instance_buffer: wgpu::Buffer,
-    circle_instance_capacity: usize,
-    circle_uploaded_gen: u64,
-
+    rectangles: InstanceBuffer<RectInstance>,
+    circles: InstanceBuffer<CircleInstance>,
     uniforms: GpuUniforms,
 
     heatmap_tex: wgpu::Texture,
@@ -315,22 +352,6 @@ impl Pipeline {
 
     fn ensure_scene(&mut self, id: u64, device: &wgpu::Device) -> &mut PerSceneGpu {
         self.per_scene.entry(id).or_insert_with(|| {
-            let rect_instance_capacity: usize = 4096;
-            let rect_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rect instance buffer"),
-                size: (rect_instance_capacity * std::mem::size_of::<RectInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-
-            let circle_instance_capacity: usize = 4096;
-            let circle_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("circle instance buffer"),
-                size: (circle_instance_capacity * std::mem::size_of::<CircleInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-
             let uniforms = GpuUniforms::new(
                 device,
                 &self.camera_bind_group_layout,
@@ -369,14 +390,8 @@ impl Pipeline {
             });
 
             PerSceneGpu {
-                rect_instance_buffer,
-                rect_instance_capacity,
-                rect_uploaded_gen: 0,
-
-                circle_instance_buffer,
-                circle_instance_capacity,
-                circle_uploaded_gen: 0,
-
+                rectangles: InstanceBuffer::new(device, 4096),
+                circles: InstanceBuffer::new(device, 4096),
                 uniforms,
 
                 heatmap_tex,
@@ -403,78 +418,19 @@ impl Pipeline {
         }
     }
 
-    pub fn update_rect_instances(
+    pub(super) fn upload_overlays(
         &mut self,
         id: u64,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        instances: &[RectInstance],
+        built: &super::OverlayBuild,
         generation: u64,
     ) {
         let gpu = self.ensure_scene(id, device);
-
-        if generation == gpu.rect_uploaded_gen {
-            return;
-        }
-
-        if instances.is_empty() {
-            gpu.rect_uploaded_gen = generation;
-            return;
-        }
-
-        if instances.len() > gpu.rect_instance_capacity {
-            gpu.rect_instance_capacity = instances.len().next_power_of_two();
-            gpu.rect_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rect instance buffer (resized)"),
-                size: (gpu.rect_instance_capacity * std::mem::size_of::<RectInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-
-        queue.write_buffer(
-            &gpu.rect_instance_buffer,
-            0,
-            bytemuck::cast_slice(instances),
-        );
-        gpu.rect_uploaded_gen = generation;
-    }
-
-    pub fn update_circle_instances(
-        &mut self,
-        id: u64,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        instances: &[CircleInstance],
-        generation: u64,
-    ) {
-        let gpu = self.ensure_scene(id, device);
-
-        if generation == gpu.circle_uploaded_gen {
-            return;
-        }
-
-        if instances.is_empty() {
-            gpu.circle_uploaded_gen = generation;
-            return;
-        }
-
-        if instances.len() > gpu.circle_instance_capacity {
-            gpu.circle_instance_capacity = instances.len().next_power_of_two();
-            gpu.circle_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("circle instance buffer (resized)"),
-                size: (gpu.circle_instance_capacity * std::mem::size_of::<CircleInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-
-        queue.write_buffer(
-            &gpu.circle_instance_buffer,
-            0,
-            bytemuck::cast_slice(instances),
-        );
-        gpu.circle_uploaded_gen = generation;
+        gpu.rectangles
+            .upload(device, queue, &built.rects, generation);
+        gpu.circles
+            .upload(device, queue, &built.circles, generation);
     }
 
     pub fn update_heatmap_columns_u32(
@@ -754,7 +710,7 @@ impl Pipeline {
             }
             pass.set_pipeline(&self.rect_pipeline);
             pass.set_vertex_buffer(0, self.rect_vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, gpu.rect_instance_buffer.slice(..));
+            pass.set_vertex_buffer(1, gpu.rectangles.buffer.slice(..));
             pass.set_index_buffer(self.rect_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..self.rect_num_indices, 0, range);
         };
@@ -762,7 +718,7 @@ impl Pipeline {
         if !built.circles.is_empty() {
             pass.set_pipeline(&self.circle_pipeline);
             pass.set_vertex_buffer(0, self.circle_vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, gpu.circle_instance_buffer.slice(..));
+            pass.set_vertex_buffer(1, gpu.circles.buffer.slice(..));
             pass.set_index_buffer(
                 self.circle_index_buffer.slice(..),
                 wgpu::IndexFormat::Uint16,
