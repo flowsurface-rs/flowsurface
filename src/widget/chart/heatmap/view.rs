@@ -69,6 +69,77 @@ impl TimeView<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PriceView<'a> {
+    pub camera: &'a Camera,
+    pub base: Price,
+    pub step: PriceStep,
+    pub row_h: f32,
+}
+
+impl PriceView<'_> {
+    pub fn center_price(self) -> Option<Price> {
+        let y = self.camera.offset_px[1];
+        if !y.is_finite() {
+            return Some(self.base);
+        }
+        self.base
+            .checked_add_steps((-y / self.row_h).round() as i64, self.step)
+    }
+
+    fn step_at_y(self, y: f32, height: f32) -> f32 {
+        -self.camera.screen_to_chart_y(y, height) / self.row_h - 0.5
+    }
+
+    pub fn cursor_step(self, y: f32, height: f32) -> i64 {
+        self.step_at_y(y, height).round() as i64
+    }
+
+    pub fn price_at_y(self, y: f32, height: f32) -> Option<Price> {
+        self.base
+            .checked_add_steps(self.cursor_step(y, height), self.step)
+    }
+
+    pub fn screen_y(self, offset: i64, height: f32) -> f32 {
+        self.camera
+            .chart_to_screen_y(-((offset as f32 + 0.5) * self.row_h), height)
+    }
+
+    pub fn linked_row(self, price: Price, height: f32) -> Option<(i64, f32)> {
+        let offset = price.saturating_sub(self.base).round_to_step(self.step);
+        let step = offset.units.checked_div(self.step.units)?;
+        let y = self.screen_y(step, height);
+        (0.0..=height).contains(&y).then_some((step, y))
+    }
+
+    pub fn label_price(self, offset: i64) -> Price {
+        self.base
+            .checked_add_steps(
+                offset,
+                PriceStep {
+                    units: self.step.units.max(1),
+                },
+            )
+            .unwrap_or_else(|| Price::from_units(if offset < 0 { i64::MIN } else { i64::MAX }))
+    }
+
+    pub fn label_bounds(self, height: f32) -> (Price, Price) {
+        (
+            self.label_price(self.step_at_y(height, height).floor() as i64),
+            self.label_price(self.step_at_y(0.0, height).ceil() as i64),
+        )
+    }
+
+    fn price_bounds(self, top: f32, bottom: f32) -> Option<(Price, Price)> {
+        Some((
+            self.base
+                .checked_add_steps((-bottom / self.row_h).floor() as i64, self.step)?,
+            self.base
+                .checked_add_steps((-top / self.row_h).ceil() as i64, self.step)?,
+        ))
+    }
+}
+
 use iced::time::{Duration, Instant};
 
 /// Throttle depth denom recompute while interacting (keeps zoom smooth)
@@ -515,11 +586,13 @@ impl ViewWindow {
 
         let row_h = input.cell.height_px();
 
-        let min_steps = (-(y_max) / row_h).floor() as i64;
-        let max_steps = (-(y_min) / row_h).ceil() as i64;
-
-        let lowest = input.base_price.checked_add_steps(min_steps, input.step)?;
-        let highest = input.base_price.checked_add_steps(max_steps, input.step)?;
+        let prices = PriceView {
+            camera,
+            base: input.base_price,
+            step: input.step,
+            row_h,
+        };
+        let (lowest, highest) = prices.price_bounds(y_min, y_max)?;
 
         // y-downsampling
         let px_per_step = row_h;

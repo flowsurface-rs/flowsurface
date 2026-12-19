@@ -7,7 +7,6 @@ use crate::widget::chart::heatmap::view;
 
 use data::util::abbr_large_numbers;
 use exchange::unit::Qty;
-use exchange::unit::{Price, PriceStep};
 
 use iced::widget::canvas::Path;
 use iced::{Alignment, Point, Rectangle, Renderer, Theme, mouse, widget::canvas};
@@ -142,8 +141,6 @@ pub struct OverlayCanvas<'a> {
 
     pub scene: &'a Scene,
     pub depth_grid: &'a GridRing,
-    pub base_price: Option<Price>,
-    pub step: PriceStep,
     pub time: view::TimeView<'a>,
     pub qty_scale: f32,
 

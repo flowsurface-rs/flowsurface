@@ -173,14 +173,6 @@ impl CanvasInvalidation {
     }
 }
 
-fn step_center_pos_from_chart_y(chart_y: f32, row_h: f32) -> f32 {
-    (-(chart_y) / row_h) - 0.5
-}
-
-fn chart_y_for_step_center(step: i64, row_h: f32) -> f32 {
-    -((step as f32 + 0.5) * row_h)
-}
-
 fn step_floor_from_chart_y(chart_y: f32, row_h: f32) -> i64 {
     ((-(chart_y)) / row_h).floor() as i64
 }

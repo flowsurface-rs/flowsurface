@@ -285,7 +285,6 @@ impl HeatmapShader {
         let is_paused = self.anchor.is_paused();
 
         let time = self.time_view();
-        let render_base_price = self.anchor.effective_base_price(self.base_price);
 
         let overlay_geometry = self.viewport.and_then(|vp| {
             view::OverlayGeometry::compute(
@@ -315,8 +314,6 @@ impl HeatmapShader {
         let overlay = OverlayCanvas {
             scene: &self.scene,
             depth_grid: &self.depth_grid,
-            base_price: render_base_price,
-            step: self.step,
             // Tooltip sampling uses the same relative bucket origin as the depth texture.
             time: view::TimeView {
                 reference_bucket: scroll_ref_bucket,
@@ -370,7 +367,7 @@ impl HeatmapShader {
         let pos = self.cursor_pos?;
         let plot = self.viewport?;
         let price = (pos.y < plot.height)
-            .then(|| self.y_axis().price_at_y(pos.y, plot))
+            .then(|| self.price_view()?.price_at_y(pos.y, plot.height))
             .flatten();
 
         Some(LinkedCrosshair {
@@ -391,16 +388,20 @@ impl HeatmapShader {
         }
     }
 
+    fn price_view(&self) -> Option<view::PriceView<'_>> {
+        Some(self.scene.price_view(
+            self.anchor.effective_base_price(self.base_price)?,
+            self.step,
+        ))
+    }
+
     fn y_axis(&self) -> AxisYLabelCanvas<'_> {
         AxisYLabelCanvas {
             linked_step: None,
             cache: &self.canvas_caches.y_axis,
             plot_bounds: self.viewport,
             is_paused: self.anchor.is_paused(),
-            camera: &self.scene.camera,
-            base_price: self.anchor.effective_base_price(self.base_price),
-            step: self.step,
-            row_h: self.scene.cell.height_px(),
+            prices: self.price_view(),
             label_precision: self.ticker_info.min_ticksize,
         }
     }

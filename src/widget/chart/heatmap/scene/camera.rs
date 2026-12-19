@@ -33,25 +33,6 @@ impl Camera {
         }
     }
 
-    /// Price at the camera's Y-center (chart y = camera.offset_px[1])
-    pub fn price_at_center(
-        &self,
-        row_height: f32,
-        base_price: exchange::unit::Price,
-        step: exchange::unit::PriceStep,
-    ) -> Option<exchange::unit::Price> {
-        let y = self.offset_px[1];
-
-        if !row_height.is_finite() || row_height <= 0.0 || !y.is_finite() {
-            return Some(base_price);
-        }
-
-        let steps_f = (-(y) / row_height).round();
-        let steps_i = steps_f as i64;
-
-        base_price.checked_add_steps(steps_i, step)
-    }
-
     pub fn x_px_bounds(&self, width: f32) -> (f32, f32) {
         let right = self.offset_px[0] + width * self.right_pad_frac;
         (right - width, right)

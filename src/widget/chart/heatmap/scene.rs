@@ -193,9 +193,17 @@ impl Scene {
         true
     }
 
-    pub fn price_at_center(&self, base_price: Price, step: PriceStep) -> Option<Price> {
-        self.camera
-            .price_at_center(self.cell.height_px(), base_price, step)
+    pub fn price_view(&self, base: Price, step: PriceStep) -> super::view::PriceView<'_> {
+        super::view::PriceView {
+            camera: &self.camera,
+            base,
+            step,
+            row_h: self.cell.height_px(),
+        }
+    }
+
+    pub fn price_at_center(&self, base: Price, step: PriceStep) -> Option<Price> {
+        self.price_view(base, step).center_price()
     }
 }
 

@@ -529,7 +529,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         let linked_row = linked
             .filter(|link| link.ticker == self.ticker_info.ticker)
             .and_then(|link| link.price)
-            .and_then(|price| self.y_axis.linked_row(price, plot_bounds));
+            .and_then(|price| self.y_axis.prices?.linked_row(price, plot_bounds.height));
         let linked_tooltip = linked_time
             .zip(linked_row)
             .map(|((_, x), (_, y))| Point::new(x, y));
