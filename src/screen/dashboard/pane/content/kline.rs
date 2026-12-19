@@ -959,11 +959,7 @@ impl KlineChart {
         self.has_settings_target() || self.drawing_sidebar_visible
     }
 
-    fn remove_ticker(&mut self, ticker_info: TickerInfo) -> bool {
-        if ticker_info == self.data.base_ticker() || !self.data.remove_ticker(ticker_info) {
-            return false;
-        }
-
+    fn sync_comparison_sources(&mut self) {
         let was_multi_source = self.indicators.composition.primary_uses_multi_source();
         let selected_tickers = self.data.selected_tickers();
         self.indicators
@@ -978,6 +974,14 @@ impl KlineChart {
         {
             self.viewport.primary.reset();
         }
+    }
+
+    fn remove_ticker(&mut self, ticker_info: TickerInfo) -> bool {
+        if ticker_info == self.data.base_ticker() || !self.data.remove_ticker(ticker_info) {
+            return false;
+        }
+
+        self.sync_comparison_sources();
 
         true
     }
@@ -1016,10 +1020,7 @@ impl KlineChart {
     }
 
     fn reconcile_indicator_layout(&mut self, rebuild_all: bool, ticker_store: &data::TickerStore) {
-        let selected_tickers = self.data.selected_tickers();
-        self.indicators
-            .composition
-            .sync_comparison_sources(self.data.base_ticker(), &selected_tickers);
+        self.sync_comparison_sources();
         let _ = self.indicators.reconcile_attached_indicator_placements();
         let active_indicators = self.indicators.selected_indicators();
         self.configure_indicator_runtimes(&active_indicators, rebuild_all);
@@ -1767,8 +1768,19 @@ impl KlineChart {
     fn apply_shared_settings(&mut self, settings: PreparedSettings) {
         self.settings_reconfigure_pending = false;
         let previous_requirements = self.data_requirements();
+        let removed_panels = self
+            .indicators
+            .composition
+            .panels
+            .iter()
+            .map(|panel| panel.id)
+            .filter(|panel_id| settings.composition.panel(*panel_id).is_none())
+            .collect();
+        self.prune_drawings_for_removed_panels(removed_panels);
+
         self.indicators.instances = settings.instances;
         self.indicators.composition = settings.composition;
+        self.prune_stale_indicator_y_ranges();
 
         self.viewport.primary_scale_inverted = settings.primary_scale_inverted;
         if let Some(style) = settings.primary_series_style {
@@ -1868,19 +1880,6 @@ impl KlineChart {
         settings: PreparedSettings,
         ticker_store: &data::TickerStore,
     ) -> Option<Vec<FetchDemand>> {
-        let previous_panels = self
-            .indicators
-            .composition
-            .panels
-            .iter()
-            .map(|panel| panel.id)
-            .collect::<Vec<_>>();
-        let removed_panels = previous_panels
-            .into_iter()
-            .filter(|panel_id| settings.composition.panel(*panel_id).is_none())
-            .collect();
-        self.prune_drawings_for_removed_panels(removed_panels);
-
         self.apply_shared_settings(settings);
         self.refresh(ticker_store, Refresh::Restore);
         self.reconcile_settings_target(ticker_store);
