@@ -160,9 +160,14 @@ impl GridRing {
         self.gap_origin = None;
         self.y_anchor = Some(anchor);
         self.steps_per_y_bin = steps;
+
+        let bounds = self
+            .price_bounds(anchor, p.step)
+            .map(|bounds| range.include_in(bounds));
         history.project_pair(
             cancelled,
             norm,
+            bounds,
             |u, depth| {
                 let rounded = u.time.floor_to(p.interval).as_u64();
                 if u.discontinuity {
@@ -329,6 +334,23 @@ impl GridRing {
                 self.retain_current_presence_in_carried_gap(prev_bucket, bucket, x);
             }
         }
+    }
+
+    fn price_bounds(&self, anchor: Price, step: PriceStep) -> Option<(Price, Price)> {
+        let height = i64::from(self.tex_h);
+        let steps = self.steps_per_y_bin;
+        if height == 0 || steps <= 0 || step.units <= 0 || anchor.units % step.units != 0 {
+            return None;
+        }
+
+        let half = height / 2;
+        // Division toward zero keeps another steps - 1 negative offsets in the lowest bin.
+        let min = (-half).checked_mul(steps)?.checked_sub(steps - 1)?;
+        let max = (height - half).checked_mul(steps)? - 1;
+        Some((
+            anchor.checked_add_steps(min, step)?,
+            anchor.checked_add_steps(max, step)?,
+        ))
     }
 
     fn price_delta_y_bins(&self, price: Price, anchor: Price, step_units: i64) -> i64 {

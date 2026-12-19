@@ -458,13 +458,14 @@ impl DepthHistorySnapshot {
         &self,
         cancelled: impl Fn() -> ControlFlow<()>,
         norm: DepthProjection,
+        bounds: Option<(Price, Price)>,
         mut render: impl FnMut(DepthUpdate, &Depth),
         mut measure: impl FnMut(DepthUpdate, &Depth),
     ) -> ControlFlow<()> {
         self.projection.run_windows(
             self.chunks.iter().map(Arc::as_ref),
             Some(norm),
-            None,
+            bounds,
             |u, book, a, b| {
                 cancelled()?;
                 if a {

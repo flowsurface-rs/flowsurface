@@ -831,6 +831,10 @@ impl NormRange {
         }
     }
 
+    pub(super) fn include_in(self, (low, high): (Price, Price)) -> (Price, Price) {
+        (low.min(self.low), high.max(self.high))
+    }
+
     fn accepts(self, price: Price, qty: Qty) -> bool {
         passes_filter(
             self.market,
