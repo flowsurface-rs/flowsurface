@@ -1778,7 +1778,7 @@ fn link_group_modal<'a>(
                         )
                     }),
                 Some(
-                    "Best effort within each pane type.\nSyncs time where visible. Candlestick charts\nalso share price when tickers match.",
+                    "Best effort within each pane type.\nSyncs time where visible. Price also syncs\nwhen tickers match.",
                 ),
                 tooltip::Position::Right,
             ));

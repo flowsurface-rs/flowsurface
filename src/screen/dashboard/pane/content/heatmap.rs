@@ -355,6 +355,7 @@ impl HeatmapShader {
         });
 
         let x_axis = AxisXLabelCanvas {
+            linked_time: None,
             cache: &self.canvas_caches.x_axis,
             time: view::TimeView {
                 camera: &self.scene.camera,
@@ -371,6 +372,7 @@ impl HeatmapShader {
                 .map(|vp| self.scene.profile_start_visible_x0(vp.size())),
         };
         let y_axis = AxisYLabelCanvas {
+            linked_step: None,
             cache: &self.canvas_caches.y_axis,
             plot_bounds: self.viewport,
             is_paused,
@@ -395,6 +397,7 @@ impl HeatmapShader {
             volume_strip_max_qty: self.instances.volume_strip_scale_max_qty,
             depth_profile_max_qty: self.instances.depth_profile_scale_max_qty,
             volume_profile_max_qty: self.instances.volume_profile_scale_max_qty,
+            linked_cursor: None,
         };
 
         let chart = HeatmapShaderWidget::new(

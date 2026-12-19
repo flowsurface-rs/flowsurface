@@ -7,7 +7,7 @@ use iced::{Color, Rectangle, theme::palette::Extended};
 pub struct LinkedCrosshair {
     pub time: exchange::UnixMs,
     pub ticker: exchange::Ticker,
-    pub price: Option<f32>,
+    pub price: Option<exchange::unit::Price>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

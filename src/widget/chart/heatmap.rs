@@ -141,6 +141,8 @@ struct State {
     // Used to publish one extra cursor event when exiting plot so cursor-dependent
     // labels/tooltips can be cleared without publishing every global mouse move.
     was_cursor_in_plot: bool,
+    linked_time: std::cell::Cell<Option<exchange::UnixMs>>,
+    linked_row: std::cell::Cell<Option<(i64, f32)>>,
 }
 
 enum PanelDrag {
@@ -252,10 +254,14 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             let position = cursor.position_in(stack_bounds);
             if position.is_some() || state.was_cursor_in_plot {
                 let link = if self.crosshair.is_enabled() {
-                    CrosshairLink::Enabled(position.map(|point| LinkedCrosshair {
-                        time: self.x_axis.time.time_at_x(point.x, plot_bounds.width),
-                        ticker: self.ticker_info.ticker,
-                        price: None,
+                    CrosshairLink::Enabled(position.map(|point| {
+                        LinkedCrosshair {
+                            time: self.x_axis.time.time_at_x(point.x, plot_bounds.width),
+                            ticker: self.ticker_info.ticker,
+                            price: cursor
+                                .position_in(plot_bounds)
+                                .and_then(|p| self.y_axis.price_at_y(p.y, plot_bounds)),
+                        }
                     }))
                 } else {
                     CrosshairLink::Disabled
@@ -532,23 +538,43 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         }
 
         let stack_bounds = geometry.stack_bounds();
+        let local = cursor.position_in(stack_bounds);
+        let linked = self.crosshair.cursor().filter(|_| local.is_none());
+        let linked_time = linked.map(|link| link.time).filter(|time| {
+            (0.0..=plot_bounds.width).contains(&self.x_axis.time.screen_x(*time, plot_bounds.width))
+        });
+        let linked_row = linked
+            .filter(|link| link.ticker == self.ticker_info.ticker)
+            .and_then(|link| link.price)
+            .and_then(|price| self.y_axis.linked_row(price, plot_bounds));
+        let linked_overlay_cursor = linked_time.zip(linked_row).map(|(time, (_, y))| {
+            iced::Point::new(self.x_axis.time.screen_x(time, plot_bounds.width), y)
+        });
         let x_axis = AxisXLabelCanvas {
             plot_bounds: Some(stack_bounds),
+            linked_time,
             ..self.x_axis
         };
-        let cursor_time = cursor
-            .position_in(stack_bounds)
+        let y_axis = AxisYLabelCanvas {
+            plot_bounds: Some(plot_bounds),
+            linked_step: linked_row.map(|(step, _)| step),
+            ..self.y_axis
+        };
+        let cursor_time = local
             .map(|position| x_axis.time.time_at_x(position.x, plot_bounds.width))
-            .or_else(|| {
-                self.crosshair
-                    .cursor()
-                    .map(|link| link.time)
-                    .filter(|time| {
-                        (0.0..=plot_bounds.width)
-                            .contains(&x_axis.time.screen_x(*time, plot_bounds.width))
-                    })
-            });
+            .or(linked_time);
         let state = tree.state.downcast_ref::<State>();
+        let linked_time_changed = state.linked_time.replace(linked_time) != linked_time;
+        let linked_row_changed = state.linked_row.replace(linked_row) != linked_row;
+        if linked_time_changed {
+            x_axis.cache.clear();
+        }
+        if linked_row_changed {
+            y_axis.cache.clear();
+        }
+        if linked_time_changed || linked_row_changed {
+            self.overlay.tooltip_cache.clear();
+        }
 
         {
             use iced_wgpu::primitive::Renderer;
@@ -565,16 +591,17 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             use iced_core::Renderer;
             use iced_wgpu::graphics::geometry::Renderer as _;
 
+            let overlay = OverlayCanvas {
+                linked_cursor: linked_overlay_cursor,
+                ..self.overlay
+            };
+
             // 2) Overlay canvas on top of shader (same bounds)
             renderer.with_layer(plot_bounds, |renderer| {
                 renderer.with_translation(Vector::new(plot_bounds.x, plot_bounds.y), |renderer| {
-                    for layer in self.overlay.draw(
-                        &state.overlay_state,
-                        renderer,
-                        theme,
-                        plot_bounds,
-                        cursor,
-                    ) {
+                    for layer in
+                        overlay.draw(&state.overlay_state, renderer, theme, plot_bounds, cursor)
+                    {
                         renderer.draw_geometry(layer);
                     }
                 });
@@ -590,8 +617,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             });
             renderer.with_translation(Vector::new(y_axis_bounds.x, y_axis_bounds.y), |renderer| {
                 for layer in
-                    self.y_axis
-                        .draw(&state.y_axis_state, renderer, theme, y_axis_bounds, cursor)
+                    y_axis.draw(&state.y_axis_state, renderer, theme, y_axis_bounds, cursor)
                 {
                     renderer.draw_geometry(layer);
                 }
@@ -636,35 +662,53 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 });
             }
 
-            if let Some(time) = cursor_time {
-                let x = (x_axis.time.screen_x(time, plot_bounds.width).round() + 0.5)
-                    .clamp(0.0, plot_bounds.width);
-                let regions = &geometry.indicators;
-                let primary = (cursor.position_over(plot_bounds).is_none()).then_some(plot_bounds);
-
-                for bounds in primary
-                    .into_iter()
-                    .chain(regions.iter().map(|region| region.bounds))
-                {
-                    let mut frame = canvas::Frame::new(renderer, bounds.size());
-                    frame.with_clip(
-                        Rectangle::with_size(Size::new(plot_bounds.width, bounds.height)),
-                        |frame| {
-                            frame.stroke(
-                                &canvas::Path::line(
-                                    iced::Point::new(x, 0.0),
-                                    iced::Point::new(x, bounds.height),
-                                ),
-                                crate::style::chart_crosshair(theme),
-                            );
-                        },
+            let x = cursor_time.map(|time| {
+                (x_axis.time.screen_x(time, plot_bounds.width).round() + 0.5)
+                    .clamp(0.0, plot_bounds.width)
+            });
+            let mut draw_crosshair = |bounds: Rectangle, y: Option<f32>| {
+                let mut frame = canvas::Frame::new(renderer, bounds.size());
+                let stroke = crate::style::chart_crosshair(theme);
+                if let Some(x) = x {
+                    frame.stroke(
+                        &canvas::Path::line(
+                            iced::Point::new(x, 0.0),
+                            iced::Point::new(x, bounds.height),
+                        ),
+                        stroke,
                     );
-
-                    renderer.with_layer(bounds, |renderer| {
+                }
+                if let Some(y) = y {
+                    let y = (y.round() + 0.5).clamp(0.0, bounds.height);
+                    frame.stroke(
+                        &canvas::Path::line(
+                            iced::Point::new(0.0, y),
+                            iced::Point::new(plot_bounds.width, y),
+                        ),
+                        stroke,
+                    );
+                }
+                renderer.with_layer(
+                    Rectangle {
+                        width: plot_bounds.width,
+                        ..bounds
+                    },
+                    |renderer| {
                         renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
                             renderer.draw_geometry(frame.into_geometry());
                         });
-                    });
+                    },
+                );
+            };
+            if cursor.position_over(plot_bounds).is_none()
+                && linked_overlay_cursor.is_none()
+                && (x.is_some() || linked_row.is_some())
+            {
+                draw_crosshair(plot_bounds, linked_row.map(|(_, y)| y));
+            }
+            if x.is_some() {
+                for region in &geometry.indicators {
+                    draw_crosshair(region.bounds, None);
                 }
             }
 

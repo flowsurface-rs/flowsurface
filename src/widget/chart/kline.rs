@@ -1221,6 +1221,7 @@ impl<'a> KlineWidget<'a> {
             .then_some(link.price)
             .flatten()
             .and_then(|price| {
+                let price = price.to_f32_lossy();
                 let y_plot = scene.map_primary_plot_with_anchor_f32(price, scene.primary.anchor);
                 if !y_plot.is_finite()
                     || y_plot < primary_plot.y
@@ -2429,8 +2430,10 @@ where
                                 let time = scene.time_for_x_unit(cursor.x_unit)?;
                                 let ticker = self.base_ticker_info()?.ticker;
                                 let price = cursor.y_primary_unit.map(|unit| {
-                                    self.panel_value_scale(cursor.panel_index)
-                                        .unit_to_value_f32(unit)
+                                    exchange::unit::Price::from_f32(
+                                        self.panel_value_scale(cursor.panel_index)
+                                            .unit_to_value_f32(unit),
+                                    )
                                 });
                                 Some(LinkedCrosshair {
                                     time,
