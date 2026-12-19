@@ -40,6 +40,7 @@ pub(super) struct CursorInfo {
     pub(super) y_indicator_unit: Option<YUnit>,
     pub(super) x_plot: f32,
     pub(super) y_plot: f32,
+    pub(super) x_visible: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -318,11 +319,17 @@ pub(super) struct SceneInteraction {
     pub(super) target: CursorTarget,
     pub(super) controls_visible_for_panel: Option<usize>,
     pub(super) cursor: Option<CursorInfo>,
+    pub(super) linked: bool,
 }
 
 impl SceneInteraction {
+    pub(super) fn lines_visible(&self) -> bool {
+        self.cursor.is_some() && (self.target.readouts_visible() || self.linked)
+    }
+
     pub(super) fn readouts_visible(&self) -> bool {
         self.target.readouts_visible()
+            || (self.linked && self.cursor.is_some_and(|cursor| cursor.x_visible))
     }
 }
 

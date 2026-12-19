@@ -65,6 +65,7 @@ const FLOATING_TOOLBAR_HEIGHT: f32 = 36.0;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.0;
 
 pub enum Action {
+    CrosshairMoved(Option<crate::widget::chart::LinkedCrosshair>),
     RemoveSeries(TickerInfo),
     RequestFetch(Vec<FetchDemand>),
     OpenUrl(String),
@@ -304,6 +305,9 @@ impl KlineChart {
             }
             Message::Chart(event) => {
                 match event {
+                    KlineWidgetEvent::CrosshairMoved(link) => {
+                        return Some(Action::CrosshairMoved(link));
+                    }
                     KlineWidgetEvent::Drawing(event) => {
                         let update = self
                             .drawings
@@ -551,6 +555,7 @@ impl KlineChart {
         pixel_ratio: PixelRatio,
         theme: &'a ThemeState,
         inspector_open: bool,
+        crosshair: crate::widget::chart::CrosshairLink,
         fetch_coordinator: &'a FetchCoordinator,
     ) -> iced::Element<'a, Message> {
         let theme_accents = theme.accents();
@@ -576,6 +581,7 @@ impl KlineChart {
                     indicator_presentation,
                     theme,
                 )
+                .with_crosshair_link(crosshair)
                 .with_drawing_snapshot(drawing_snapshot)
                 .with_candlestick_config(self.options.candlestick)
                 .with_footprint_config(self.options.footprint)

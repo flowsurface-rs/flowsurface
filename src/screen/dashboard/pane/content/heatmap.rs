@@ -314,7 +314,7 @@ impl HeatmapShader {
                     }
                 }
             }
-            Message::CursorMoved => {
+            Message::CursorMoved(_) => {
                 self.canvas_invalidation
                     .mark_cursor_moved(self.anchor.is_paused());
             }
@@ -325,6 +325,7 @@ impl HeatmapShader {
         &'a self,
         timezone: data::UserTimezone,
         pixel_ratio: crate::window::PixelRatio,
+        crosshair: crate::widget::chart::CrosshairLink,
     ) -> iced::Element<'a, Message> {
         if self.base_price.is_none() {
             return iced::widget::center(
@@ -406,6 +407,7 @@ impl HeatmapShader {
             &self.indicator_panels,
             pixel_ratio,
         )
+        .with_crosshair_link(crosshair)
         .with_y_axis_gutter(self.y_axis_gutter);
 
         iced::widget::container(chart).padding(1).into()

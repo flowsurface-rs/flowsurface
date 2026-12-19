@@ -1,3 +1,4 @@
+use super::{CrosshairLink, LinkedCrosshair};
 mod instance;
 mod layout;
 pub mod scene;
@@ -64,11 +65,12 @@ pub enum Message {
         anchor_screen_x: f32,
         viewport_w: f32,
     },
-    CursorMoved,
+    CursorMoved(CrosshairLink),
     PauseBtnClicked,
 }
 
 pub struct HeatmapShaderWidget<'a> {
+    crosshair: CrosshairLink,
     scene: &'a Scene,
     x_axis: AxisXLabelCanvas<'a>,
     y_axis: AxisYLabelCanvas<'a>,
@@ -101,9 +103,15 @@ impl<'a> HeatmapShaderWidget<'a> {
             x_axis,
             y_axis,
             overlay,
+            crosshair: CrosshairLink::Disabled,
             y_axis_gutter: DEFAULT_Y_AXIS_GUTTER,
             x_axis_height: DEFAULT_X_AXIS_HEIGHT,
         }
+    }
+
+    pub fn with_crosshair_link(mut self, link: CrosshairLink) -> Self {
+        self.crosshair = link;
+        self
     }
 
     pub fn with_y_axis_gutter(mut self, width: impl Into<Length>) -> Self {
@@ -237,13 +245,24 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         let over_y = cursor.position_over(y_axis_bounds).is_some();
         let over_plot = cursor.position_over(plot_bounds).is_some();
 
-        if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) {
-            let over_stack = cursor.position_over(stack_bounds).is_some();
-            if over_stack || state.was_cursor_in_plot {
-                shell.publish(Message::CursorMoved);
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+        ) {
+            let position = cursor.position_in(stack_bounds);
+            if position.is_some() || state.was_cursor_in_plot {
+                let link = if self.crosshair.is_enabled() {
+                    CrosshairLink::Enabled(position.map(|point| LinkedCrosshair {
+                        time: self.x_axis.time.time_at_x(point.x, plot_bounds.width),
+                        ticker: self.ticker_info.ticker,
+                        price: None,
+                    }))
+                } else {
+                    CrosshairLink::Disabled
+                };
+                shell.publish(Message::CursorMoved(link));
             }
-
-            state.was_cursor_in_plot = over_stack;
+            state.was_cursor_in_plot = position.is_some();
         }
 
         if matches!(
@@ -519,7 +538,16 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         };
         let cursor_time = cursor
             .position_in(stack_bounds)
-            .map(|position| x_axis.time.time_at_x(position.x, plot_bounds.width));
+            .map(|position| x_axis.time.time_at_x(position.x, plot_bounds.width))
+            .or_else(|| {
+                self.crosshair
+                    .cursor()
+                    .map(|link| link.time)
+                    .filter(|time| {
+                        (0.0..=plot_bounds.width)
+                            .contains(&x_axis.time.screen_x(*time, plot_bounds.width))
+                    })
+            });
         let state = tree.state.downcast_ref::<State>();
 
         {
@@ -612,8 +640,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 let x = (x_axis.time.screen_x(time, plot_bounds.width).round() + 0.5)
                     .clamp(0.0, plot_bounds.width);
                 let regions = &geometry.indicators;
-                let primary = (cursor.position_over(plot_bounds).is_none() && !regions.is_empty())
-                    .then_some(plot_bounds);
+                let primary = (cursor.position_over(plot_bounds).is_none()).then_some(plot_bounds);
 
                 for bounds in primary
                     .into_iter()

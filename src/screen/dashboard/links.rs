@@ -1,0 +1,260 @@
+use super::{ContentKind, Dashboard, Message, Task, TickerInfo, Timeframe, pane_grid, window};
+use crate::widget::chart::CrosshairLink;
+use data::{
+    chart::Basis,
+    layout::{dashboard::LinkSettings, pane::LinkGroup},
+};
+
+impl Dashboard {
+    pub(super) fn link_settings(&self, group: Option<LinkGroup>) -> LinkSettings {
+        group
+            .and_then(|group| self.link_groups.get(&group).copied())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn crosshair_link(
+        &self,
+        main: window::Id,
+        window: window::Id,
+        id: pane_grid::Pane,
+        group: Option<LinkGroup>,
+    ) -> CrosshairLink {
+        if group.is_none() || !self.link_settings(group).crosshair {
+            return CrosshairLink::Disabled;
+        }
+        CrosshairLink::Enabled(
+            self.crosshair
+                .and_then(|(source_window, source_pane, cursor)| {
+                    let source = self.get_pane(main, source_window, source_pane)?;
+                    let target = self.get_pane(main, window, id)?;
+                    ((window, id) != (source_window, source_pane)
+                        && source.link_group == group
+                        && source.content.kind() == target.content.kind()
+                        && source
+                            .stream_pair()
+                            .is_some_and(|info| info.ticker == cursor.ticker))
+                    .then_some(cursor)
+                }),
+        )
+    }
+
+    pub(super) fn update_links(
+        &mut self,
+        main: window::Id,
+        window: window::Id,
+        pane: pane_grid::Pane,
+        settings: LinkSettings,
+        store: &data::TickerStore,
+    ) -> Task<Message> {
+        let Some(state) = self.get_pane(main, window, pane) else {
+            return Task::none();
+        };
+        let Some(group) = state.link_group else {
+            return Task::none();
+        };
+        let ticker = state.stream_pair();
+        let basis = state
+            .chart_basis()
+            .map(|basis| (state.content.kind(), basis));
+        let previous = self.link_groups.insert(group, settings).unwrap_or_default();
+        if settings.crosshair != previous.crosshair {
+            self.crosshair = None;
+        }
+        if settings.ticker
+            && !previous.ticker
+            && let Some(ticker) = ticker
+        {
+            return self.sync_group_ticker(store, main, group, ticker);
+        }
+        if settings.basis && !previous.basis {
+            return self.reconcile_basis(main, group, basis, store);
+        }
+        Task::none()
+    }
+
+    pub(super) fn join_group(
+        &mut self,
+        main: window::Id,
+        window: window::Id,
+        pane: pane_grid::Pane,
+        group: Option<LinkGroup>,
+        store: &data::TickerStore,
+    ) -> Task<Message> {
+        self.crosshair = None;
+        let Some(state) = self.get_mut_pane(main, window, pane) else {
+            return Task::none();
+        };
+        state.link_group = group;
+        let Some(group) = group else {
+            return Task::none();
+        };
+        let kind = state.content.kind();
+        let current = state.stream_pair();
+        let (ticker, basis) = {
+            let peers = || {
+                self.iter_all_panes(main)
+                    .filter(|(w, p, s)| (*w, *p) != (window, pane) && s.link_group == Some(group))
+            };
+            (
+                peers().find_map(|(_, _, s)| s.stream_pair()),
+                peers()
+                    .filter(|(_, _, s)| s.content.kind() == kind)
+                    .find_map(|(_, _, s)| s.chart_basis().map(|basis| (kind, basis))),
+            )
+        };
+        let task = if self.link_settings(Some(group)).ticker
+            && let Some(ticker) = ticker
+            && Some(ticker) != current
+        {
+            self.init_pane(store, main, window, pane, ticker, kind)
+        } else {
+            Task::none()
+        };
+        Task::batch([task, self.reconcile_basis(main, group, basis, store)])
+    }
+
+    pub(super) fn sync_group_ticker(
+        &mut self,
+        store: &data::TickerStore,
+        main: window::Id,
+        group: LinkGroup,
+        ticker: TickerInfo,
+    ) -> Task<Message> {
+        self.crosshair = None;
+        let targets = self.group_intervals(main, group);
+        for (_, _, state) in self
+            .iter_all_panes_mut(main)
+            .filter(|(_, _, s)| s.link_group == Some(group))
+        {
+            let kind = state.content.kind();
+            if kind != super::ContentKind::Starter && state.stream_pair() != Some(ticker) {
+                state.set_content_and_streams(vec![ticker], kind, store);
+            }
+        }
+        if self.link_settings(Some(group)).basis {
+            self.apply_intervals(main, group, targets, store)
+        } else {
+            self.refresh_streams(main)
+        }
+    }
+
+    pub(super) fn select_basis(
+        &mut self,
+        main: window::Id,
+        window: window::Id,
+        pane: pane_grid::Pane,
+        basis: Basis,
+        store: &data::TickerStore,
+    ) -> Task<Message> {
+        self.crosshair = None;
+        if let Some(state) = self.get_pane(main, window, pane)
+            && let Some(group) = state.link_group
+            && self.link_settings(Some(group)).basis
+        {
+            return self.apply_intervals(main, group, [(state.content.kind(), basis)], store);
+        }
+        let Some(state) = self.get_mut_pane(main, window, pane) else {
+            return Task::none();
+        };
+        let demands = state.set_chart_basis(basis, store);
+        self.refresh_chart_data(main, demands)
+    }
+
+    fn group_intervals(&self, main: window::Id, group: LinkGroup) -> Vec<(ContentKind, Basis)> {
+        [ContentKind::CandlestickChart, ContentKind::ShaderHeatmap]
+            .into_iter()
+            .filter_map(|kind| {
+                self.iter_all_panes(main)
+                    .filter(|(_, _, s)| s.link_group == Some(group) && s.content.kind() == kind)
+                    .find_map(|(_, _, s)| s.chart_basis().map(|basis| (kind, basis)))
+            })
+            .collect()
+    }
+
+    pub(super) fn reconcile_basis(
+        &mut self,
+        main: window::Id,
+        group: LinkGroup,
+        requested: Option<(ContentKind, Basis)>,
+        store: &data::TickerStore,
+    ) -> Task<Message> {
+        if !self.link_settings(Some(group)).basis {
+            return Task::none();
+        }
+        let mut targets = self.group_intervals(main, group);
+        if let Some((kind, basis)) = requested
+            && let Some(target) = targets.iter_mut().find(|(k, _)| *k == kind)
+        {
+            target.1 = basis;
+        }
+        self.apply_intervals(main, group, targets, store)
+    }
+
+    fn common_basis(
+        &self,
+        main: window::Id,
+        group: LinkGroup,
+        kind: ContentKind,
+        basis: Basis,
+    ) -> Option<Basis> {
+        let Basis::Time(tf) = basis else {
+            return (kind == ContentKind::CandlestickChart).then_some(basis);
+        };
+        let supported = |candidate| {
+            self.iter_all_panes(main)
+                .filter(|(_, _, s)| {
+                    s.link_group == Some(group)
+                        && s.content.kind() == kind
+                        && s.chart_basis().is_some()
+                })
+                .all(|(_, _, s)| s.supports_interval(candidate))
+        };
+        if supported(tf) {
+            return Some(basis);
+        }
+        let intervals: &[Timeframe] = match kind {
+            ContentKind::CandlestickChart => &Timeframe::KLINE,
+            ContentKind::ShaderHeatmap => &Timeframe::HEATMAP,
+            _ => return None,
+        };
+        intervals
+            .iter()
+            .copied()
+            .filter(|tf| supported(*tf))
+            .min_by_key(|candidate| candidate.to_milliseconds().abs_diff(tf.to_milliseconds()))
+            .map(Basis::Time)
+    }
+
+    fn apply_intervals(
+        &mut self,
+        main: window::Id,
+        group: LinkGroup,
+        targets: impl IntoIterator<Item = (ContentKind, Basis)>,
+        store: &data::TickerStore,
+    ) -> Task<Message> {
+        let mut demands = Vec::new();
+        let mut warnings = Vec::new();
+        for (kind, target) in targets {
+            let Some(basis) = self.common_basis(main, group, kind, target) else {
+                warnings.push(Task::done(Message::Notification(super::Toast::warn(
+                    format!("Linked {kind} panes have no common interval"),
+                ))));
+                continue;
+            };
+            for (_, _, state) in self
+                .iter_all_panes_mut(main)
+                .filter(|(_, _, s)| s.link_group == Some(group) && s.content.kind() == kind)
+            {
+                for demand in state.set_chart_basis(basis, store) {
+                    if !demands.contains(&demand) {
+                        demands.push(demand);
+                    }
+                }
+            }
+        }
+        Task::batch([
+            self.refresh_chart_data(main, demands),
+            Task::batch(warnings),
+        ])
+    }
+}
