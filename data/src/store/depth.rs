@@ -84,7 +84,13 @@ pub struct DepthUpdate {
     pub best_bid: Option<Price>,
     pub best_ask: Option<Price>,
     pub discontinuity: bool,
-    end: usize,
+    end: ChangeOffsets,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ChangeOffsets {
+    bids: u32,
+    asks: u32,
 }
 
 // A signed change opens a new quantity run and ends the previous one at this update.
@@ -93,13 +99,13 @@ pub struct DepthUpdate {
 struct RunChange {
     price: Price,
     delta: Qty,
-    bid: bool,
 }
 
 #[derive(Debug, Default, Clone)]
 struct Chunk {
     updates: Vec<DepthUpdate>,
-    changes: Vec<RunChange>,
+    bids: Vec<RunChange>,
+    asks: Vec<RunChange>,
 }
 
 impl Chunk {
@@ -109,37 +115,65 @@ impl Chunk {
 
     fn bytes(&self) -> usize {
         self.updates.capacity() * size_of::<DepthUpdate>()
-            + self.changes.capacity() * size_of::<RunChange>()
+            + (self.bids.capacity() + self.asks.capacity()) * size_of::<RunChange>()
     }
 
-    fn side(&mut self, old: Option<&BTreeMap<Price, Qty>>, new: &BTreeMap<Price, Qty>, bid: bool) {
-        let mut previous = old.into_iter().flatten().peekable();
-        for (&price, &qty) in new {
-            while let Some((&p, &q)) = previous.next_if(|(p, _)| **p < price) {
-                self.changes.push(RunChange {
-                    price: p,
-                    delta: Qty::ZERO - q,
-                    bid,
-                });
-            }
-            let prior = previous
-                .next_if(|(p, _)| **p == price)
-                .map_or(Qty::ZERO, |(_, q)| *q);
-            if prior != qty {
-                self.changes.push(RunChange {
-                    price,
-                    delta: qty - prior,
-                    bid,
-                });
-            }
-        }
-        for (&price, &qty) in previous {
-            self.changes.push(RunChange {
-                price,
-                delta: Qty::ZERO - qty,
-                bid,
+    fn apply(
+        &self,
+        depth: &mut Depth,
+        start: ChangeOffsets,
+        end: ChangeOffsets,
+        step: PriceStep,
+        bounds: Option<(Price, Price)>,
+    ) {
+        apply_side(
+            &mut depth.bids,
+            &self.bids[start.bids as usize..end.bids as usize],
+            true,
+            step,
+            bounds,
+        );
+        apply_side(
+            &mut depth.asks,
+            &self.asks[start.asks as usize..end.asks as usize],
+            false,
+            step,
+            bounds,
+        );
+    }
+}
+
+fn append_changes(
+    changes: &mut Vec<RunChange>,
+    old: Option<&BTreeMap<Price, Qty>>,
+    new: &BTreeMap<Price, Qty>,
+) {
+    if old.is_none() {
+        changes.reserve(new.len());
+    }
+    let mut previous = old.into_iter().flatten().peekable();
+    for (&price, &qty) in new {
+        while let Some((&p, &q)) = previous.next_if(|(p, _)| **p < price) {
+            changes.push(RunChange {
+                price: p,
+                delta: Qty::ZERO - q,
             });
         }
+        let prior = previous
+            .next_if(|(p, _)| **p == price)
+            .map_or(Qty::ZERO, |(_, q)| *q);
+        if prior != qty {
+            changes.push(RunChange {
+                price,
+                delta: qty - prior,
+            });
+        }
+    }
+    for (&price, &qty) in previous {
+        changes.push(RunChange {
+            price,
+            delta: Qty::ZERO - qty,
+        });
     }
 }
 
@@ -189,22 +223,17 @@ impl StoredDepth {
                 || self.broken
                 || time.saturating_diff(self.tail.updates[0].time) > HORIZON_MS)
         {
-            self.tail.changes.shrink_to_fit();
+            self.tail.bids.shrink_to_fit();
+            self.tail.asks.shrink_to_fit();
             self.tail.updates.shrink_to_fit();
             self.sealed_bytes += self.tail.stored_bytes();
             self.chunks
                 .push_back(Arc::new(std::mem::take(&mut self.tail)));
         }
 
-        if self.tail.updates.is_empty() {
-            self.tail
-                .changes
-                .reserve(depth.bids.len() + depth.asks.len());
-        }
-
         let prev = (!self.tail.updates.is_empty()).then_some(&self.latest);
-        self.tail.side(prev.map(|d| &d.bids), &depth.bids, true);
-        self.tail.side(prev.map(|d| &d.asks), &depth.asks, false);
+        append_changes(&mut self.tail.bids, prev.map(|d| &d.bids), &depth.bids);
+        append_changes(&mut self.tail.asks, prev.map(|d| &d.asks), &depth.asks);
 
         self.tail.updates.push(DepthUpdate {
             seq,
@@ -212,7 +241,10 @@ impl StoredDepth {
             best_bid: depth.bids.keys().next_back().copied(),
             best_ask: depth.asks.keys().next().copied(),
             discontinuity: std::mem::take(&mut self.broken),
-            end: self.tail.changes.len(),
+            end: ChangeOffsets {
+                bids: u32::try_from(self.tail.bids.len()).expect("too many bid changes in chunk"),
+                asks: u32::try_from(self.tail.asks.len()).expect("too many ask changes in chunk"),
+            },
         });
         self.latest = depth;
 
@@ -408,7 +440,7 @@ fn at<'a>(
         }
         let end = chunk.updates[chunk.updates.partition_point(|u| u.time <= time) - 1].end;
         let mut depth = Depth::default();
-        apply(&mut depth, &chunk.changes[..end], step, None);
+        chunk.apply(&mut depth, ChangeOffsets::default(), end, step, None);
         return Some(depth);
     }
     None
@@ -466,19 +498,15 @@ impl DepthHistorySnapshot {
     }
 }
 
-fn apply(
-    depth: &mut Depth,
+fn apply_side(
+    side: &mut BTreeMap<Price, Qty>,
     changes: &[RunChange],
+    bid: bool,
     step: PriceStep,
     bounds: Option<(Price, Price)>,
 ) {
     for c in changes {
-        let side = if c.bid {
-            &mut depth.bids
-        } else {
-            &mut depth.asks
-        };
-        let price = c.price.round_to_side_step(c.bid, step);
+        let price = c.price.round_to_side_step(bid, step);
         if bounds.is_some_and(|(lo, hi)| price < lo || price > hi) {
             continue;
         }
@@ -516,13 +544,13 @@ impl DepthProjection {
             .peekable();
 
         let mut depth = Depth::default();
-        let mut offset = 0;
+        let mut offset = ChangeOffsets::default();
         let mut broken = false;
 
         while let Some((c, i, mut u)) = frames.next() {
             if i == 0 {
                 depth = Depth::default();
-                offset = 0;
+                offset = ChangeOffsets::default();
             }
             if u.time < start {
                 continue;
@@ -547,7 +575,7 @@ impl DepthProjection {
                 continue;
             }
 
-            apply(&mut depth, &c.changes[offset..u.end], self.step, bounds);
+            c.apply(&mut depth, offset, u.end, self.step, bounds);
             offset = u.end;
             if primary {
                 u.discontinuity = std::mem::take(&mut broken);

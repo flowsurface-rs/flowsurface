@@ -419,7 +419,10 @@ impl HeatmapShader {
         if self.reconstruction.is_active() {
             iced::widget::stack![
                 chart,
-                iced::widget::center(iced::widget::text("Rebuilding heatmap…"))
+                iced::widget::center(
+                    iced::widget::text("Rebuilding heatmap...")
+                        .size(crate::style::text_size::TITLE)
+                )
             ]
             .into()
         } else {
