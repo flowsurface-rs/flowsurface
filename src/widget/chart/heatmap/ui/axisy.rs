@@ -1,4 +1,3 @@
-use super::AxisInteraction;
 use crate::widget::chart::Y_AXIS_LABEL_LEFT_INSET;
 use crate::widget::chart::heatmap::{Message, ui::AXIS_TEXT_SIZE, view::PriceView};
 use data::chart::ticks::y::{PriceAxis, TickValue};
@@ -8,7 +7,6 @@ use iced_core::mouse;
 
 /// Rough vertical spacing (in screen pixels) between Y-axis labels.
 const LABEL_TARGET_PX: f32 = 48.0;
-const DRAG_ZOOM_SENS: f32 = 0.004;
 
 pub struct AxisYLabelCanvas<'a> {
     pub linked_step: Option<i64>,
@@ -30,62 +28,7 @@ impl AxisYLabelCanvas<'_> {
 }
 
 impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
-    type State = super::AxisState;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: &iced::Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        match event {
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let p = cursor.position_over(bounds)?;
-                let click = mouse::Click::new(p, mouse::Button::Left, state.previous_click);
-                state.previous_click = Some(click);
-
-                if click.kind() == mouse::click::Kind::Double {
-                    state.interaction = AxisInteraction::None;
-                    return Some(canvas::Action::publish(Message::AxisYDoubleClicked));
-                }
-
-                state.interaction = AxisInteraction::Panning {
-                    last_position: p,
-                    zoom_anchor: None,
-                };
-                None
-            }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                state.interaction = AxisInteraction::None;
-                None
-            }
-            iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if let AxisInteraction::Panning { last_position, .. } = &mut state.interaction {
-                    let delta_px = *position - *last_position;
-                    *last_position = *position;
-
-                    let factor = (-delta_px.y * DRAG_ZOOM_SENS).exp().clamp(0.01, 100.0);
-
-                    Some(canvas::Action::publish(Message::ScrolledAxisY {
-                        factor,
-                        cursor_y: bounds.height * 0.5, // anchor at viewport center
-                    }))
-                } else {
-                    None
-                }
-            }
-            iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let p = cursor.position_in(bounds)?;
-
-                Some(canvas::Action::publish(Message::ScrolledAxisY {
-                    factor: super::wheel_zoom_factor(*delta),
-                    cursor_y: p.y,
-                }))
-            }
-            _ => None,
-        }
-    }
+    type State = ();
 
     fn draw(
         &self,
@@ -199,22 +142,6 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
         });
 
         vec![tick_labels]
-    }
-
-    fn mouse_interaction(
-        &self,
-        state: &Self::State,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> mouse::Interaction {
-        if cursor.position_over(bounds).is_some() {
-            match state.interaction {
-                AxisInteraction::Panning { .. } => mouse::Interaction::Grabbing,
-                _ => mouse::Interaction::ResizingVertically,
-            }
-        } else {
-            mouse::Interaction::default()
-        }
     }
 }
 

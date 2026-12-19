@@ -7,11 +7,11 @@ pub mod view;
 
 pub use instance::InstanceBuilder;
 
-use crate::widget::chart::heatmap::scene::{InteractionKind, Scene};
+use crate::widget::chart::heatmap::scene::Scene;
+use crate::widget::chart::heatmap::ui::CanvasCaches;
 use crate::widget::chart::heatmap::ui::axisx::AxisXLabelCanvas;
 use crate::widget::chart::heatmap::ui::axisy::AxisYLabelCanvas;
 use crate::widget::chart::heatmap::ui::overlay::OverlayCanvas;
-use crate::widget::chart::heatmap::ui::{AxisInteraction, CanvasCaches};
 
 use self::layout::HeatmapLayout;
 use crate::widget::chart::PANEL_SPLITTER_HEIGHT;
@@ -22,8 +22,8 @@ use enum_map::EnumMap;
 use exchange::TickerInfo;
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout as iced_layout, renderer};
+use iced::widget::canvas;
 use iced::widget::shader::Program;
-use iced::widget::{canvas, shader};
 use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 use iced_core::mouse::{Click, click};
 use iced_core::renderer::Quad;
@@ -122,17 +122,42 @@ impl<'a> HeatmapShaderWidget<'a> {
 
 #[derive(Default)]
 struct State {
-    scene_state: <Scene as shader::Program<Message>>::State,
-    x_axis_state: <AxisXLabelCanvas<'static> as canvas::Program<Message>>::State,
-    pub y_axis_state: <AxisYLabelCanvas<'static> as canvas::Program<Message>>::State,
-    overlay_state: <OverlayCanvas<'static> as canvas::Program<Message>>::State,
+    x_click: Option<Click>,
+    y_click: Option<Click>,
     last_bounds: Option<(Rectangle, Rectangle)>,
-    panel_drag: Option<PanelDrag>,
+    gesture: Option<Gesture>,
     indicator_axis_clicks: EnumMap<HeatmapPanel, Option<Click>>,
     was_cursor_in_stack: bool,
 }
 
-enum PanelDrag {
+impl State {
+    fn axis_pointer(&self, over_x: bool, over_y: bool) -> Option<mouse::Interaction> {
+        use mouse::Interaction;
+        match self.gesture {
+            Some(Gesture::ZoomX { .. }) => Some(if over_x {
+                Interaction::Grabbing
+            } else {
+                Interaction::default()
+            }),
+            _ if over_x => Some(Interaction::ResizingHorizontally),
+            Some(Gesture::ZoomY(_)) => Some(if over_y {
+                Interaction::Grabbing
+            } else {
+                Interaction::default()
+            }),
+            _ if over_y => Some(Interaction::ResizingVertically),
+            _ => None,
+        }
+    }
+}
+
+enum Gesture {
+    Pan(Point),
+    ZoomX {
+        last: f32,
+        anchor: f32,
+    },
+    ZoomY(f32),
     Splitter(usize),
     TimePan(iced::Point),
     IndicatorY {
@@ -143,18 +168,248 @@ enum PanelDrag {
     },
 }
 
-impl State {
-    fn apply_action(shell: &mut Shell<'_, Message>, action: iced::widget::canvas::Action<Message>) {
-        let (message, redraw_request, event_status) = action.into_inner();
+fn double_click(previous: &mut Option<Click>, position: Point) -> bool {
+    let click = Click::new(position, mouse::Button::Left, *previous);
+    *previous = Some(click);
+    click.kind() == click::Kind::Double
+}
 
-        shell.request_redraw_at(redraw_request);
+fn wheel_notches(delta: mouse::ScrollDelta, pixels: f32) -> f32 {
+    match delta {
+        mouse::ScrollDelta::Lines { y, .. } => y,
+        mouse::ScrollDelta::Pixels { y, .. } => y / pixels,
+    }
+    .clamp(-6.0, 6.0)
+}
 
-        if let Some(message) = message {
-            shell.publish(message);
+impl HeatmapShaderWidget<'_> {
+    fn drag(
+        &self,
+        gesture: &mut Gesture,
+        position: Point,
+        geometry: &HeatmapLayout,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let stack_bounds = geometry.stack_bounds();
+        let regions = &geometry.indicators;
+        match gesture {
+            Gesture::Pan(last) => {
+                if cursor.position_over(geometry.plot).is_some() {
+                    let delta = position - *last;
+                    *last = position;
+                    shell.publish(Message::PanDeltaPx(delta));
+                }
+            }
+            Gesture::ZoomX { last, anchor } => {
+                let delta = position.x - *last;
+                *last = position.x;
+                let factor = (-delta * 1.5 / stack_bounds.width.max(200.0))
+                    .exp()
+                    .clamp(0.01, 100.0);
+                shell.publish(Message::ScrolledAxisX {
+                    factor,
+                    cursor_x: *anchor,
+                });
+            }
+            Gesture::ZoomY(last) => {
+                let delta = position.y - *last;
+                *last = position.y;
+                let factor = (-delta * 0.004).exp().clamp(0.01, 100.0);
+                shell.publish(Message::ScrolledAxisY {
+                    factor,
+                    cursor_y: geometry.y_axis.height * 0.5,
+                });
+            }
+            Gesture::TimePan(last) => {
+                shell.publish(Message::PanDeltaPx(Vector::new(position.x - last.x, 0.0)));
+                *last = position;
+                shell.capture_event();
+            }
+
+            Gesture::Splitter(index) => {
+                let usable = geometry.plot.height
+                    + regions
+                        .iter()
+                        .map(|region| region.bounds.height)
+                        .sum::<f32>();
+
+                if let Some(split) = super::split_ratio_from_cursor(
+                    position.y - stack_bounds.y,
+                    *index,
+                    regions.len() + 1,
+                    usable,
+                    PANEL_SPLITTER_HEIGHT,
+                ) {
+                    shell.publish(Message::PanelSplitChanged {
+                        index: *index,
+                        split,
+                    });
+                }
+
+                shell.capture_event();
+            }
+
+            Gesture::IndicatorY {
+                kind,
+                origin,
+                initial_range,
+                bounds,
+            } => {
+                let delta = (origin.y - position.y).round() * 0.1;
+
+                if let Some(range) = self.indicator_panels[*kind].zoom_range(
+                    *initial_range,
+                    0.5,
+                    delta,
+                    bounds.height,
+                    self.pixel_ratio,
+                    kind.value_scale(self.indicators.config(), self.ticker_info),
+                ) {
+                    shell.publish(Message::IndicatorYRangeChanged {
+                        kind: *kind,
+                        range: Some(range),
+                    });
+                }
+
+                shell.capture_event();
+            }
+        }
+    }
+
+    fn press(
+        &self,
+        state: &mut State,
+        geometry: &HeatmapLayout,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        state.gesture = None;
+        if let Some(region) = geometry.indicator_axis_at(cursor)
+            && let Some(position) = cursor.position()
+        {
+            let kind = region.kind;
+            let bounds = region.bounds;
+            if double_click(&mut state.indicator_axis_clicks[kind], position) {
+                shell.publish(Message::IndicatorYRangeChanged { kind, range: None });
+            } else if let Some(initial_range) = self.indicator_panels[kind].range(
+                kind.value_scale(self.indicators.config(), self.ticker_info),
+                bounds.height,
+                self.pixel_ratio,
+            ) {
+                state.gesture = Some(Gesture::IndicatorY {
+                    kind,
+                    origin: position,
+                    initial_range,
+                    bounds,
+                });
+            }
+
+            shell.capture_event();
+            return;
         }
 
-        if event_status == iced::event::Status::Captured {
+        if let Some(index) = geometry.splitter_at(cursor) {
+            state.gesture = Some(Gesture::Splitter(index));
             shell.capture_event();
+            return;
+        }
+
+        if geometry.indicator_plot_at(cursor).is_some() {
+            state.gesture = cursor.position().map(Gesture::TimePan);
+            shell.capture_event();
+            return;
+        }
+        if let Some(p) = cursor.position_over(geometry.x_axis) {
+            if double_click(&mut state.x_click, p) {
+                shell.publish(Message::AxisXDoubleClicked);
+            } else {
+                let width = geometry.stack_bounds().width;
+                let anchor = if self.x_axis.is_x0_visible == Some(true) {
+                    self.scene.camera.chart_to_screen_x(0.0, width)
+                } else {
+                    width
+                };
+                state.gesture = Some(Gesture::ZoomX { last: p.x, anchor });
+            }
+        } else if let Some(p) = cursor.position_over(geometry.y_axis) {
+            if double_click(&mut state.y_click, p) {
+                shell.publish(Message::AxisYDoubleClicked);
+            } else {
+                state.gesture = Some(Gesture::ZoomY(p.y));
+            }
+        } else if let Some(p) = cursor.position_over(geometry.plot) {
+            if ui::paused_control_hovered(self.overlay.is_paused, Some(geometry.plot), cursor) {
+                shell.publish(Message::PauseBtnClicked);
+            } else {
+                state.gesture = Some(Gesture::Pan(p));
+            }
+        }
+    }
+
+    fn wheel(
+        &self,
+        delta: mouse::ScrollDelta,
+        geometry: &HeatmapLayout,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if let Some(region) = geometry.indicator_axis_at(cursor)
+            && let Some(position) = cursor.position()
+        {
+            let kind = region.kind;
+            let bounds = region.bounds;
+            let delta = wheel_notches(delta, 40.0);
+            let panel = &self.indicator_panels[kind];
+
+            if delta.abs() > f32::EPSILON
+                && let Some(initial) = panel.range(
+                    kind.value_scale(self.indicators.config(), self.ticker_info),
+                    bounds.height,
+                    self.pixel_ratio,
+                )
+                && let Some(range) = panel.zoom_range(
+                    initial,
+                    f64::from(1.0 - (position.y - bounds.y) / bounds.height.max(1.0)),
+                    delta,
+                    bounds.height,
+                    self.pixel_ratio,
+                    kind.value_scale(self.indicators.config(), self.ticker_info),
+                )
+            {
+                shell.publish(Message::IndicatorYRangeChanged {
+                    kind,
+                    range: Some(range),
+                });
+            }
+
+            shell.capture_event();
+            return;
+        }
+        if geometry.indicator_plot_at(cursor).is_some()
+            && let Some(position) = cursor.position()
+        {
+            shell.publish(Message::ScrolledAxisX {
+                factor: ui::wheel_zoom_factor(delta),
+                cursor_x: position.x - geometry.plot.x,
+            });
+            shell.capture_event();
+        } else if let Some(p) = cursor.position_in(geometry.x_axis) {
+            shell.publish(Message::ScrolledAxisX {
+                factor: ui::wheel_zoom_factor(delta),
+                cursor_x: p.x,
+            });
+        } else if let Some(p) = cursor.position_in(geometry.y_axis) {
+            shell.publish(Message::ScrolledAxisY {
+                factor: ui::wheel_zoom_factor(delta),
+                cursor_y: p.y,
+            });
+        } else if let Some(p) = cursor.position_in(geometry.plot) {
+            let notches = wheel_notches(delta, 120.0);
+            shell.publish(Message::ZoomAt {
+                factor: 1.08_f32.powf(notches).clamp(0.01, 100.0),
+                cursor: p,
+            });
         }
     }
 }
@@ -210,14 +465,8 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
-        use iced::widget::canvas::Program as _;
-
         let geometry = HeatmapLayout::from_layout(layout, self.indicators);
         let plot_bounds = geometry.plot;
-        let y_axis_bounds = geometry.y_axis;
-        let x_axis_bounds = geometry.x_axis;
-
-        let regions = &geometry.indicators;
         let stack_bounds = geometry.stack_bounds();
         self.x_axis.plot_bounds = Some(stack_bounds);
         let state = tree.state.downcast_mut::<State>();
@@ -248,254 +497,27 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             state.was_cursor_in_stack = cursor_pos.is_some();
         }
 
-        let over_x = cursor.position_over(x_axis_bounds).is_some();
-        let over_y = cursor.position_over(y_axis_bounds).is_some();
-        let over_plot = cursor.position_over(plot_bounds).is_some();
-
-        if matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-        ) {
-            if state.panel_drag.take().is_some() {
-                shell.capture_event();
-            }
-        } else {
-            if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
-                match &mut state.panel_drag {
-                    Some(PanelDrag::TimePan(last)) => {
-                        shell.publish(Message::PanDeltaPx(Vector::new(position.x - last.x, 0.0)));
-                        *last = *position;
-                        shell.capture_event();
-                        return;
-                    }
-
-                    Some(PanelDrag::Splitter(index)) => {
-                        let usable = plot_bounds.height
-                            + regions
-                                .iter()
-                                .map(|region| region.bounds.height)
-                                .sum::<f32>();
-
-                        if let Some(split) = super::split_ratio_from_cursor(
-                            position.y - stack_bounds.y,
-                            *index,
-                            regions.len() + 1,
-                            usable,
-                            PANEL_SPLITTER_HEIGHT,
-                        ) {
-                            shell.publish(Message::PanelSplitChanged {
-                                index: *index,
-                                split,
-                            });
-                        }
-
-                        shell.capture_event();
-                        return;
-                    }
-
-                    Some(PanelDrag::IndicatorY {
-                        kind,
-                        origin,
-                        initial_range,
-                        bounds,
-                    }) => {
-                        let delta = (origin.y - position.y).round() * 0.1;
-
-                        if let Some(range) = self.indicator_panels[*kind].zoom_range(
-                            *initial_range,
-                            0.5,
-                            delta,
-                            bounds.height,
-                            self.pixel_ratio,
-                            kind.value_scale(self.indicators.config(), self.ticker_info),
-                        ) {
-                            shell.publish(Message::IndicatorYRangeChanged {
-                                kind: *kind,
-                                range: Some(range),
-                            });
-                        }
-
-                        shell.capture_event();
-                        return;
-                    }
-                    None => {}
-                }
-            }
-
-            if matches!(
-                event,
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-            ) {
-                if let Some(region) = geometry.indicator_axis_at(cursor)
-                    && let Some(position) = cursor.position()
-                {
-                    let kind = region.kind;
-                    let bounds = region.bounds;
-                    let click = Click::new(
-                        position,
-                        mouse::Button::Left,
-                        state.indicator_axis_clicks[kind],
-                    );
-                    state.indicator_axis_clicks[kind] = Some(click);
-
-                    if click.kind() == click::Kind::Double {
-                        state.panel_drag = None;
-                        shell.publish(Message::IndicatorYRangeChanged { kind, range: None });
-                    } else if let Some(initial_range) = self.indicator_panels[kind].range(
-                        kind.value_scale(self.indicators.config(), self.ticker_info),
-                        bounds.height,
-                        self.pixel_ratio,
-                    ) {
-                        state.panel_drag = Some(PanelDrag::IndicatorY {
-                            kind,
-                            origin: position,
-                            initial_range,
-                            bounds,
-                        });
-                    }
-
+        match event {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if matches!(
+                    state.gesture.take(),
+                    Some(Gesture::TimePan(_) | Gesture::Splitter(_) | Gesture::IndicatorY { .. })
+                ) {
                     shell.capture_event();
-                    return;
-                }
-
-                if let Some(index) = geometry.splitter_at(cursor) {
-                    state.panel_drag = Some(PanelDrag::Splitter(index));
-                    shell.capture_event();
-                    return;
-                }
-
-                if geometry.indicator_plot_at(cursor).is_some() {
-                    state.panel_drag = cursor.position().map(PanelDrag::TimePan);
-                    shell.capture_event();
-                    return;
                 }
             }
-
-            if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
-                && let Some(region) = geometry.indicator_axis_at(cursor)
-                && let Some(position) = cursor.position()
-            {
-                let kind = region.kind;
-                let bounds = region.bounds;
-                let delta = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => *y,
-                    mouse::ScrollDelta::Pixels { y, .. } => *y / 40.0,
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some(gesture) = &mut state.gesture {
+                    self.drag(gesture, *position, &geometry, cursor, shell);
                 }
-                .clamp(-6.0, 6.0);
-                let panel = &self.indicator_panels[kind];
-
-                if delta.abs() > f32::EPSILON
-                    && let Some(initial) = panel.range(
-                        kind.value_scale(self.indicators.config(), self.ticker_info),
-                        bounds.height,
-                        self.pixel_ratio,
-                    )
-                    && let Some(range) = panel.zoom_range(
-                        initial,
-                        f64::from(1.0 - (position.y - bounds.y) / bounds.height.max(1.0)),
-                        delta,
-                        bounds.height,
-                        self.pixel_ratio,
-                        kind.value_scale(self.indicators.config(), self.ticker_info),
-                    )
-                {
-                    shell.publish(Message::IndicatorYRangeChanged {
-                        kind,
-                        range: Some(range),
-                    });
-                }
-
-                shell.capture_event();
-                return;
             }
-
-            if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
-                && geometry.indicator_plot_at(cursor).is_some()
-                && let Some(position) = cursor.position()
-            {
-                shell.publish(Message::ScrolledAxisX {
-                    factor: ui::wheel_zoom_factor(*delta),
-                    cursor_x: position.x - plot_bounds.x,
-                });
-                shell.capture_event();
-                return;
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                self.press(state, &geometry, cursor, shell);
             }
-        }
-
-        let x_dragging = matches!(
-            state.x_axis_state.interaction,
-            AxisInteraction::Panning { .. }
-        );
-        let y_dragging = matches!(
-            state.y_axis_state.interaction,
-            AxisInteraction::Panning { .. }
-        );
-        let plot_dragging = matches!(state.scene_state.kind, InteractionKind::Panning { .. });
-
-        // If user releases outside the original bounds, we still want to reset panning state
-        let is_release = matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-        );
-
-        if is_release {
-            if let Some(a) =
-                self.x_axis
-                    .update(&mut state.x_axis_state, event, x_axis_bounds, cursor)
-            {
-                State::apply_action(shell, a);
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                self.wheel(*delta, &geometry, cursor, shell)
             }
-
-            if let Some(a) =
-                self.y_axis
-                    .update(&mut state.y_axis_state, event, y_axis_bounds, cursor)
-            {
-                State::apply_action(shell, a);
-            }
-
-            if let Some(a) = self
-                .scene
-                .update(&mut state.scene_state, event, plot_bounds, cursor)
-            {
-                State::apply_action(shell, a);
-            }
-
-            if let Some(a) =
-                self.overlay
-                    .update(&mut state.overlay_state, event, plot_bounds, cursor)
-            {
-                State::apply_action(shell, a);
-            }
-
-            return;
-        }
-
-        if (over_x || x_dragging)
-            && let Some(a) =
-                self.x_axis
-                    .update(&mut state.x_axis_state, event, x_axis_bounds, cursor)
-        {
-            State::apply_action(shell, a);
-        } else if (over_y || y_dragging)
-            && let Some(a) =
-                self.y_axis
-                    .update(&mut state.y_axis_state, event, y_axis_bounds, cursor)
-        {
-            State::apply_action(shell, a);
-        } else if over_plot || plot_dragging {
-            if let Some(a) = self
-                .scene
-                .update(&mut state.scene_state, event, plot_bounds, cursor)
-            {
-                State::apply_action(shell, a);
-            }
-
-            if let Some(a) =
-                self.overlay
-                    .update(&mut state.overlay_state, event, plot_bounds, cursor)
-            {
-                State::apply_action(shell, a);
-            }
+            _ => {}
         }
     }
 
@@ -556,10 +578,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             use iced_wgpu::primitive::Renderer;
 
             // 1) Shader
-            renderer.draw_primitive(
-                plot_bounds,
-                self.scene.draw(&state.scene_state, cursor, plot_bounds),
-            );
+            renderer.draw_primitive(plot_bounds, self.scene.draw(&(), cursor, plot_bounds));
         }
 
         {
@@ -575,9 +594,13 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             // 2) Overlay canvas on top of shader (same bounds)
             renderer.with_layer(plot_bounds, |renderer| {
                 renderer.with_translation(Vector::new(plot_bounds.x, plot_bounds.y), |renderer| {
-                    for layer in
-                        overlay.draw(&state.overlay_state, renderer, theme, plot_bounds, cursor)
-                    {
+                    for layer in overlay.draw(
+                        &matches!(state.gesture, Some(Gesture::Pan(_))),
+                        renderer,
+                        theme,
+                        plot_bounds,
+                        cursor,
+                    ) {
                         renderer.draw_geometry(layer);
                     }
                 });
@@ -585,16 +608,12 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
 
             // 3) Axes canvases
             renderer.with_translation(Vector::new(x_axis_bounds.x, x_axis_bounds.y), |renderer| {
-                for layer in
-                    x_axis.draw(&state.x_axis_state, renderer, theme, x_axis_bounds, cursor)
-                {
+                for layer in x_axis.draw(&(), renderer, theme, x_axis_bounds, cursor) {
                     renderer.draw_geometry(layer);
                 }
             });
             renderer.with_translation(Vector::new(y_axis_bounds.x, y_axis_bounds.y), |renderer| {
-                for layer in
-                    y_axis.draw(&state.y_axis_state, renderer, theme, y_axis_bounds, cursor)
-                {
+                for layer in y_axis.draw(&(), renderer, theme, y_axis_bounds, cursor) {
                     renderer.draw_geometry(layer);
                 }
             });
@@ -747,8 +766,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
-        use iced::widget::canvas::Program as _;
-
         let geometry = HeatmapLayout::from_layout(layout, self.indicators);
         let plot_bounds = geometry.plot;
         let y_axis_bounds = geometry.y_axis;
@@ -756,43 +773,33 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
 
         let state = tree.state.downcast_ref::<State>();
 
-        if matches!(state.panel_drag, Some(PanelDrag::Splitter(_)))
+        if matches!(state.gesture, Some(Gesture::Splitter(_)))
             || geometry.splitter_at(cursor).is_some()
         {
             return mouse::Interaction::ResizingVertically;
         }
-        if matches!(state.panel_drag, Some(PanelDrag::IndicatorY { .. }))
+        if matches!(state.gesture, Some(Gesture::IndicatorY { .. }))
             || geometry.indicator_axis_at(cursor).is_some()
         {
             return mouse::Interaction::ResizingVertically;
         }
-        if matches!(state.panel_drag, Some(PanelDrag::TimePan(_))) {
+        if matches!(state.gesture, Some(Gesture::TimePan(_))) {
             return mouse::Interaction::Grabbing;
         }
         if geometry.indicator_plot_at(cursor).is_some() {
             return mouse::Interaction::Crosshair;
         }
-        let over_x = cursor.position_over(x_axis_bounds).is_some();
-        let over_y = cursor.position_over(y_axis_bounds).is_some();
-
-        let x_dragging = matches!(
-            state.x_axis_state.interaction,
-            AxisInteraction::Panning { .. }
-        );
-        let y_dragging = matches!(
-            state.y_axis_state.interaction,
-            AxisInteraction::Panning { .. }
-        );
-
-        if over_x || x_dragging {
-            self.x_axis
-                .mouse_interaction(&state.x_axis_state, x_axis_bounds, cursor)
-        } else if over_y || y_dragging {
-            self.y_axis
-                .mouse_interaction(&state.y_axis_state, y_axis_bounds, cursor)
+        if let Some(pointer) =
+            state.axis_pointer(cursor.is_over(x_axis_bounds), cursor.is_over(y_axis_bounds))
+        {
+            pointer
         } else {
-            self.overlay
-                .mouse_interaction(&state.overlay_state, plot_bounds, cursor)
+            canvas::Program::mouse_interaction(
+                &self.overlay,
+                &matches!(state.gesture, Some(Gesture::Pan(_))),
+                plot_bounds,
+                cursor,
+            )
         }
     }
 }

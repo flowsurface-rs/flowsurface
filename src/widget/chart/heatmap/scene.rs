@@ -22,10 +22,6 @@ use iced::widget::shader::{self, Viewport};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const PX_PER_NOTCH: f32 = 120.0;
-const ZOOM_BASE_PER_NOTCH: f32 = 1.08;
-const MAX_ABS_NOTCHES_PER_EVENT: f32 = 6.0;
-
 #[derive(Clone, Debug)]
 pub struct HeatmapColumnCpu {
     pub x: u32,              // ring x index to update
@@ -208,63 +204,8 @@ impl Scene {
 }
 
 impl shader::Program<Message> for Scene {
-    type State = Interaction;
+    type State = ();
     type Primitive = Primitive;
-
-    fn update(
-        &self,
-        interaction: &mut Interaction,
-        event: &iced::Event,
-        bounds: Rectangle,
-        cursor: iced_core::mouse::Cursor,
-    ) -> Option<shader::Action<Message>> {
-        match event {
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let cursor_in_abs = cursor.position_over(bounds)?;
-
-                *interaction = Interaction {
-                    last_bounds: interaction.last_bounds,
-                    kind: InteractionKind::Panning {
-                        last_position: cursor_in_abs,
-                    },
-                };
-                None
-            }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                interaction.kind = InteractionKind::None;
-                None
-            }
-            iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let cursor_in_relative = cursor.position_in(bounds)?;
-
-                let notches: f32 = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => *y,
-                    mouse::ScrollDelta::Pixels { y, .. } => *y / PX_PER_NOTCH,
-                }
-                .clamp(-MAX_ABS_NOTCHES_PER_EVENT, MAX_ABS_NOTCHES_PER_EVENT);
-
-                let factor = ZOOM_BASE_PER_NOTCH.powf(notches).clamp(0.01, 100.0);
-
-                Some(shader::Action::publish(Message::ZoomAt {
-                    factor,
-                    cursor: cursor_in_relative,
-                }))
-            }
-            iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if let InteractionKind::Panning { last_position } = &mut interaction.kind
-                    && cursor.position_over(bounds).is_some()
-                {
-                    let delta_px = *position - *last_position;
-                    *last_position = *position;
-
-                    Some(shader::Action::publish(Message::PanDeltaPx(delta_px)))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
 
     fn draw(
         &self,
@@ -283,16 +224,6 @@ impl shader::Program<Message> for Scene {
             heatmap_upload: self.heatmap_upload.clone(),
             uploaded_generation: self.uploaded_generation.clone(),
         }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _interaction: &Interaction,
-        _bounds: Rectangle,
-        _cursor: iced_core::mouse::Cursor,
-    ) -> iced_core::mouse::Interaction {
-        // NOTE: this gets overridden by the overlay widget in heatmap/widget.rs
-        iced_core::mouse::Interaction::default()
     }
 }
 
@@ -347,19 +278,4 @@ impl shader::Pipeline for Pipeline {
 fn next_scene_id() -> u64 {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-#[derive(Debug, Default)]
-pub struct Interaction {
-    pub last_bounds: Rectangle,
-    pub kind: InteractionKind,
-}
-
-#[derive(Debug, Default)]
-pub enum InteractionKind {
-    #[default]
-    None,
-    Panning {
-        last_position: iced::Point,
-    },
 }

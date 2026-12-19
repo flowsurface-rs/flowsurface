@@ -31,15 +31,6 @@ const PAUSED_CTRL_ICON_GAP_PX: f32 = 6.0;
 const PAUSED_CTRL_LABEL_TEXT_SIZE: f32 = style::text_size::SMALL;
 const PAUSED_CTRL_BG_PAD_X: f32 = 6.0;
 
-#[derive(Debug, Default)]
-pub enum Interaction {
-    #[default]
-    Hovering,
-    Panning {
-        last_position: iced::Point,
-    },
-}
-
 #[derive(Debug, Clone, Copy)]
 struct TooltipLayout {
     rect: Rectangle,
@@ -158,39 +149,10 @@ pub struct OverlayCanvas<'a> {
 }
 
 impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
-    type State = Interaction;
-
-    fn update(
-        &self,
-        interaction: &mut Interaction,
-        event: &iced::Event,
-        bounds: Rectangle,
-        cursor: iced_core::mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        match event {
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if let Some(cursor_in_abs) = cursor.position_over(bounds) {
-                    if self.is_paused && self.paused_control_contains(bounds, cursor_in_abs) {
-                        return Some(canvas::Action::publish(Message::PauseBtnClicked));
-                    }
-
-                    *interaction = Interaction::Panning {
-                        last_position: cursor_in_abs,
-                    };
-                }
-                None
-            }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                *interaction = Interaction::Hovering;
-                None
-            }
-            _ => None,
-        }
-    }
-
+    type State = bool;
     fn draw(
         &self,
-        interaction: &Interaction,
+        panning: &bool,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -367,7 +329,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
             let x = (snap_px_x.round() + 0.5).clamp(0.0, bounds.width);
             let y = (snap_px_y.round() + 0.5).clamp(0.0, bounds.height);
 
-            if let Interaction::Panning { .. } = interaction {
+            if *panning {
                 self.draw_full_crosshair(frame, theme, bounds, x, y);
                 return;
             }
@@ -471,7 +433,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
     fn mouse_interaction(
         &self,
-        interaction: &Interaction,
+        panning: &bool,
         bounds: iced::Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
@@ -480,7 +442,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 return mouse::Interaction::Pointer;
             }
 
-            if let Interaction::Panning { .. } = interaction {
+            if *panning {
                 mouse::Interaction::Grabbing
             } else {
                 mouse::Interaction::Crosshair

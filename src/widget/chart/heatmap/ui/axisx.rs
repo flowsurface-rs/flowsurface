@@ -1,12 +1,9 @@
-use super::AxisInteraction;
 use crate::widget::chart::heatmap::{Message, ui::AXIS_TEXT_SIZE, view::TimeView};
 use data::config::timezone::TimeLabelKind;
 
 use iced::{Rectangle, Renderer, Theme, widget::canvas};
 use iced_core::mouse;
 
-const MIN_DRAG_ZOOM_WIDTH_PX: f32 = 200.0;
-const DRAG_ZOOM_SENS: f32 = 1.5;
 const APPROX_CHAR_WIDTH_RATIO: f32 = 0.62;
 const DRAW_MARGIN_EXTRA_PX: f32 = 6.0;
 const TARGET_LABEL_SPACING_PX: f32 = 110.0;
@@ -26,85 +23,7 @@ pub struct AxisXLabelCanvas<'a> {
 }
 
 impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
-    type State = super::AxisState;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: &iced::Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        match event {
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let p = cursor.position_over(bounds)?;
-
-                // Double-click detection uses global cursor position + previous click.
-                if let Some(global_pos) = cursor.position() {
-                    let new_click =
-                        mouse::Click::new(global_pos, mouse::Button::Left, state.previous_click);
-                    let is_double = new_click.kind() == iced_core::mouse::click::Kind::Double;
-
-                    state.previous_click = Some(new_click);
-
-                    if is_double {
-                        state.interaction = AxisInteraction::None;
-                        return Some(canvas::Action::publish(Message::AxisXDoubleClicked));
-                    }
-                } else {
-                    state.previous_click = None;
-                }
-
-                let width = self.plot_bounds.map(|r| r.width).unwrap_or(bounds.width);
-                let zoom_anchor = Some(if self.is_x0_visible == Some(true) {
-                    self.time.camera.chart_to_screen_x(0., width)
-                } else {
-                    width
-                });
-
-                state.interaction = AxisInteraction::Panning {
-                    last_position: p,
-                    zoom_anchor,
-                };
-
-                None
-            }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                state.interaction = AxisInteraction::None;
-                None
-            }
-            iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if let AxisInteraction::Panning {
-                    last_position,
-                    zoom_anchor,
-                } = &mut state.interaction
-                {
-                    let delta_px = *position - *last_position;
-                    *last_position = *position;
-
-                    let vw = self.plot_bounds.map(|r| r.width).unwrap_or(bounds.width);
-                    let factor = (-delta_px.x * DRAG_ZOOM_SENS / vw.max(MIN_DRAG_ZOOM_WIDTH_PX))
-                        .exp()
-                        .clamp(0.01, 100.0);
-
-                    zoom_anchor.map(|cursor_x| {
-                        canvas::Action::publish(Message::ScrolledAxisX { factor, cursor_x })
-                    })
-                } else {
-                    None
-                }
-            }
-            iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let cursor_rel_pos = cursor.position_in(bounds)?;
-
-                Some(canvas::Action::publish(Message::ScrolledAxisX {
-                    factor: super::wheel_zoom_factor(*delta),
-                    cursor_x: cursor_rel_pos.x,
-                }))
-            }
-            _ => None,
-        }
-    }
+    type State = ();
 
     fn draw(
         &self,
@@ -270,22 +189,6 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
         });
 
         vec![labels]
-    }
-
-    fn mouse_interaction(
-        &self,
-        state: &Self::State,
-        bounds: Rectangle,
-        cursor: iced_core::mouse::Cursor,
-    ) -> iced_core::mouse::Interaction {
-        if cursor.position_over(bounds).is_some() {
-            match state.interaction {
-                AxisInteraction::Panning { .. } => iced_core::mouse::Interaction::Grabbing,
-                _ => iced_core::mouse::Interaction::ResizingHorizontally,
-            }
-        } else {
-            iced_core::mouse::Interaction::default()
-        }
     }
 }
 

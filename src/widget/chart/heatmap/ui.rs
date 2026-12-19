@@ -16,31 +16,6 @@ const PAUSED_CTRL_BG_PAD_X: f32 = 6.0;
 const PAUSED_CTRL_BG_PAD_Y: f32 = 3.0;
 const PAUSED_CTRL_LABEL_WIDTH_FACTOR: f32 = 0.62;
 
-#[derive(Debug, Default, Clone, Copy)]
-pub enum AxisInteraction {
-    #[default]
-    None,
-    Panning {
-        last_position: iced::Point,
-        zoom_anchor: Option<f32>,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct AxisState {
-    pub interaction: AxisInteraction,
-    pub previous_click: Option<iced_core::mouse::Click>,
-}
-
-impl Default for AxisState {
-    fn default() -> Self {
-        Self {
-            interaction: AxisInteraction::None,
-            previous_click: None,
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct CanvasCaches {
     pub y_axis: iced::widget::canvas::Cache,
@@ -186,7 +161,7 @@ pub(super) fn wheel_zoom_factor(delta: iced_core::mouse::ScrollDelta) -> f32 {
     (1.0 + amount).clamp(0.01, 100.0)
 }
 
-fn paused_control_hovered(
+pub(super) fn paused_control_hovered(
     is_paused: bool,
     plot_bounds: Option<iced::Rectangle>,
     cursor: iced_core::mouse::Cursor,
