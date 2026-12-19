@@ -1,4 +1,4 @@
-use super::history::DrawingHistory;
+use super::history::{Direction, History, next_edit_seq};
 use super::toolbar::{self, FloatingToolbarEvent, FloatingToolbarState};
 use crate::style;
 use crate::theme::ThemeAccents;
@@ -250,7 +250,8 @@ impl DrawingUpdate {
 
 #[derive(Default)]
 pub(super) struct DrawingState {
-    history: DrawingHistory,
+    history: History<DrawingEditState>,
+    pending: Option<DrawingEditState>,
     pub(super) tools: DrawingTools,
     pub(super) floating_toolbar: FloatingToolbarState,
 }
@@ -276,9 +277,8 @@ impl DrawingState {
                 | DrawingMessage::DeleteDrawing(_)
                 | DrawingMessage::DeleteAllDrawings),
             ) => {
-                let before = self.tools.edit_state();
-                let update = self.tools.update(message, settings);
-                return self.record_update(update, before);
+                self.begin_edit();
+                self.tools.update(message, settings)
             }
             Event::Tools(
                 message @ (DrawingMessage::SelectTool(_)
@@ -295,12 +295,29 @@ impl DrawingState {
                 DrawingUpdate::None
             }
         };
-        self.history.finish_if_idle(&self.tools);
-        update
+        self.complete_update(update)
     }
 
-    fn record_update(&mut self, update: DrawingUpdate, before: DrawingEditState) -> DrawingUpdate {
-        self.history.apply_update(update, before, &self.tools);
+    fn begin_edit(&mut self) {
+        self.pending.get_or_insert_with(|| self.tools.edit_state());
+    }
+
+    pub(super) fn finish_edit(&mut self) {
+        let Some(local) = self.pending.take() else {
+            return;
+        };
+        if self.tools.is_dragging() {
+            self.tools.interaction = DrawingInteraction::Idle;
+        }
+        if local != self.tools.edit_state() {
+            self.history.record(next_edit_seq(), local);
+        }
+    }
+
+    fn complete_update(&mut self, update: DrawingUpdate) -> DrawingUpdate {
+        if !self.tools.is_dragging() {
+            self.finish_edit();
+        }
         update
     }
 
@@ -309,61 +326,34 @@ impl DrawingState {
         event: KlineWidgetDrawingEvent,
         settings: &DrawingSettings,
     ) -> DrawingUpdate {
-        let update = match event {
-            KlineWidgetDrawingEvent::AnchorPressed(_)
-            | KlineWidgetDrawingEvent::DragStarted { .. } => {
-                let before = self.tools.edit_state();
-                let update = self.tools.handle_widget_drawing_event(event, settings);
-                return self.record_update(update, before);
-            }
-            KlineWidgetDrawingEvent::MagnetModifierChanged(_)
-            | KlineWidgetDrawingEvent::Selected(_)
-            | KlineWidgetDrawingEvent::MarqueeSelected(_)
-            | KlineWidgetDrawingEvent::AnchorMoved(_)
-            | KlineWidgetDrawingEvent::DragMoved { .. }
-            | KlineWidgetDrawingEvent::DragFinished { .. }
-            | KlineWidgetDrawingEvent::MeasureClick(_)
-            | KlineWidgetDrawingEvent::MeasureMove(_)
-            | KlineWidgetDrawingEvent::MeasureCanceled
-            | KlineWidgetDrawingEvent::DraftCanceled => {
-                self.tools.handle_widget_drawing_event(event, settings)
-            }
-        };
-        self.history.finish_if_idle(&self.tools);
-        update
+        if matches!(
+            event,
+            KlineWidgetDrawingEvent::AnchorPressed(_) | KlineWidgetDrawingEvent::DragStarted { .. }
+        ) {
+            self.begin_edit();
+        }
+        let update = self.tools.handle_widget_drawing_event(event, settings);
+        self.complete_update(update)
     }
 
     pub(super) fn handle_escape(&mut self) -> DrawingUpdate {
         let update = self.tools.handle_escape();
-        self.history.finish_if_idle(&self.tools);
-        update
-    }
-
-    pub(super) fn finish_pending_edit(&mut self) {
-        self.history.finish_drawing(|| self.tools.edit_state());
+        self.complete_update(update)
     }
 
     pub(super) fn clear_history(&mut self) {
-        self.history.clear();
+        self.pending = None;
+        self.history = History::default();
     }
 
-    pub(super) fn undo(&mut self) -> bool {
-        self.finish_pending_edit();
-        let Some(entry) = self.history.pop_undo() else {
+    pub(super) fn step(&mut self, direction: Direction) -> bool {
+        self.finish_edit();
+        if self.history.sequence(direction).is_none() {
             return false;
-        };
-        self.tools.restore_edit_state(entry.before.clone());
-        self.history.push_redo(entry);
-        true
-    }
-
-    pub(super) fn redo(&mut self) -> bool {
-        self.finish_pending_edit();
-        let Some(entry) = self.history.pop_redo() else {
-            return false;
-        };
-        self.tools.restore_edit_state(entry.after.clone());
-        self.history.push_undo(entry);
+        }
+        let mut state = self.tools.edit_state();
+        self.history.step(direction, &mut state);
+        self.tools.restore_edit_state(state);
         true
     }
 

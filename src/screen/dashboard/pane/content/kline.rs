@@ -381,16 +381,16 @@ impl KlineChart {
                         );
                     }
                     KlineWidgetEvent::UndoRequested => {
-                        result.action = self.undo_edit();
+                        self.step_history(history::Direction::Undo);
                     }
                     KlineWidgetEvent::RedoRequested => {
-                        result.action = self.redo_edit();
+                        self.step_history(history::Direction::Redo);
                     }
                     KlineWidgetEvent::EscapePressed => {
                         let _ = self.handle_escape();
                     }
                     KlineWidgetEvent::PrimaryScaleInversionRequested => {
-                        self.drawings.finish_pending_edit();
+                        self.drawings.finish_edit();
                         self.viewport.primary_scale_inverted =
                             !self.viewport.primary_scale_inverted;
                         self.render_invalidation.invalidate();
@@ -409,7 +409,7 @@ impl KlineChart {
                             }
                         }
                         PanelInteraction::SplitChanged { index, split } => {
-                            self.drawings.finish_pending_edit();
+                            self.drawings.finish_edit();
                             if self.indicators.composition.set_split(
                                 index,
                                 split,
@@ -420,7 +420,7 @@ impl KlineChart {
                             }
                         }
                         PanelInteraction::MoveUp { index } => {
-                            self.drawings.finish_pending_edit();
+                            self.drawings.finish_edit();
                             if index > 0 && self.indicators.composition.move_panel(index, index - 1)
                             {
                                 self.refresh_indicator_presentation();
@@ -428,7 +428,7 @@ impl KlineChart {
                             }
                         }
                         PanelInteraction::MoveDown { index } => {
-                            self.drawings.finish_pending_edit();
+                            self.drawings.finish_edit();
                             let target = index.saturating_add(1);
                             if target < self.indicators.composition.panels.len()
                                 && self.indicators.composition.move_panel(index, target)
@@ -473,7 +473,7 @@ impl KlineChart {
                         }
                     }
                     KlineWidgetEvent::PrimaryScaleModeCycleRequested => {
-                        self.drawings.finish_pending_edit();
+                        self.drawings.finish_edit();
                         if let Some(primary_panel_id) =
                             self.indicators.composition.primary_panel_id()
                             && let Some(panel) = self.indicators.composition.panel(primary_panel_id)
@@ -1465,7 +1465,7 @@ impl KlineChart {
     }
 
     fn set_basis(&mut self, basis: Basis) {
-        self.drawings.finish_pending_edit();
+        self.drawings.finish_edit();
         let previous_basis = self.basis;
         let basis_changed = previous_basis != basis;
         if basis_changed {
@@ -1490,22 +1490,14 @@ impl KlineChart {
             .mark_rebuild_pending(IndicatorRebuildReason::BasisChanged);
     }
 
-    fn undo_edit(&mut self) -> Option<Action> {
-        if self.drawings.undo() {
+    fn step_history(&mut self, direction: history::Direction) {
+        if self.drawings.step(direction) {
             self.render_invalidation.invalidate();
         }
-        None
-    }
-
-    fn redo_edit(&mut self) -> Option<Action> {
-        if self.drawings.redo() {
-            self.render_invalidation.invalidate();
-        }
-        None
     }
 
     fn close_panel_at_index(&mut self, index: usize) -> bool {
-        self.drawings.finish_pending_edit();
+        self.drawings.finish_edit();
         let previous_requirements = self.data_requirements();
 
         let Some(panel) = self.indicators.composition.panels.get(index) else {

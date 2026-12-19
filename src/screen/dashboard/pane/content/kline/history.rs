@@ -1,100 +1,67 @@
-use super::drawing::{DrawingEditState, DrawingTools, DrawingUpdate};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const HISTORY_LIMIT: usize = 100;
 
-pub(super) struct DrawingEdit {
-    pub(super) before: DrawingEditState,
-    pub(super) after: DrawingEditState,
+pub(super) fn next_edit_seq() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Default)]
-pub(super) struct DrawingHistory {
-    undo: VecDeque<DrawingEdit>,
-    redo: Vec<DrawingEdit>,
-    pending_drawing: Option<DrawingEditState>,
+#[derive(Clone, Copy)]
+pub(super) enum Direction {
+    Undo,
+    Redo,
 }
 
-impl DrawingHistory {
-    pub(super) fn apply_update(
-        &mut self,
-        update: DrawingUpdate,
-        before: DrawingEditState,
-        tools: &DrawingTools,
-    ) {
-        match update {
-            DrawingUpdate::AtomicEdit => {
-                self.finish_drawing(|| before.clone());
-                let after = tools.edit_state();
-                if before != after {
-                    self.record(before, after);
+pub(super) struct History<T> {
+    undo: VecDeque<(u64, T)>,
+    redo: Vec<(u64, T)>,
+}
+
+impl<T> Default for History<T> {
+    fn default() -> Self {
+        Self {
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+        }
+    }
+}
+
+impl<T> History<T> {
+    pub(super) fn record(&mut self, seq: u64, before: T) {
+        self.clear_redo();
+        if self.undo.len() == HISTORY_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back((seq, before));
+    }
+
+    pub(super) fn clear_redo(&mut self) {
+        self.redo.clear();
+    }
+
+    pub(super) fn sequence(&self, direction: Direction) -> Option<u64> {
+        match direction {
+            Direction::Undo => self.undo.back(),
+            Direction::Redo => self.redo.last(),
+        }
+        .map(|(seq, _)| *seq)
+    }
+
+    pub(super) fn step(&mut self, direction: Direction, current: &mut T) {
+        match direction {
+            Direction::Undo => {
+                if let Some((seq, before)) = self.undo.pop_back() {
+                    self.redo.push((seq, std::mem::replace(current, before)));
                 }
             }
-            DrawingUpdate::GestureStarted { .. } => {
-                self.finish_drawing(|| before.clone());
-                self.begin_drawing(before);
-            }
-            DrawingUpdate::GestureUpdated => {}
-            DrawingUpdate::GestureFinished { .. } => {
-                self.finish_drawing(|| tools.edit_state());
-            }
-            DrawingUpdate::None | DrawingUpdate::StateOnly | DrawingUpdate::Visual => {
-                self.finish_if_idle(tools);
+            Direction::Redo => {
+                if let Some((seq, after)) = self.redo.pop() {
+                    self.undo
+                        .push_back((seq, std::mem::replace(current, after)));
+                }
             }
         }
-    }
-
-    pub(super) fn record(&mut self, before: DrawingEditState, after: DrawingEditState) {
-        self.pending_drawing = None;
-        self.redo.clear();
-        if self.undo.len() == HISTORY_LIMIT {
-            let _ = self.undo.pop_front();
-        }
-        self.undo.push_back(DrawingEdit { before, after });
-    }
-
-    fn begin_drawing(&mut self, before: DrawingEditState) {
-        self.pending_drawing = Some(before);
-    }
-
-    pub(super) fn finish_drawing(&mut self, after: impl FnOnce() -> DrawingEditState) {
-        let Some(before) = self.pending_drawing.take() else {
-            return;
-        };
-        let after = after();
-        if before != after {
-            self.record(before, after);
-        }
-    }
-
-    pub(super) fn finish_if_idle(&mut self, tools: &DrawingTools) {
-        if !tools.is_dragging() {
-            self.finish_drawing(|| tools.edit_state());
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
-        self.pending_drawing = None;
-    }
-
-    pub(super) fn pop_undo(&mut self) -> Option<DrawingEdit> {
-        self.undo.pop_back()
-    }
-
-    pub(super) fn push_redo(&mut self, entry: DrawingEdit) {
-        self.redo.push(entry);
-    }
-
-    pub(super) fn pop_redo(&mut self) -> Option<DrawingEdit> {
-        self.redo.pop()
-    }
-
-    pub(super) fn push_undo(&mut self, entry: DrawingEdit) {
-        if self.undo.len() == HISTORY_LIMIT {
-            let _ = self.undo.pop_front();
-        }
-        self.undo.push_back(entry);
     }
 }
