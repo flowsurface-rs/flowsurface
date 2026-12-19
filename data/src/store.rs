@@ -5,7 +5,7 @@ mod trades;
 
 pub use depth::{
     DepthChanges, DepthCursor, DepthHistorySnapshot, DepthHistoryView, DepthProjection,
-    DepthSubscription, DepthUpdate,
+    DepthRetention, DepthSubscription, DepthUpdate,
 };
 pub use klines::{CandleChange, Candles};
 pub(crate) use tick_cursor::TickSessionCursor;
@@ -92,7 +92,7 @@ impl TickerStore {
             entry.depths.evict_inactive(&mut total, limit);
         }
 
-        // Retained chart history must not crowd out active depth and trade buffers.
+        // The budget is soft when active heatmaps need more history.
         let mut live: usize = self.entries.values().map(TickerEntry::live_bytes).sum();
         self.trim_depth_history(&mut live, limit);
         for entry in self.entries.values_mut() {

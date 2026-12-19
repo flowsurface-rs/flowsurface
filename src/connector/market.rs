@@ -1,6 +1,9 @@
 use std::time::{Duration, Instant};
 
-use data::{TickerStore, store::DepthSubscription};
+use data::{
+    TickerStore,
+    store::{DepthRetention, DepthSubscription},
+};
 use exchange::adapter::{AdapterHandles, StreamKind};
 use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
 use iced::Task;
@@ -18,8 +21,25 @@ pub struct MarketPolicy {
     pub pinned_tickers: Vec<TickerInfo>,
     pub historical_trade_tickers: FxHashSet<TickerInfo>,
     pub active_fetch_keys: FxHashSet<FetchKey>,
-    pub depths: FxHashSet<DepthSubscription>,
-    pub heatmaps: FxHashSet<TickerInfo>,
+    pub depths: FxHashMap<DepthSubscription, DepthRetention>,
+    pub heatmap_trades: FxHashMap<TickerInfo, Timeframe>,
+}
+
+impl MarketPolicy {
+    pub fn retain_heatmap(
+        &mut self,
+        ticker: TickerInfo,
+        depth: Option<DepthSubscription>,
+        interval: Timeframe,
+    ) {
+        let trades = self.heatmap_trades.entry(ticker).or_insert(interval);
+        *trades = (*trades).max(interval);
+
+        if let Some(depth) = depth {
+            let retention = self.depths.entry(depth).or_insert(DepthRetention::Live);
+            *retention = (*retention).max(DepthRetention::Heatmap(interval));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -166,7 +186,7 @@ impl MarketData {
 
         self.store.set_pinned(policy.pinned_tickers);
         self.store.set_depth_subscriptions(policy.depths);
-        self.store.set_heatmap_tickers(policy.heatmaps);
+        self.store.set_heatmap_trades(policy.heatmap_trades);
         self.store
             .set_historical_trade_tickers(policy.historical_trade_tickers);
 

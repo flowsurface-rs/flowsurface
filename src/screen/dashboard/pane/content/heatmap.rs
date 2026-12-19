@@ -989,12 +989,10 @@ impl HeatmapShader {
     }
 
     fn history_cutoff(&self) -> Option<UnixMs> {
-        let aggr_time = self.trades.interval.to_milliseconds();
-        let keep_buckets: u64 = (self.depth_grid.tex_w().max(1)) as u64;
-        let keep_ms = keep_buckets.saturating_mul(aggr_time);
-        let cutoff = self.latest_time?.as_u64().saturating_sub(keep_ms);
-        let cutoff_rounded = (cutoff / aggr_time) * aggr_time;
-        Some(UnixMs::new(cutoff_rounded))
+        Some(data::chart::heatmap::history_cutoff(
+            self.latest_time?,
+            self.trades.interval,
+        ))
     }
 
     fn cleanup_old_data(&mut self) {

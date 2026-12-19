@@ -8,7 +8,7 @@ use data::chart::heatmap;
 use data::chart::heatmap::indicators::{
     DepthDistance, HeatmapIndicator, HeatmapIndicatorConfig, SpreadUnit,
 };
-use data::chart::heatmap::{CLEANUP_THRESHOLD, ProfileKind};
+use data::chart::heatmap::{HEATMAP_HISTORY_BUCKETS, ProfileKind};
 use data::layout::pane::VisualConfig;
 use data::util::{format_duration_ms, format_with_commas};
 use exchange::adapter::Venue;
@@ -244,7 +244,7 @@ fn volume_profile_controls<'a>(
 
     let fixed_window = match kind {
         ProfileKind::FixedWindow(_) => kind,
-        ProfileKind::VisibleRange => ProfileKind::FixedWindow(CLEANUP_THRESHOLD / 5),
+        ProfileKind::VisibleRange => ProfileKind::FixedWindow(960),
     };
     let fixed_window_label = match kind {
         ProfileKind::FixedWindow(count) => format!(
@@ -269,11 +269,11 @@ fn volume_profile_controls<'a>(
     if let ProfileKind::FixedWindow(count) = kind {
         controls = controls.push(classic_slider_row(
             Some(text("Window")),
-            (CLEANUP_THRESHOLD / 20) as f32..=CLEANUP_THRESHOLD as f32,
-            count as f32,
+            240..=HEATMAP_HISTORY_BUCKETS,
+            count as u32,
             move |count| on_change(ProfileKind::FixedWindow(count as usize)),
-            |value| format!("{} datapoints", *value as usize),
-            Some(40.0),
+            |value| format!("{value} datapoints"),
+            Some(8),
         ));
     }
 

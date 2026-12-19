@@ -1,6 +1,6 @@
 use super::TickerStore;
 use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const DISCONNECT_REPAIR_OVERLAP_MS: u64 = 2_000;
@@ -117,6 +117,9 @@ impl StoredTrades {
     }
 
     pub(super) fn trim_live_history(&mut self, total: &mut usize, limit: usize) {
+        if self.live.heatmap_interval.is_some() {
+            return;
+        }
         let target = self
             .live
             .bytes
@@ -158,20 +161,27 @@ struct LiveTradeBuffer {
     batches: VecDeque<LiveBatch>,
     bytes: usize,
     evicted_through: u64,
-    heatmap: bool,
+    heatmap_interval: Option<Timeframe>,
 }
 
 impl LiveTradeBuffer {
     fn push(&mut self, batch: LiveBatch) {
-        let limit = if self.heatmap { 16 << 20 } else { 1 << 20 };
-        let cutoff = batch
-            .rows
-            .last()
-            .filter(|_| self.heatmap)
-            .map(|t| t.time.saturating_sub(super::depth::HORIZON_MS));
         self.bytes += batch.bytes();
         self.batches.push_back(batch);
-        self.trim(limit, cutoff);
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        if let Some(interval) = self.heatmap_interval {
+            let cutoff = self
+                .batches
+                .back()
+                .and_then(|b| b.rows.last())
+                .map(|t| crate::chart::heatmap::history_cutoff(t.time, interval));
+            self.trim(usize::MAX, cutoff);
+        } else {
+            self.trim(1 << 20, None);
+        }
     }
 
     fn trim(&mut self, limit: usize, cutoff: Option<UnixMs>) {
@@ -481,12 +491,22 @@ fn subtract_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) {
 }
 
 impl TickerStore {
-    pub fn set_heatmap_tickers(&mut self, tickers: FxHashSet<TickerInfo>) {
+    pub fn set_heatmap_trades(&mut self, mut intervals: FxHashMap<TickerInfo, Timeframe>) {
         for (ticker, entry) in &mut self.entries {
-            entry.trades.live.heatmap = tickers.contains(ticker);
+            let live = &mut entry.trades.live;
+            let interval = intervals.remove(ticker);
+            if live.heatmap_interval != interval {
+                live.heatmap_interval = interval;
+                live.prune();
+            }
         }
-        for ticker in tickers {
-            self.entries.entry(ticker).or_default().trades.live.heatmap = true;
+        for (ticker, interval) in intervals {
+            self.entries
+                .entry(ticker)
+                .or_default()
+                .trades
+                .live
+                .heatmap_interval = Some(interval);
         }
     }
 

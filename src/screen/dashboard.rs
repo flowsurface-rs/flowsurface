@@ -813,13 +813,22 @@ impl Dashboard {
     }
 
     pub fn market_policy(&self, main_window: window::Id) -> crate::connector::market::MarketPolicy {
-        crate::connector::market::MarketPolicy {
+        let mut policy = crate::connector::market::MarketPolicy {
             pinned_tickers: self.active_tickers(main_window),
             historical_trade_tickers: self.historical_trade_tickers(main_window),
             active_fetch_keys: self.active_fetch_keys(main_window),
             depths: self.active_depths(main_window),
-            heatmaps: self.heatmap_tickers(main_window),
+            ..Default::default()
+        };
+
+        for (_, _, pane) in self.iter_all_panes(main_window) {
+            if let pane::Content::ShaderHeatmap(pane::HeatmapContent::Active(chart)) = &pane.content
+                && let data::chart::Basis::Time(interval) = chart.basis
+            {
+                policy.retain_heatmap(chart.ticker_info, chart.depth_subscription(), interval);
+            }
         }
+        policy
     }
 
     pub fn maintenance_demands(
@@ -937,7 +946,7 @@ impl Dashboard {
     fn active_depths(
         &self,
         main_window: window::Id,
-    ) -> rustc_hash::FxHashSet<data::store::DepthSubscription> {
+    ) -> rustc_hash::FxHashMap<data::store::DepthSubscription, data::store::DepthRetention> {
         self.iter_all_panes(main_window)
             .flat_map(|(_, _, pane)| {
                 pane.streams
@@ -945,19 +954,7 @@ impl Dashboard {
                     .into_iter()
                     .flatten()
                     .filter_map(data::store::DepthSubscription::from_stream)
-            })
-            .collect()
-    }
-
-    fn heatmap_tickers(&self, main_window: window::Id) -> rustc_hash::FxHashSet<TickerInfo> {
-        self.iter_all_panes(main_window)
-            .filter(|(_, _, pane)| matches!(pane.content, pane::Content::ShaderHeatmap(_)))
-            .flat_map(|(_, _, pane)| {
-                pane.streams
-                    .ready_iter()
-                    .into_iter()
-                    .flatten()
-                    .map(StreamKind::ticker_info)
+                    .map(|depth| (depth, data::store::DepthRetention::Live))
             })
             .collect()
     }
