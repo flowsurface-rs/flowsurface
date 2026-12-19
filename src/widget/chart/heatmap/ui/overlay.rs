@@ -135,6 +135,7 @@ impl TooltipLayout {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct OverlayCanvas<'a> {
     pub tooltip_cache: &'a iced::widget::canvas::Cache,
     pub scale_labels_cache: &'a iced::widget::canvas::Cache,
@@ -156,6 +157,7 @@ pub struct OverlayCanvas<'a> {
     pub volume_profile_max_qty: Option<Qty>,
 
     pub is_paused: bool,
+    pub linked_cursor: Option<iced::Point>,
 }
 
 impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
@@ -314,13 +316,16 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 }
             });
 
-        let Some(pos) = cursor.position_over(bounds) else {
+        let (local_x, local_y) = if let Some(pos) = cursor.position_over(bounds) {
+            if self.is_paused && self.paused_control_contains(bounds, pos) {
+                return vec![scale_labels];
+            }
+            (pos.x - bounds.x, pos.y - bounds.y)
+        } else if let Some(pos) = self.linked_cursor {
+            (pos.x, pos.y)
+        } else {
             return vec![scale_labels];
         };
-
-        if self.is_paused && self.paused_control_contains(bounds, pos) {
-            return vec![scale_labels];
-        }
 
         let tooltip = self.tooltip_cache.draw(renderer, bounds.size(), |frame| {
             let cell_width = self.scene.cell.width_world();
@@ -337,9 +342,6 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
             if !origin0.is_finite() || cell_width <= 0.0 || cell_height <= 0.0 {
                 return;
             }
-
-            let local_x = pos.x - bounds.x;
-            let local_y = pos.y - bounds.y;
 
             let [world_x, world_y] =
                 self.scene

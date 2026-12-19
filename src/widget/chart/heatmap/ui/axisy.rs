@@ -11,6 +11,7 @@ const LABEL_TARGET_PX: f32 = 48.0;
 const DRAG_ZOOM_SENS: f32 = 0.004;
 
 pub struct AxisYLabelCanvas<'a> {
+    pub linked_step: Option<i64>,
     pub cache: &'a iced::widget::canvas::Cache,
     pub plot_bounds: Option<Rectangle>,
     pub is_paused: bool,
@@ -42,6 +43,25 @@ impl LabelKind {
 }
 
 impl AxisYLabelCanvas<'_> {
+    fn cursor_step(&self, y: f32, bounds: Rectangle) -> i64 {
+        super::step_center_pos_from_world_y(self.px_to_world_y(y, bounds), self.row_h).round()
+            as i64
+    }
+
+    pub fn price_at_y(&self, y: f32, bounds: Rectangle) -> Option<Price> {
+        self.base_price?
+            .checked_add_steps(self.cursor_step(y, bounds), self.step)
+    }
+
+    pub fn linked_row(&self, price: Price, bounds: Rectangle) -> Option<(i64, f32)> {
+        let offset = price
+            .saturating_sub(self.base_price?)
+            .round_to_step(self.step);
+        let step = offset.units.checked_div(self.step.units)?;
+        let y = self.world_to_px_y(super::world_y_for_step_center(step, self.row_h), bounds);
+        (0.0..=bounds.height).contains(&y).then_some((step, y))
+    }
+
     fn world_to_px_y(&self, y_world: f32, bounds: Rectangle) -> f32 {
         self.camera
             .world_to_screen_y(y_world, bounds.width, bounds.height)
@@ -204,11 +224,9 @@ impl canvas::Program<Message> for AxisYLabelCanvas<'_> {
             } else {
                 self.plot_bounds
                     .and_then(|pb| cursor.position_in(pb))
-                    .map(|p| {
-                        let y_world_cursor = self.px_to_world_y(p.y, bounds);
-                        let step_at_cursor =
-                            super::step_center_pos_from_world_y(y_world_cursor, row_h).round()
-                                as i64;
+                    .map(|p| self.cursor_step(p.y, bounds))
+                    .or(self.linked_step)
+                    .map(|step_at_cursor| {
                         let y_world_for_step =
                             super::world_y_for_step_center(step_at_cursor, row_h);
                         let y_px = self.world_to_px_y(y_world_for_step, bounds);

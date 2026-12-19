@@ -3,7 +3,32 @@ use serde_json::Value;
 
 use crate::chart::kline::ChartSettings;
 
-use super::{WindowSpec, pane::Pane};
+use super::{
+    WindowSpec,
+    pane::{LinkGroup, Pane},
+};
+
+pub type LinkGroups = std::collections::HashMap<LinkGroup, LinkSettings>;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LinkSettings {
+    pub ticker: bool,
+    pub basis: bool,
+    pub crosshair: bool,
+    pub settings: bool,
+}
+
+impl Default for LinkSettings {
+    fn default() -> Self {
+        Self {
+            ticker: false,
+            basis: false,
+            crosshair: true,
+            settings: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Dashboard {
@@ -13,6 +38,8 @@ pub struct Dashboard {
     pub popout: Vec<(Pane, WindowSpec)>,
     #[serde(default)]
     pub chart_settings: ChartSettings,
+    #[serde(default)]
+    pub link_groups: LinkGroups,
 }
 
 fn deserialize_pane<'de, D>(deserializer: D) -> Result<Pane, D::Error>

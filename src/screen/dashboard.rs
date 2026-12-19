@@ -1,7 +1,9 @@
+mod links;
 pub mod pane;
 
 use super::DashboardError;
 use crate::layout::{ChartResourcesMessage, SharedChartResources};
+use crate::widget::chart::LinkedCrosshair;
 use crate::{
     connector::fetcher::{self, FetchDemand, FetchKey},
     screen::tickers_table::TickersTable,
@@ -10,6 +12,7 @@ use crate::{
     widget::toast::Toast,
     window::{self, PixelRatio, Window},
 };
+use data::layout::dashboard::LinkGroups;
 use data::{
     UserTimezone,
     chart::kline::{ChartSettings, indicators::manifest},
@@ -50,6 +53,9 @@ pub struct Dashboard {
     pub popout: HashMap<window::Id, (pane_grid::State<pane::State>, WindowSpec)>,
     pub streams: UniqueStreams,
     pub chart_settings: ChartSettings,
+    pub link_groups: LinkGroups,
+    crosshair: Option<(window::Id, pane_grid::Pane, LinkedCrosshair)>,
+    drawing_tool: pane::DrawingToolState,
 }
 
 impl Default for Dashboard {
@@ -60,6 +66,9 @@ impl Default for Dashboard {
             streams: UniqueStreams::default(),
             popout: HashMap::new(),
             chart_settings: ChartSettings::default(),
+            link_groups: LinkGroups::default(),
+            crosshair: None,
+            drawing_tool: pane::DrawingToolState::default(),
         }
     }
 }
@@ -87,6 +96,7 @@ impl Dashboard {
         panes: Configuration<pane::State>,
         popout_windows: Vec<(Configuration<pane::State>, WindowSpec)>,
         chart_settings: ChartSettings,
+        link_groups: LinkGroups,
     ) -> Self {
         let panes = pane_grid::State::with_configuration(panes);
 
@@ -107,6 +117,9 @@ impl Dashboard {
             streams: UniqueStreams::default(),
             popout,
             chart_settings,
+            link_groups,
+            crosshair: None,
+            drawing_tool: pane::DrawingToolState::default(),
         }
     }
 
@@ -150,7 +163,8 @@ impl Dashboard {
         message: Message,
         main_window: &Window,
         ticker_store: &data::TickerStore,
-        chart_resources: &SharedChartResources,
+        presets: &presets::Library,
+        drawings: &mut pane::DrawingLibrary,
     ) -> (Task<Message>, Option<Event>) {
         match message {
             Message::SavePopoutSpecs(specs) => {
@@ -174,6 +188,9 @@ impl Dashboard {
                 }
             },
             Message::Pane(window, message) => match message {
+                pane::Message::CrosshairMoved(pane, cursor) => {
+                    self.update_crosshair(main_window.id, window, pane, cursor);
+                }
                 pane::Message::PaneClicked(pane) => {
                     self.set_focus(window, pane);
                 }
@@ -218,70 +235,41 @@ impl Dashboard {
                     return (self.refresh_streams(main_window.id), None);
                 }
                 pane::Message::VisualConfigChanged(pane, cfg, to_sync) => {
-                    if to_sync {
-                        let snapshot =
-                            self.get_pane(main_window.id, window, pane)
-                                .and_then(|state| {
-                                    state.settings_snapshot(data::PaneSettingsTransfer::Visual(
-                                        Some(cfg.clone()),
-                                    ))
-                                });
-                        if let Some(snapshot) = snapshot {
-                            self.iter_all_panes_mut(main_window.id)
-                                .for_each(|(_, _, state)| {
-                                    let _ = state.apply_settings_snapshot(&snapshot, ticker_store);
-                                });
-                        }
-                    } else if let Some(state) = self.get_mut_pane(main_window.id, window, pane) {
-                        state.settings.visual_config = Some(cfg.clone());
-                        state.content.change_visual_config(cfg);
-                    }
-                }
-                pane::Message::SwitchLinkGroup(pane, group) => {
-                    if group.is_none() {
-                        if let Some(state) = self.get_mut_pane(main_window.id, window, pane) {
-                            state.link_group = None;
-                        }
+                    let applied = self
+                        .get_mut_pane(main_window.id, window, pane)
+                        .is_some_and(|state| state.set_visual_config(cfg));
+                    if !applied {
                         return (Task::none(), None);
                     }
-
-                    let maybe_ticker_info = self
-                        .iter_all_panes(main_window.id)
-                        .filter(|(w, p, _)| !(*w == window && *p == pane))
-                        .find_map(|(_, _, other_state)| {
-                            if other_state.link_group == group {
-                                other_state.stream_pair()
-                            } else {
-                                None
-                            }
-                        });
-
-                    let linked_content =
-                        self.get_mut_pane(main_window.id, window, pane)
-                            .and_then(|state| {
-                                state.link_group = group;
-                                state.modal = None;
-
-                                if let Some(ticker_info) = maybe_ticker_info
-                                    && state.stream_pair() != Some(ticker_info)
-                                {
-                                    Some((ticker_info, state.content.kind()))
-                                } else {
-                                    None
-                                }
-                            });
-
-                    if let Some((ticker_info, content_kind)) = linked_content {
-                        let task = self.init_pane(
-                            ticker_store,
+                    let update = if to_sync {
+                        let Some(snapshot) = self
+                            .get_pane(main_window.id, window, pane)
+                            .and_then(pane::State::settings_snapshot)
+                        else {
+                            return (Task::none(), None);
+                        };
+                        self.apply_settings_snapshot_where(
                             main_window.id,
-                            window,
-                            pane,
-                            ticker_info,
-                            content_kind,
-                        );
-                        return (task, None);
-                    }
+                            &snapshot,
+                            ticker_store,
+                            |w, p, _| (w, p) != (window, pane),
+                        )
+                    } else {
+                        self.sync_pane_settings(main_window.id, window, pane, ticker_store)
+                    };
+                    return (self.refresh_chart_data(main_window.id, update), None);
+                }
+                pane::Message::SetLinkSettings(pane, settings) => {
+                    return (
+                        self.update_links(main_window.id, window, pane, settings, ticker_store),
+                        None,
+                    );
+                }
+                pane::Message::SwitchLinkGroup(pane, group) => {
+                    return (
+                        self.join_group(main_window.id, window, pane, group, ticker_store),
+                        None,
+                    );
                 }
                 pane::Message::Popout => {
                     return (self.popout_pane(main_window), None);
@@ -305,20 +293,70 @@ impl Dashboard {
                     );
                 }
                 pane::Message::PaneEvent(pane, event) => {
+                    use crate::widget::chart::heatmap::Message as HeatmapMessage;
+
+                    let can_claim_crosshair = match &event {
+                        pane::Event::HeatmapShaderInteraction(HeatmapMessage::CursorMoved(
+                            Some(_),
+                        )) => true,
+                        pane::Event::HeatmapShaderInteraction(HeatmapMessage::BoundsChanged {
+                            cursor_pos: Some(_),
+                            ..
+                        }) => self.crosshair.is_none(),
+                        _ => false,
+                    };
                     let mut chart_settings = self.chart_settings;
-                    let effect = self
+                    let mut next_drawing_tool = None;
+                    let mut update = self
                         .get_mut_pane(main_window.id, window, pane)
                         .map(|state| {
-                            state.update(event, &mut chart_settings, chart_resources, ticker_store)
-                        });
+                            let before = state.drawing_tool_state();
+                            let update = state.update(
+                                event,
+                                &mut chart_settings,
+                                presets,
+                                drawings,
+                                ticker_store,
+                            );
+                            let after = state.drawing_tool_state();
+                            if after != before {
+                                next_drawing_tool = after;
+                            }
+                            update
+                        })
+                        .unwrap_or_default();
                     self.chart_settings = chart_settings;
-                    return self.dispatch_pane_effect(
-                        effect.flatten(),
+                    if let Some(tool_state) = next_drawing_tool
+                        && self.drawing_tool != tool_state
+                    {
+                        self.drawing_tool = tool_state;
+                        self.sync_drawing_tool(main_window.id);
+                    }
+                    let action = update.action.or_else(|| {
+                        self.heatmap_crosshair_effect(
+                            main_window.id,
+                            window,
+                            pane,
+                            can_claim_crosshair,
+                        )
+                    });
+                    let (task, out_event) = self.dispatch_pane_effect(
+                        action,
                         main_window.id,
                         window,
                         pane,
                         ticker_store,
                     );
+                    if update.settings_changed {
+                        update.chart_data.extend(self.sync_pane_settings(
+                            main_window.id,
+                            window,
+                            pane,
+                            ticker_store,
+                        ));
+                    }
+                    let data_task = self.refresh_chart_data(main_window.id, update.chart_data);
+                    return (Task::batch([task, data_task]), out_event);
                 }
             },
             Message::RequestPalette => {
@@ -565,6 +603,8 @@ impl Dashboard {
                 tickers_table,
                 theme,
                 chart_resources,
+                self.link_settings(pane.link_group),
+                self.crosshair_link(main_window.id, main_window.id, id, pane.link_group),
                 fetch_coordinator,
             )
         })
@@ -606,6 +646,8 @@ impl Dashboard {
                         tickers_table,
                         theme,
                         chart_resources,
+                        self.link_settings(pane.link_group),
+                        self.crosshair_link(main_window.id, window, id, pane.link_group),
                         fetch_coordinator,
                     )
                 })
@@ -639,29 +681,6 @@ impl Dashboard {
         state.go_back()
     }
 
-    /// Borrow visual settings from an existing pane of the same content kind.
-    ///
-    /// `exclude` is the pane that is being initialized, it is skipped so that
-    /// a freshly-set placeholder (from `ContentSelected`) doesn't shadow an
-    /// already-configured pane of the same kind.
-    fn borrow_synced_settings(
-        &self,
-        main_window: window::Id,
-        content_kind: ContentKind,
-        exclude: Option<(window::Id, pane_grid::Pane)>,
-    ) -> Option<data::PaneSettingsSnapshot> {
-        self.iter_all_panes(main_window)
-            .find_map(|(win, pane, state)| {
-                if state.content.kind() == content_kind && (exclude != Some((win, pane))) {
-                    state.settings_snapshot(data::PaneSettingsTransfer::Visual(
-                        state.settings.visual_config.clone(),
-                    ))
-                } else {
-                    None
-                }
-            })
-    }
-
     fn init_pane(
         &mut self,
         ticker_store: &data::TickerStore,
@@ -674,32 +693,18 @@ impl Dashboard {
         if content_kind == ContentKind::Starter {
             return Task::none();
         }
-
-        let synced =
-            self.borrow_synced_settings(main_window, content_kind, Some((window, selected_pane)));
+        self.clear_crosshair();
 
         {
             let Some(state) = self.get_mut_pane(main_window, window, selected_pane) else {
                 return Task::none();
             };
 
-            if let Some(cfg) = synced
-                .as_ref()
-                .and_then(data::PaneSettingsSnapshot::visual_config)
-                && (state.settings.visual_config.is_none() || state.content.kind() != content_kind)
-            {
-                state.settings.visual_config = Some(cfg);
-            } else if state.content.kind() != content_kind {
+            if state.content.kind() != content_kind {
                 state.settings.visual_config = None;
             }
 
             state.set_content_and_streams(vec![ticker_info], content_kind, ticker_store);
-
-            if let Some(snapshot) = &synced {
-                let _ = state
-                    .content
-                    .apply_settings_snapshot(snapshot, ticker_store);
-            }
         }
 
         self.refresh_streams(main_window)
@@ -727,25 +732,38 @@ impl Dashboard {
             )));
         };
 
-        if let Some(state) = self.get_mut_pane(main_window, window, selected_pane) {
-            let previous_ticker = state.stream_pair();
-            if previous_ticker.is_some() && previous_ticker != Some(ticker_info) {
-                state.link_group = None;
-            }
-        } else {
-            return Task::done(Message::Notification(Toast::warn(
-                "No focused pane found".to_string(),
-            )));
+        let Some(state) = self.get_pane(main_window, window, selected_pane) else {
+            return Task::done(Message::Notification(Toast::warn("No focused pane found")));
+        };
+        let previous_ticker = state.stream_pair();
+        let basis = state
+            .chart_basis()
+            .map(|basis| (state.content.kind(), basis));
+        let mut group = state.link_group;
+        if group.is_some()
+            && self.link_settings(group).ticker
+            && previous_ticker.is_some_and(|previous| previous != ticker_info)
+            && let Some(state) = self.get_mut_pane(main_window, window, selected_pane)
+        {
+            state.link_group = None;
+            group = None;
         }
 
-        self.init_pane(
+        let task = self.init_pane(
             ticker_store,
             main_window,
             window,
             selected_pane,
             ticker_info,
             content_kind,
-        )
+        );
+        if let Some(group) = group {
+            let mut update = pane::ChartDataUpdate::default();
+            let warnings =
+                self.reconcile_basis(main_window, group, basis, ticker_store, &mut update);
+            return Task::batch([task, warnings, self.refresh_chart_data(main_window, update)]);
+        }
+        task
     }
 
     pub fn switch_tickers_in_group(
@@ -768,35 +786,18 @@ impl Dashboard {
                 .and_then(|state| state.link_group)
         });
 
-        if let Some(group) = link_group {
-            let pane_infos: Vec<(window::Id, pane_grid::Pane, ContentKind)> = self
-                .iter_all_panes_mut(main_window)
-                .filter_map(|(window, pane, state)| {
-                    if state.link_group == Some(group) {
-                        Some((window, pane, state.content.kind()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            let tasks: Vec<Task<Message>> = pane_infos
-                .iter()
-                .map(|(window, pane, content_kind)| {
-                    self.init_pane(
-                        ticker_store,
-                        main_window,
-                        *window,
-                        *pane,
-                        ticker_info,
-                        *content_kind,
-                    )
-                })
-                .collect();
-
-            Task::batch(tasks)
+        if let Some(group) = link_group
+            && self.link_settings(link_group).ticker
+        {
+            let mut update = pane::ChartDataUpdate::default();
+            let warnings =
+                self.sync_group_ticker(ticker_store, main_window, group, ticker_info, &mut update);
+            Task::batch([warnings, self.refresh_chart_data(main_window, update)])
         } else if let Some((window, pane)) = self.focus {
-            if let Some(state) = self.get_mut_pane(main_window, window, pane) {
+            if let Some(state) = self.get_pane(main_window, window, pane) {
+                if state.stream_pair() == Some(ticker_info) {
+                    return Task::none();
+                }
                 let content_kind = state.content.kind();
                 self.init_focused_pane(ticker_store, main_window, ticker_info, content_kind)
             } else {
@@ -958,7 +959,42 @@ impl Dashboard {
             .collect()
     }
 
-    pub fn park_for_inactive_layout(&mut self, main_window: window::Id) {
+    fn charts_mut(&mut self, main: window::Id) -> impl Iterator<Item = &mut pane::KlineChart> {
+        self.iter_all_panes_mut(main)
+            .filter_map(|(_, _, state)| match &mut state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } => Some(chart.as_mut()),
+                _ => None,
+            })
+    }
+
+    fn sync_drawing_tool(&mut self, main: window::Id) {
+        let drawing_tool = self.drawing_tool;
+        for chart in self.charts_mut(main) {
+            chart.sync_drawing_tool_state(drawing_tool);
+        }
+    }
+
+    pub fn sync_drawings(&mut self, main: window::Id, library: &mut pane::DrawingLibrary) {
+        for chart in self.charts_mut(main) {
+            chart.commit_drawings(library);
+        }
+        let drawing_tool = self.drawing_tool;
+        for chart in self.charts_mut(main) {
+            chart.sync_drawings(library);
+            chart.sync_drawing_tool_state(drawing_tool);
+        }
+    }
+
+    pub fn park_for_inactive_layout(
+        &mut self,
+        main_window: window::Id,
+        library: &mut pane::DrawingLibrary,
+    ) {
+        for chart in self.charts_mut(main_window) {
+            chart.park_drawings(library);
+        }
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, state)| state.park_for_inactive_layout());
     }
@@ -1041,6 +1077,8 @@ impl Dashboard {
                 }
             }
         }
+
+        self.refresh_crosshair(main_window);
 
         if streams_changed {
             tasks.push(self.refresh_streams(main_window));
@@ -1190,23 +1228,20 @@ impl Dashboard {
             });
     }
 
-    fn apply_settings_snapshot_to_pane(
+    fn apply_settings_snapshot_where(
         &mut self,
         main_window: window::Id,
-        window: window::Id,
-        pane: pane_grid::Pane,
         snapshot: &data::PaneSettingsSnapshot,
         ticker_store: &data::TickerStore,
-    ) -> Task<Message> {
-        let Some(state) = self.get_mut_pane(main_window, window, pane) else {
-            return Task::none();
-        };
-
-        match state.apply_settings_snapshot(snapshot, ticker_store) {
-            Some(demands) if !demands.is_empty() => Task::done(Message::DispatchFetches(demands))
-                .chain(self.refresh_streams(main_window)),
-            _ => self.refresh_streams(main_window),
+        mut matches: impl FnMut(window::Id, pane_grid::Pane, &pane::State) -> bool,
+    ) -> pane::ChartDataUpdate {
+        let mut update = pane::ChartDataUpdate::default();
+        for (window, pane, state) in self.iter_all_panes_mut(main_window) {
+            if matches(window, pane, state) {
+                update.extend(state.apply_settings_snapshot(snapshot, ticker_store));
+            }
         }
+        update
     }
 
     pub fn reconcile_selected_presets(
@@ -1226,9 +1261,34 @@ impl Dashboard {
         pane: pane_grid::Pane,
         response: Result<Option<uuid::Uuid>, String>,
     ) {
+        let selected = response.as_ref().ok().copied().flatten();
         if let Some(state) = self.get_mut_pane(main_window, window, pane) {
             state.preset_command_completed(response);
         }
+        if let Some(id) = selected {
+            self.sync_selected_preset(main_window, window, pane, id);
+        }
+    }
+
+    fn refresh_chart_data(
+        &mut self,
+        main_window: window::Id,
+        mut update: pane::ChartDataUpdate,
+    ) -> Task<Message> {
+        let refresh = if update.streams_changed {
+            self.refresh_streams(main_window)
+        } else {
+            Task::none()
+        };
+        if update.demands.is_empty() {
+            return refresh;
+        }
+
+        let mut seen = rustc_hash::FxHashSet::default();
+        update
+            .demands
+            .retain(|demand| seen.insert((demand.key, demand.from, demand.to)));
+        Task::done(Message::DispatchFetches(update.demands)).chain(refresh)
     }
 
     fn dispatch_pane_effect(
@@ -1240,16 +1300,14 @@ impl Dashboard {
         ticker_store: &data::TickerStore,
     ) -> (Task<Message>, Option<Event>) {
         match effect {
-            Some(pane::Effect::RefreshStreams) => (self.refresh_streams(main_window), None),
-            Some(pane::Effect::RequestFetch(demands)) => (
-                if demands.is_empty() {
-                    self.refresh_streams(main_window)
-                } else {
-                    Task::done(Message::DispatchFetches(demands))
-                        .chain(self.refresh_streams(main_window))
-                },
+            Some(pane::Effect::SelectChartBasis(basis)) => (
+                self.select_basis(main_window, window, pane, basis, ticker_store),
                 None,
             ),
+            Some(pane::Effect::CrosshairMoved(link)) => {
+                self.update_crosshair(main_window, window, pane, link);
+                (Task::none(), None)
+            }
             Some(pane::Effect::SwitchTickersInGroup(ticker_info)) => (
                 self.switch_tickers_in_group(ticker_store, main_window, ticker_info),
                 None,
@@ -1286,21 +1344,17 @@ impl Dashboard {
         let Some(source) = self.get_pane(main_window, source_window, source_pane) else {
             return Task::none();
         };
-        let Some(snapshot) = source.settings_snapshot(data::PaneSettingsTransfer::Kline) else {
+        let Some(snapshot) = source.settings_snapshot() else {
             return Task::none();
         };
 
-        let targets = self
-            .iter_all_panes(main_window)
-            .filter(|(_, _, state)| {
-                matches!(state.content, pane::Content::Kline { chart: Some(_), .. })
-            })
-            .map(|(window, pane, _)| (window, pane))
-            .collect::<Vec<_>>();
-
-        Task::batch(targets.into_iter().map(|(window, pane)| {
-            self.apply_settings_snapshot_to_pane(main_window, window, pane, &snapshot, ticker_store)
-        }))
+        let update = self.apply_settings_snapshot_where(
+            main_window,
+            &snapshot,
+            ticker_store,
+            |_, _, state| matches!(state.content, pane::Content::Kline { chart: Some(_), .. }),
+        );
+        self.refresh_chart_data(main_window, update)
     }
 
     pub(crate) fn refresh_streams(&mut self, main_window: window::Id) -> Task<Message> {

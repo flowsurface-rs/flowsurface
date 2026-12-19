@@ -288,15 +288,10 @@ impl KlineStudy {
             .unwrap_or(self)
     }
 
-    pub fn default_for_type_for_basis(self, basis: Basis) -> Self {
+    pub fn with_default_inputs(self) -> Self {
         self.default_for_type()
-            .normalized_for_basis(basis)
-            .unwrap_or_else(|| self.default_for_type())
             .with_visibility(self.visible())
-    }
-
-    pub fn with_default_inputs(self, basis: Basis) -> Self {
-        self.default_for_type_for_basis(basis).with_style_from(self)
+            .with_style_from(self)
     }
 
     pub fn with_default_style(self) -> Self {

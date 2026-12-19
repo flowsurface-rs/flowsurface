@@ -27,6 +27,7 @@ pub struct LayoutId {
 
 #[derive(Default)]
 pub struct SharedChartResources {
+    pub drawings: pane::DrawingLibrary,
     presets: presets::Library,
     indicator_catalog: manifest::State,
 }
@@ -38,15 +39,23 @@ pub enum ChartResourcesMessage {
 }
 
 impl SharedChartResources {
-    pub fn from_config(presets: Vec<data::chart::kline::ChartPreset>) -> Self {
+    pub fn from_config(
+        presets: Vec<data::chart::kline::ChartPreset>,
+        drawings: pane::DrawingLibrary,
+    ) -> Self {
         Self {
             presets: presets::Library::from_config(presets),
+            drawings,
             indicator_catalog: manifest::State::default(),
         }
     }
 
     pub fn presets(&self) -> &presets::Library {
         &self.presets
+    }
+
+    pub fn dashboard_resources(&mut self) -> (&presets::Library, &mut pane::DrawingLibrary) {
+        (&self.presets, &mut self.drawings)
     }
 
     pub fn indicator_catalog(&self) -> &manifest::State {
@@ -198,6 +207,7 @@ impl From<&Dashboard> for data::Dashboard {
                 .map(|(pane, window_spec)| (pane.clone(), *window_spec))
                 .collect(),
             chart_settings: dashboard.chart_settings,
+            link_groups: dashboard.link_groups.clone(),
         }
     }
 }
@@ -322,7 +332,8 @@ pub fn configuration(pane: data::Pane) -> Configuration<pane::State> {
 
 pub fn load_saved_state() -> SavedState {
     match data::read_from_file(data::SAVED_STATE_PATH) {
-        Ok(state) => {
+        Ok(mut state) => {
+            let drawings = pane::DrawingLibrary::load(&mut state.layout_manager);
             let mut de_layouts = vec![];
 
             for layout in &state.layout_manager.layouts {
@@ -339,6 +350,7 @@ pub fn load_saved_state() -> SavedState {
                     configuration(layout.dashboard.pane.clone()),
                     popout_windows,
                     layout.dashboard.chart_settings,
+                    layout.dashboard.link_groups.clone(),
                 );
 
                 de_layouts.push((layout.name.clone(), layout_id, dashboard));
@@ -376,6 +388,7 @@ pub fn load_saved_state() -> SavedState {
                     layouts,
                     active_layout,
                     state.layout_manager.chart_presets.clone(),
+                    drawings,
                 )
             };
 

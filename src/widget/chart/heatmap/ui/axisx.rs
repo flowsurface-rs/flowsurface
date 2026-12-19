@@ -23,6 +23,7 @@ const TICK_CURSOR_GAP_PX: f32 = 2.0;
 
 #[derive(Clone, Copy)]
 pub struct AxisXLabelCanvas<'a> {
+    pub linked_time: Option<exchange::UnixMs>,
     pub cache: &'a iced::widget::canvas::Cache,
     pub time: TimeView<'a>,
     pub timezone: data::UserTimezone,
@@ -224,8 +225,9 @@ impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {
             } else {
                 self.plot_bounds
                     .and_then(|pb| cursor.position_in(pb))
-                    .and_then(|p| {
-                        let time = self.time.time_at_x(p.x, vw);
+                    .map(|p| self.time.time_at_x(p.x, vw))
+                    .or(self.linked_time)
+                    .and_then(|time| {
                         let x_px = self.time.screen_x(time, vw);
                         let t_ms = time.as_u64().min(i64::MAX as u64) as i64;
 

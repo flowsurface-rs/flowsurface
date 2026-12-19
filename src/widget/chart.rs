@@ -3,6 +3,33 @@ pub mod kline;
 
 use iced::{Color, Rectangle, theme::palette::Extended};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkedCrosshair {
+    pub time: exchange::UnixMs,
+    pub ticker: exchange::Ticker,
+    pub price: Option<exchange::unit::Price>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum CrosshairLink {
+    #[default]
+    Disabled,
+    Enabled(Option<LinkedCrosshair>),
+}
+
+impl CrosshairLink {
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled(_))
+    }
+
+    pub const fn cursor(self) -> Option<LinkedCrosshair> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(link) => link,
+        }
+    }
+}
+
 const LEGEND_TEXT_SIZE: f32 = 12.0;
 const LEGEND_CHAR_WIDTH: f32 = LEGEND_TEXT_SIZE * 0.64;
 const LEGEND_TOP_PAD: f32 = 4.0;

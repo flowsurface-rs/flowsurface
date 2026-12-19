@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 pub mod axisx;
 pub mod axisy;
 pub mod indicator;
@@ -53,6 +55,36 @@ pub struct CanvasCaches {
     pub x_axis: iced::widget::canvas::Cache,
     pub overlay: iced::widget::canvas::Cache,
     pub scale_labels: iced::widget::canvas::Cache,
+    linked_crosshair: Cell<LinkedCrosshairGeometry>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LinkedCrosshairGeometry {
+    time: Option<(exchange::UnixMs, f32)>,
+    row: Option<(i64, f32)>,
+    tooltip: Option<iced::Point>,
+}
+
+impl CanvasCaches {
+    pub(super) fn update_linked_crosshair(
+        &self,
+        time: Option<(exchange::UnixMs, f32)>,
+        row: Option<(i64, f32)>,
+        tooltip: Option<iced::Point>,
+    ) {
+        let previous =
+            self.linked_crosshair
+                .replace(LinkedCrosshairGeometry { time, row, tooltip });
+        if previous.time != time {
+            self.x_axis.clear();
+        }
+        if previous.row != row {
+            self.y_axis.clear();
+        }
+        if previous.tooltip != tooltip {
+            self.overlay.clear();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

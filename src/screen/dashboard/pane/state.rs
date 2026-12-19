@@ -10,6 +10,7 @@ use super::content::{
     timesales::TimeAndSales,
 };
 
+use crate::widget::chart::{CrosshairLink, LinkedCrosshair};
 use crate::{
     connector::fetcher::{self, FetchDemand, FetchKey},
     modal::{
@@ -33,8 +34,9 @@ use crate::{
     },
     window::{self, PixelRatio, Window},
 };
+use data::layout::dashboard::LinkSettings;
 use data::{
-    PaneSettingsSnapshot, PaneSettingsTransfer, UserTimezone,
+    PaneSettingsSnapshot, UserTimezone,
     chart::{Basis, kline::ChartSettings},
     layout::pane::{ContentKind, LinkGroup, PaneSetup, Settings, VisualConfig},
     stream::{PersistStreamKind, ResolvedStream},
@@ -55,13 +57,42 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub enum Effect {
-    RefreshStreams,
-    RequestFetch(Vec<FetchDemand>),
+    SelectChartBasis(Basis),
+    CrosshairMoved(Option<LinkedCrosshair>),
     SwitchTickersInGroup(TickerInfo),
     FocusWidget(iced::widget::Id),
     OpenUrl(String),
     OpenNetworkSettings,
     SharedChartResources(Box<ChartResourcesMessage>),
+}
+
+#[derive(Default)]
+pub struct ChartDataUpdate {
+    pub demands: Vec<FetchDemand>,
+    pub streams_changed: bool,
+}
+
+impl ChartDataUpdate {
+    pub fn extend(&mut self, other: Self) {
+        self.demands.extend(other.demands);
+        self.streams_changed |= other.streams_changed;
+    }
+}
+
+#[derive(Default)]
+pub struct Update {
+    pub action: Option<Effect>,
+    pub chart_data: ChartDataUpdate,
+    pub settings_changed: bool,
+}
+
+impl From<Effect> for Update {
+    fn from(action: Effect) -> Self {
+        Self {
+            action: Some(action),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,10 +113,12 @@ pub enum Message {
     ReplacePane(pane_grid::Pane),
     Popout,
     Merge,
+    SetLinkSettings(pane_grid::Pane, LinkSettings),
     SwitchLinkGroup(pane_grid::Pane, Option<LinkGroup>),
     VisualConfigChanged(pane_grid::Pane, VisualConfig, bool),
     ToggleInspector(pane_grid::Pane, InspectorPage),
     SyncKlineSettings(pane_grid::Pane),
+    CrosshairMoved(pane_grid::Pane, Option<LinkedCrosshair>),
     PaneEvent(pane_grid::Pane, Event),
 }
 
@@ -154,6 +187,81 @@ impl State {
             StreamKind::Depth { ticker_info, .. } => Some(*ticker_info),
             StreamKind::Trades { ticker_info, .. } => Some(*ticker_info),
         })
+    }
+
+    pub fn chart_basis(&self) -> Option<Basis> {
+        match &self.content {
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => Some(chart.basis),
+            _ => self.kline_chart().map(KlineChart::basis),
+        }
+    }
+
+    pub fn supports_interval(&self, interval: exchange::Timeframe) -> bool {
+        match &self.content {
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart
+                .ticker_info
+                .exchange()
+                .supports_heatmap_timeframe(interval),
+            _ => self.kline_chart().is_some_and(|chart| {
+                chart.series().iter().all(|series| {
+                    series
+                        .ticker_info
+                        .exchange()
+                        .supports_kline_timeframe(interval)
+                })
+            }),
+        }
+    }
+
+    pub fn set_chart_basis(&mut self, basis: Basis, store: &data::TickerStore) -> ChartDataUpdate {
+        let Some(current) = self.chart_basis() else {
+            return ChartDataUpdate::default();
+        };
+        if let Some(Modal::StreamModifier(modifier)) = &mut self.modal {
+            modifier.update_kind_with_basis(basis);
+        }
+        if current == basis {
+            return ChartDataUpdate::default();
+        }
+        self.settings.selected_basis = Some(basis);
+        if let Content::ShaderHeatmap(HeatmapContent::Active(chart)) = &mut self.content {
+            let mut update = ChartDataUpdate::default();
+            if let Basis::Time(tf) = basis {
+                let depth = self.streams.ready_iter_mut().and_then(|mut streams| {
+                    streams.find(|s| matches!(s, StreamKind::Depth { .. }))
+                });
+                if let Some(StreamKind::Depth {
+                    push_freq,
+                    ticker_info,
+                    ..
+                }) = depth
+                    && ticker_info.exchange().is_custom_push_freq()
+                {
+                    let next = exchange::PushFrequency::Custom(tf);
+                    update.streams_changed = *push_freq != next;
+                    *push_freq = next;
+                }
+                let subscription = self
+                    .streams
+                    .ready_iter()
+                    .into_iter()
+                    .flatten()
+                    .find_map(data::store::DepthSubscription::from_stream);
+                chart.reconfigure(basis, chart.tick_size(), subscription, store);
+            }
+            return update;
+        }
+        let Content::Kline {
+            chart: Some(chart), ..
+        } = &mut self.content
+        else {
+            return ChartDataUpdate::default();
+        };
+        let update = chart.apply_command(ChartCommand::SetBasis(basis), store);
+        ChartDataUpdate {
+            demands: update.demands,
+            streams_changed: self.sync_kline_streams(),
+        }
     }
 
     fn sync_kline_streams(&mut self) -> bool {
@@ -232,11 +340,26 @@ impl State {
 
             match kind {
                 ContentKind::CandlestickChart => {
-                    let tickers = if matches!(derived_plan.basis, Some(Basis::Tick(_))) {
-                        vec![tickers[0]]
-                    } else {
-                        tickers.to_vec()
-                    };
+                    let mut tickers = tickers;
+                    match derived_plan.basis {
+                        Some(Basis::Tick(_)) => tickers.truncate(1),
+                        Some(Basis::Time(tf)) if tickers.len() == 1 => {
+                            if let Some(chart) = self.kline_chart() {
+                                tickers.extend(
+                                    chart
+                                        .series()
+                                        .iter()
+                                        .skip(1)
+                                        .map(|series| series.ticker_info)
+                                        .filter(|info| {
+                                            *info != base_ticker
+                                                && info.exchange().supports_kline_timeframe(tf)
+                                        }),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
 
                     let content =
                         Content::new_kline(&self.content, &tickers, &self.settings, ticker_store);
@@ -364,6 +487,8 @@ impl State {
         tickers_table: &'a TickersTable,
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
+        link_settings: LinkSettings,
+        crosshair: CrosshairLink,
         fetch_coordinator: &'a fetcher::FetchCoordinator,
     ) -> pane_grid::Content<'a, Message, Theme, Renderer> {
         let mut top_left_buttons = if Content::Starter == self.content {
@@ -603,10 +728,14 @@ impl State {
                             pixel_ratio,
                             theme,
                             self.inspector.is_some(),
+                            crosshair,
                             fetch_coordinator,
                         )
-                        .map(move |message| {
-                            Message::PaneEvent(id, Event::KlineInteraction(message))
+                        .map(move |message| match message {
+                            content::kline::Message::Chart(
+                                widget::chart::kline::KlineWidgetEvent::CrosshairMoved(link),
+                            ) => Message::CrosshairMoved(id, link),
+                            message => Message::PaneEvent(id, Event::KlineInteraction(message)),
                         })
                 } else {
                     uninitialized_base(ContentKind::CandlestickChart)
@@ -614,10 +743,11 @@ impl State {
             }
             Content::ShaderHeatmap(heatmap) => {
                 if let HeatmapContent::Active(chart) = heatmap {
-                    let base =
-                        HeatmapShader::view(chart, timezone, pixel_ratio).map(move |message| {
+                    let base = HeatmapShader::view(chart, timezone, pixel_ratio, crosshair).map(
+                        move |message| {
                             Message::PaneEvent(id, Event::HeatmapShaderInteraction(message))
-                        });
+                        },
+                    );
 
                     let ticker_info = self.stream_pair();
                     let exchange = ticker_info.as_ref().map(|info| info.ticker.exchange);
@@ -655,8 +785,14 @@ impl State {
             }
         };
 
-        let body =
-            self.compose_stack_view(base, id, compact_controls, tickers_table, chart_resources);
+        let body = self.compose_stack_view(
+            base,
+            id,
+            compact_controls,
+            tickers_table,
+            chart_resources,
+            link_settings,
+        );
 
         let body = column![
             iced::widget::rule::horizontal(1.0).style(style::split_ruler),
@@ -714,40 +850,39 @@ impl State {
         &mut self,
         msg: Event,
         chart_settings: &mut ChartSettings,
-        chart_resources: &SharedChartResources,
+        presets: &PresetLibrary,
+        drawings: &mut content::kline::DrawingLibrary,
         ticker_store: &data::TickerStore,
-    ) -> Option<Effect> {
-        let effect = self.update_event(msg, chart_settings, chart_resources, ticker_store);
+    ) -> Update {
+        let update = self.update_event(msg, chart_settings, presets, drawings, ticker_store);
         self.reconcile_inspector();
-        effect
+        update
     }
 
     fn update_event(
         &mut self,
         msg: Event,
         chart_settings: &mut ChartSettings,
-        chart_resources: &SharedChartResources,
+        presets: &PresetLibrary,
+        drawings: &mut content::kline::DrawingLibrary,
         ticker_store: &data::TickerStore,
-    ) -> Option<Effect> {
+    ) -> Update {
         match msg {
             Event::PresetEditor(message) => {
                 let Content::Kline {
                     chart: Some(chart), ..
                 } = &self.content
                 else {
-                    return None;
+                    return Update::default();
                 };
-                let action = self
-                    .preset_editor
-                    .update(message, chart_resources.presets(), chart);
-                return self.apply_preset_editor_action(
-                    action,
-                    chart_resources.presets(),
-                    ticker_store,
-                );
+                let action = self.preset_editor.update(message, presets, chart);
+                return self.apply_preset_editor_action(action, presets, ticker_store);
             }
             Event::ShowModal(requested_modal) => {
-                return self.show_modal_with_focus(requested_modal);
+                return Update {
+                    action: self.show_modal_with_focus(requested_modal),
+                    ..Update::default()
+                };
             }
             Event::HideModal => {
                 self.modal = None;
@@ -762,7 +897,7 @@ impl State {
                     let modal = Modal::MiniTickersList(MiniPanel::new());
 
                     if let Some(effect) = self.show_modal_with_focus(modal) {
-                        return Some(effect);
+                        return effect.into();
                     }
                 }
             }
@@ -774,15 +909,15 @@ impl State {
                     )
                 ) && (self.modal.take().is_some() || self.go_back())
                 {
-                    return None;
+                    return Update::default();
                 }
-                let action = match &mut self.content {
+                let update = match &mut self.content {
                     Content::Kline { chart: Some(c), .. } => {
-                        c.update(message, chart_settings, ticker_store)
+                        c.update(message, chart_settings, drawings, ticker_store)
                     }
-                    _ => None,
+                    _ => return Update::default(),
                 };
-                return self.finish_kline_action(action, ticker_store);
+                return self.finish_kline_action(update);
             }
             Event::Settings(message) => return self.update_settings(message),
             Event::LadderInteraction(message) => {
@@ -800,7 +935,7 @@ impl State {
             }
             Event::StreamModifierChanged(message) => {
                 if let Some(Modal::StreamModifier(mut modifier)) = self.modal.take() {
-                    let mut effect: Option<Effect> = None;
+                    let mut update = Update::default();
 
                     if let Some(action) = modifier.update(message) {
                         match action {
@@ -831,14 +966,18 @@ impl State {
                                     .map(|ti| ti.exchange().is_depth_client_aggr())
                                     .unwrap_or(false);
 
-                                if let Some(mut it) = self.streams.ready_iter_mut() {
-                                    for s in &mut it {
-                                        if let StreamKind::Depth { depth_aggr, .. } = s {
-                                            *depth_aggr = if is_client {
-                                                StreamTicksize::Client
-                                            } else {
-                                                StreamTicksize::ServerSide(tm)
-                                            };
+                                let ticksize = if is_client {
+                                    StreamTicksize::Client
+                                } else {
+                                    StreamTicksize::ServerSide(tm)
+                                };
+                                if let Some(streams) = self.streams.ready_iter_mut() {
+                                    for stream in streams {
+                                        if let StreamKind::Depth { depth_aggr, .. } = stream
+                                            && *depth_aggr != ticksize
+                                        {
+                                            *depth_aggr = ticksize;
+                                            update.chart_data.streams_changed = true;
                                         }
                                     }
                                 }
@@ -858,85 +997,22 @@ impl State {
                                     }
                                     _ => {}
                                 }
-                                if !is_client {
-                                    effect = Some(Effect::RefreshStreams);
-                                }
                             }
                             modal::stream::Action::BasisSelected(new_basis) => {
-                                modifier.update_kind_with_basis(new_basis);
-                                self.settings.selected_basis = Some(new_basis);
-
-                                match &mut self.content {
-                                    Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
-                                        if let Some(stream_type) =
-                                            self.streams.ready_iter_mut().and_then(|mut it| {
-                                                it.find(|s| matches!(s, StreamKind::Depth { .. }))
-                                            })
-                                            && let StreamKind::Depth {
-                                                push_freq,
-                                                ticker_info,
-                                                ..
-                                            } = stream_type
-                                            && ticker_info.exchange().is_custom_push_freq()
-                                        {
-                                            match new_basis {
-                                                Basis::Time(tf) => {
-                                                    *push_freq = exchange::PushFrequency::Custom(tf)
-                                                }
-                                                Basis::Tick(_) => {
-                                                    *push_freq =
-                                                        exchange::PushFrequency::ServerDefault
-                                                }
-                                            }
-                                        }
-                                        let subscription = self
-                                            .streams
-                                            .ready_iter()
-                                            .into_iter()
-                                            .flatten()
-                                            .find_map(|stream| {
-                                                data::store::DepthSubscription::from_stream(stream)
-                                            });
-                                        c.reconfigure(
-                                            new_basis,
-                                            c.tick_size(),
-                                            subscription,
-                                            ticker_store,
-                                        );
-
-                                        effect = Some(Effect::RefreshStreams);
-                                    }
-                                    Content::Kline { chart: Some(c), .. } => {
-                                        let action = c.apply_command(
-                                            ChartCommand::SetBasis(new_basis),
-                                            ticker_store,
-                                        );
-                                        let stream_plan_changed = self.sync_kline_streams();
-
-                                        if let Some(super::ChartAction::RequestFetch(fetch)) =
-                                            action
-                                        {
-                                            effect = Some(Effect::RequestFetch(fetch));
-                                        } else if stream_plan_changed {
-                                            effect = Some(Effect::RefreshStreams);
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                                self.modal = Some(Modal::StreamModifier(modifier));
+                                return Effect::SelectChartBasis(new_basis).into();
                             }
                         }
                     }
 
                     self.modal = Some(Modal::StreamModifier(modifier));
 
-                    if let Some(e) = effect {
-                        return Some(e);
-                    }
+                    return update;
                 }
             }
             Event::HeatmapShaderInteraction(message) => {
-                if let Content::ShaderHeatmap(HeatmapContent::Active(c)) = &mut self.content {
-                    c.update(message);
+                if let Content::ShaderHeatmap(HeatmapContent::Active(chart)) = &mut self.content {
+                    chart.update(message);
                 }
             }
             Event::HeatmapBackground(message) => {
@@ -952,51 +1028,53 @@ impl State {
 
                     let crate::modal::pane::mini_tickers_list::Action::RowSelected(sel) = action;
                     match sel {
+                        RowSelection::Add(_) | RowSelection::Remove(_)
+                            if matches!(self.content, Content::TimeAndSales(Some(_))) =>
+                        {
+                            let streams_changed = self.change_timesales_ticker(sel);
+                            return Update {
+                                chart_data: ChartDataUpdate {
+                                    streams_changed,
+                                    ..ChartDataUpdate::default()
+                                },
+                                ..Update::default()
+                            };
+                        }
                         RowSelection::Add(ti) => {
-                            if matches!(self.content, Content::TimeAndSales(Some(_))) {
-                                return self.change_timesales_ticker(sel);
-                            }
                             if let Content::Kline { chart: Some(c), .. } = &mut self.content {
                                 if matches!(c.basis(), Basis::Tick(_)) {
-                                    return None;
+                                    return Update::default();
                                 }
 
-                                let _ = c.apply_command(
+                                let update = c.apply_command(
                                     ChartCommand::AddTicker { ticker_info: ti },
                                     ticker_store,
                                 );
-                                if self.sync_kline_streams() {
-                                    return Some(Effect::RefreshStreams);
-                                }
+                                return self.finish_kline_action(update);
                             }
                         }
                         RowSelection::Remove(ti) => {
-                            if matches!(self.content, Content::TimeAndSales(Some(_))) {
-                                return self.change_timesales_ticker(sel);
-                            }
                             if let Content::Kline { chart: Some(c), .. } = &mut self.content {
-                                let _ = c.apply_command(
+                                let update = c.apply_command(
                                     ChartCommand::RemoveTicker { ticker_info: ti },
                                     ticker_store,
                                 );
-                                if self.sync_kline_streams() {
-                                    return Some(Effect::RefreshStreams);
-                                }
+                                return self.finish_kline_action(update);
                             }
                         }
                         RowSelection::Switch(ti) => {
-                            return Some(Effect::SwitchTickersInGroup(ti));
+                            return Effect::SwitchTickersInGroup(ti).into();
                         }
                     }
                 }
             }
         }
-        None
+        Update::default()
     }
 
-    fn change_timesales_ticker(&mut self, selection: RowSelection) -> Option<Effect> {
+    fn change_timesales_ticker(&mut self, selection: RowSelection) -> bool {
         let ResolvedStream::Ready(streams) = &mut self.streams else {
-            return None;
+            return false;
         };
         match selection {
             RowSelection::Add(ticker_info) => {
@@ -1004,7 +1082,7 @@ impl State {
                     .iter()
                     .any(|stream| stream.ticker_info().ticker == ticker_info.ticker)
                 {
-                    return None;
+                    return false;
                 }
                 streams.push(StreamKind::Trades { ticker_info });
             }
@@ -1013,35 +1091,36 @@ impl State {
                     .first()
                     .is_some_and(|stream| stream.ticker_info().ticker == ticker_info.ticker)
                 {
-                    return None;
+                    return false;
                 }
                 let previous_len = streams.len();
                 streams.retain(|stream| stream.ticker_info().ticker != ticker_info.ticker);
                 if streams.len() == previous_len {
-                    return None;
+                    return false;
                 }
             }
-            RowSelection::Switch(_) => return None,
+            RowSelection::Switch(_) => return false,
         }
 
         if let Content::TimeAndSales(Some(panel)) = &mut self.content {
             let tickers: Vec<_> = streams.iter().map(|stream| stream.ticker_info()).collect();
             panel.set_sources(&tickers);
         }
-        Some(Effect::RefreshStreams)
+        true
     }
 
-    fn update_settings(&mut self, message: settings::Message) -> Option<Effect> {
-        match message {
-            settings::Message::HeatmapIndicator(message) => {
-                if let Content::ShaderHeatmap(HeatmapContent::Active(chart)) = &mut self.content {
-                    chart.update_indicator_settings(message);
-                }
-            }
-            settings::Message::VisualConfigChanged { .. } => {}
+    fn update_settings(&mut self, message: settings::Message) -> Update {
+        let settings_changed = match (message, &mut self.content) {
+            (
+                settings::Message::HeatmapIndicator(message),
+                Content::ShaderHeatmap(HeatmapContent::Active(chart)),
+            ) => chart.update_indicator_settings(message),
+            _ => false,
+        };
+        Update {
+            settings_changed,
+            ..Update::default()
         }
-
-        None
     }
 
     fn kline_chart(&self) -> Option<&KlineChart> {
@@ -1051,6 +1130,19 @@ impl State {
             } => Some(chart),
             _ => None,
         }
+    }
+
+    pub fn kline_chart_mut(&mut self) -> Option<&mut KlineChart> {
+        match &mut self.content {
+            Content::Kline {
+                chart: Some(chart), ..
+            } => Some(chart),
+            _ => None,
+        }
+    }
+
+    pub fn drawing_tool_state(&self) -> Option<super::DrawingToolState> {
+        self.kline_chart().map(KlineChart::drawing_tool_state)
     }
 
     fn supports_inspector(&self, page: InspectorPage) -> bool {
@@ -1260,6 +1352,7 @@ impl State {
         compact_controls: Option<Element<'a, Message>>,
         tickers_table: &'a TickersTable,
         chart_resources: &'a SharedChartResources,
+        link_settings: LinkSettings,
     ) -> Element<'a, Message> {
         let base = if let Some(inspector) = self.inspector_view(pane, chart_resources) {
             row![
@@ -1285,7 +1378,12 @@ impl State {
 
         match &self.modal {
             Some(Modal::LinkGroup) => {
-                let content = link_group_modal(pane, self.link_group);
+                let content = modal::link_group_modal(
+                    self.link_group,
+                    link_settings,
+                    move |group| Message::SwitchLinkGroup(pane, group),
+                    move |settings| Message::SetLinkSettings(pane, settings),
+                );
 
                 stack_modal(
                     base,
@@ -1425,13 +1523,17 @@ impl State {
         action: Option<PresetEditorAction>,
         presets: &PresetLibrary,
         ticker_store: &data::TickerStore,
-    ) -> Option<Effect> {
-        match action? {
-            PresetEditorAction::FocusWidget(id) => Some(Effect::FocusWidget(id)),
-            PresetEditorAction::Command(command) => Some(Effect::SharedChartResources(Box::new(
-                ChartResourcesMessage::Presets(command),
-            ))),
-            PresetEditorAction::Apply(id) => self.apply_chart_preset(id, presets, ticker_store),
+    ) -> Update {
+        match action {
+            None => Update::default(),
+            Some(PresetEditorAction::FocusWidget(id)) => Effect::FocusWidget(id).into(),
+            Some(PresetEditorAction::Command(command)) => {
+                Effect::SharedChartResources(Box::new(ChartResourcesMessage::Presets(command)))
+                    .into()
+            }
+            Some(PresetEditorAction::Apply(id)) => {
+                self.apply_chart_preset(id, presets, ticker_store)
+            }
         }
     }
 
@@ -1440,29 +1542,29 @@ impl State {
         id: uuid::Uuid,
         presets: &PresetLibrary,
         ticker_store: &data::TickerStore,
-    ) -> Option<Effect> {
+    ) -> Update {
         let Some(preset) = presets.get(Some(id)) else {
             self.notifications
                 .push(Toast::error("This preset no longer exists."));
-            return None;
+            return Update::default();
         };
 
         let Content::Kline {
             chart: Some(chart), ..
         } = &mut self.content
         else {
-            return None;
+            return Update::default();
         };
         let result = chart.apply_preset(id, &preset.settings, ticker_store);
 
         match result {
-            Ok(action) => {
+            Ok(update) => {
                 self.reconcile_inspector();
-                self.finish_kline_action(action, ticker_store)
+                self.finish_kline_action(update)
             }
             Err(error) => {
                 self.notifications.push(Toast::error(error));
-                None
+                Update::default()
             }
         }
     }
@@ -1483,33 +1585,23 @@ impl State {
         self.preset_editor.command_completed();
     }
 
-    fn finish_kline_action(
-        &mut self,
-        action: Option<KlineAction>,
-        ticker_store: &data::TickerStore,
-    ) -> Option<Effect> {
-        let effect = match action {
-            Some(KlineAction::RequestFetch(fetch)) => Some(Effect::RequestFetch(fetch)),
-            Some(KlineAction::OpenNetworkSettings) => Some(Effect::OpenNetworkSettings),
-            Some(KlineAction::OpenUrl(url)) => Some(Effect::OpenUrl(url)),
-            Some(KlineAction::FocusWidget(id)) => Some(Effect::FocusWidget(id)),
-            Some(KlineAction::SharedChartResources(message)) => {
-                Some(Effect::SharedChartResources(message))
-            }
-            Some(KlineAction::RemoveSeries(ticker_info)) => {
-                if let Content::Kline {
-                    chart: Some(chart), ..
-                } = &mut self.content
-                {
-                    let _ = chart
-                        .apply_command(ChartCommand::RemoveTicker { ticker_info }, ticker_store);
-                }
-                Some(Effect::RefreshStreams)
-            }
-            None => None,
-        };
+    fn finish_kline_action(&mut self, update: content::kline::ChartUpdate) -> Update {
+        let action = update.action.map(|action| match action {
+            KlineAction::OpenNetworkSettings => Effect::OpenNetworkSettings,
+            KlineAction::OpenUrl(url) => Effect::OpenUrl(url),
+            KlineAction::FocusWidget(id) => Effect::FocusWidget(id),
+            KlineAction::SharedChartResources(message) => Effect::SharedChartResources(message),
+        });
         let streams_changed = self.sync_kline_streams();
-        effect.or_else(|| streams_changed.then_some(Effect::RefreshStreams))
+
+        Update {
+            action,
+            chart_data: ChartDataUpdate {
+                demands: update.demands,
+                streams_changed,
+            },
+            settings_changed: update.settings_changed,
+        }
     }
 
     pub fn clear_missing_preset(&mut self, presets: &PresetLibrary) {
@@ -1600,35 +1692,55 @@ impl State {
         self.id
     }
 
-    pub fn settings_snapshot(
-        &self,
-        transfer: PaneSettingsTransfer,
-    ) -> Option<PaneSettingsSnapshot> {
-        self.content.settings_snapshot(transfer)
+    pub fn settings_snapshot(&self) -> Option<PaneSettingsSnapshot> {
+        self.content.settings_snapshot()
+    }
+
+    pub fn set_visual_config(&mut self, config: VisualConfig) -> bool {
+        if !self.content.change_visual_config(&config) {
+            return false;
+        }
+        self.settings.visual_config = Some(config);
+        true
     }
 
     pub fn apply_settings_snapshot(
         &mut self,
         snapshot: &PaneSettingsSnapshot,
         ticker_store: &data::TickerStore,
-    ) -> Option<Vec<FetchDemand>> {
-        if !self.content.can_apply_settings_snapshot(snapshot) {
-            return None;
-        }
-
-        if !matches!(snapshot, PaneSettingsSnapshot::Kline(_)) {
-            let visual_config = snapshot.visual_config();
-            self.settings.visual_config = visual_config.clone();
-            if let Some(config) = visual_config {
-                self.content.change_visual_config(config);
+    ) -> ChartDataUpdate {
+        match snapshot {
+            PaneSettingsSnapshot::Heatmap(snapshot) => {
+                if self.set_visual_config(VisualConfig::Heatmap(snapshot.config))
+                    && let Content::ShaderHeatmap(heatmap) = &mut self.content
+                {
+                    heatmap.set_indicator_config(snapshot.indicators.clone());
+                }
+            }
+            PaneSettingsSnapshot::TimeAndSales(config) => {
+                self.set_visual_config(VisualConfig::TimeAndSales(*config));
+            }
+            PaneSettingsSnapshot::Ladder(config) => {
+                self.set_visual_config(VisualConfig::Ladder(*config));
+            }
+            PaneSettingsSnapshot::Kline {
+                settings,
+                selected_preset,
+            } => {
+                let Some(chart) = self.kline_chart_mut() else {
+                    return ChartDataUpdate::default();
+                };
+                let demands = chart
+                    .apply_settings_snapshot(settings, *selected_preset, ticker_store)
+                    .unwrap_or_default();
+                self.reconcile_inspector();
+                return ChartDataUpdate {
+                    demands,
+                    streams_changed: self.sync_kline_streams(),
+                };
             }
         }
-
-        let requests = self.content.apply_settings_snapshot(snapshot, ticker_store);
-        self.reconcile_inspector();
-        self.sync_kline_streams();
-
-        requests
+        ChartDataUpdate::default()
     }
 }
 
@@ -1646,48 +1758,6 @@ impl Default for State {
             link_group: None,
         }
     }
-}
-
-fn link_group_modal<'a>(
-    pane: pane_grid::Pane,
-    selected_group: Option<LinkGroup>,
-) -> Element<'a, Message> {
-    let mut grid = column![].spacing(4);
-    let rows = LinkGroup::ALL.chunks(3);
-
-    for row_groups in rows {
-        let mut button_row = row![].spacing(4);
-
-        for &group in row_groups {
-            let is_selected = selected_group == Some(group);
-            let btn_content = text(group.to_string()).font(style::AZERET_MONO);
-
-            let btn = if is_selected {
-                button_with_tooltip(
-                    btn_content.align_x(iced::Alignment::Center),
-                    Message::SwitchLinkGroup(pane, None),
-                    Some("Unlink"),
-                    tooltip::Position::Bottom,
-                    move |theme, status| style::button::menu_body(theme, status, true),
-                )
-            } else {
-                button(btn_content.align_x(iced::Alignment::Center))
-                    .on_press(Message::SwitchLinkGroup(pane, Some(group)))
-                    .style(move |theme, status| style::button::menu_body(theme, status, false))
-                    .into()
-            };
-
-            button_row = button_row.push(btn);
-        }
-
-        grid = grid.push(button_row);
-    }
-
-    container(grid)
-        .max_width(240)
-        .padding(16)
-        .style(style::chart_modal)
-        .into()
 }
 
 fn ticksize_modifier<'a>(

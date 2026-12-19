@@ -29,6 +29,9 @@ pub struct Layouts {
     pub layouts: Vec<Layout>,
     pub active_layout: Option<String>,
     #[serde(default)]
+    pub shared_drawings:
+        std::collections::BTreeMap<exchange::Ticker, Vec<crate::chart::kline::SharedDrawing>>,
+    #[serde(default)]
     pub chart_presets: Vec<crate::chart::kline::ChartPreset>,
 }
 

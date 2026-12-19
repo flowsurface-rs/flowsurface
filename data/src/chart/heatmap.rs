@@ -38,7 +38,7 @@ impl Default for Config {
 
 #[derive(Debug, Clone)]
 pub struct SettingsSnapshot {
-    pub config: Option<Config>,
+    pub config: Config,
     pub indicators: indicators::HeatmapIndicatorConfig,
 }
 

@@ -10,6 +10,22 @@ pub const MAX_DRAWING_STROKE_WIDTH: f32 = 4.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DrawingId(pub u64);
 
+impl DrawingId {
+    const SHARED_BIT: u64 = 1 << 63;
+
+    pub fn shared(id: u64) -> Self {
+        Self(id | Self::SHARED_BIT)
+    }
+
+    pub fn is_shared(self) -> bool {
+        self.0 & Self::SHARED_BIT != 0
+    }
+
+    pub fn local(self) -> u64 {
+        self.0 & !Self::SHARED_BIT
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DrawingTool {
     #[default]
@@ -467,6 +483,36 @@ pub struct DrawingEntity {
     pub style: DrawingStyle,
     pub locked: bool,
     pub visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DrawingEntity")]
+pub struct SharedDrawing(DrawingEntity);
+
+impl SharedDrawing {
+    pub fn entity(&self) -> &DrawingEntity {
+        &self.0
+    }
+}
+
+impl TryFrom<DrawingEntity> for SharedDrawing {
+    type Error = &'static str;
+
+    fn try_from(entity: DrawingEntity) -> Result<Self, Self::Error> {
+        if entity.id.is_shared() && entity.object.is_shareable() {
+            Ok(Self(entity))
+        } else {
+            Err("expected a shared time drawing on the price panel")
+        }
+    }
+}
+
+impl DrawingObject {
+    pub fn is_shareable(&self) -> bool {
+        self.coordinates_match(DrawingX::default())
+            && (matches!(self, Self::VerticalLine { .. })
+                || self.handle_panel_id() == Some(PanelId::Main))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

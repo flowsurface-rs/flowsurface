@@ -77,6 +77,7 @@ impl SceneKey {
 }
 pub use data::chart::kline::{YUnit, YUnitRange};
 
+use super::{CrosshairLink, LinkedCrosshair};
 use drawing::{
     DrawingMeasure, DrawingPointerInput, DrawingSnapshot, DrawingTool, DrawingView,
     KlineWidgetDrawingEvent, WidgetDrawingState,
@@ -184,6 +185,10 @@ struct State {
     y_axis_gutter_width: f32,
     gutter_cache_key: Option<GutterCacheKey>,
     prepared_key: Option<SceneKey>,
+    published_crosshair: Option<LinkedCrosshair>,
+    pending_crosshair: Option<Option<LinkedCrosshair>>,
+    last_linked_cursor: Option<LinkedCrosshair>,
+    last_horizontal_world: HorizontalWorld,
 }
 
 impl Default for State {
@@ -203,6 +208,10 @@ impl Default for State {
             gutter_cache_key: None,
             prepared_key: None,
             scene_cache: SceneCache::default(),
+            published_crosshair: None,
+            pending_crosshair: None,
+            last_linked_cursor: None,
+            last_horizontal_world: HorizontalWorld::new(DEFAULT_HORIZONTAL_SPACING_PX, 0.0),
         }
     }
 }
@@ -218,6 +227,13 @@ impl State {
             start: motion.origin,
             current: motion.current,
         })
+    }
+
+    fn queue_crosshair<M>(&mut self, link: Option<LinkedCrosshair>, shell: &mut Shell<'_, M>) {
+        self.pending_crosshair = (self.published_crosshair != link).then_some(link);
+        if self.pending_crosshair.is_some() {
+            shell.request_redraw();
+        }
     }
 }
 
@@ -276,6 +292,7 @@ pub enum KlineWidgetEvent {
     IndicatorRemove(PanelValueId),
     XAxisDoubleClick,
     DeletePressed,
+    CrosshairMoved(Option<LinkedCrosshair>),
 }
 
 impl From<KlineWidgetDrawingEvent> for KlineWidgetEvent {
@@ -307,6 +324,7 @@ pub struct KlineWidget<'a> {
     resolved_indicators: Arc<rustc_hash::FxHashSet<PanelValueId>>,
     timezone: UserTimezone,
     version: SceneKey,
+    crosshair_link: CrosshairLink,
     theme: &'a ThemeState,
     should_capture_escape: bool,
 }
@@ -355,6 +373,7 @@ impl<'a> KlineWidget<'a> {
             resolved_indicators,
             timezone: UserTimezone::Utc,
             version: SceneKey::default(),
+            crosshair_link: CrosshairLink::Disabled,
             theme,
             should_capture_escape: false,
         }
@@ -459,6 +478,11 @@ impl<'a> KlineWidget<'a> {
     pub fn with_version(mut self, mut version: SceneKey) -> Self {
         version.footprint = self.footprint_availability();
         self.version = version;
+        self
+    }
+
+    pub fn with_crosshair_link(mut self, link: CrosshairLink) -> Self {
+        self.crosshair_link = link;
         self
     }
 
@@ -1184,6 +1208,52 @@ impl<'a> KlineWidget<'a> {
             .collect()
     }
 
+    fn linked_cursor_info(&self, scene: &Scene, link: LinkedCrosshair) -> Option<CursorInfo> {
+        let x_unit = scene.x_unit_for_time(link.time)?;
+        let x_plot = scene.map_x_plot(x_unit);
+        let plot_width = scene.x_axis_plot_width().max(1.0);
+        let x_visible = (0.0..=plot_width).contains(&x_plot);
+
+        let primary_panel = scene.primary.panel_index;
+        let primary_plot = scene.primary_plot();
+        let y = self
+            .base_ticker_info()
+            .is_some_and(|info| info.ticker == link.ticker)
+            .then_some(link.price)
+            .flatten()
+            .and_then(|price| {
+                let price = price.to_f32_lossy();
+                let y_plot = scene.map_primary_plot_with_anchor_f32(price, scene.primary.anchor);
+                if !y_plot.is_finite()
+                    || y_plot < primary_plot.y
+                    || y_plot > primary_plot.y + primary_plot.height
+                {
+                    return None;
+                }
+                let value_scale = self.panel_value_scale(primary_panel);
+                Some((value_scale.value_to_unit_f32(price), y_plot))
+            });
+
+        let (y_primary_unit, y_plot) = match y {
+            Some((unit, y_plot)) => (Some(unit), y_plot),
+            None => (None, primary_plot.y),
+        };
+
+        if !x_visible && y_primary_unit.is_none() {
+            return None;
+        }
+
+        Some(CursorInfo {
+            x_unit,
+            panel_index: primary_panel,
+            y_primary_unit,
+            y_indicator_unit: None,
+            x_plot: x_plot.clamp(0.0, plot_width),
+            y_plot,
+            x_visible,
+        })
+    }
+
     fn apply_cursor_interaction(
         &self,
         scene: &mut Scene,
@@ -1407,6 +1477,7 @@ impl<'a> KlineWidget<'a> {
             y_indicator_unit,
             x_plot: snapped_x_plot,
             y_plot: snapped_y_plot,
+            x_visible: true,
         });
     }
 
@@ -1646,13 +1717,18 @@ impl<'a> KlineWidget<'a> {
         let hovering_plot = cursor_root_local
             .map(|local| matches!(base.layout.hit_test(local), LayoutHitZone::PanelPlot(_)))
             .unwrap_or(false);
-        let show_legend_values = self.legend_visibility.legend_values_always_visible()
+        let mut show_legend_values = self.legend_visibility.legend_values_always_visible()
             || (activity == SceneActivity::Idle && hovering_plot);
         let show_legends = self.legend_visibility.legend_always_visible() || hovering_plot;
         let keep_ticker_names = self.series().len() > 1;
 
         let mut scene = Scene::from_base(base);
         self.viewports().apply_panel_viewports(&mut scene);
+        let linked = self
+            .crosshair_link
+            .cursor()
+            .and_then(|link| self.linked_cursor_info(&scene, link));
+        show_legend_values = show_legend_values || linked.is_some_and(|cursor| cursor.x_visible);
         scene.chrome.ticker_legend = if show_legends || keep_ticker_names {
             self.legend_view().build_ticker_legend_layout(
                 &base.layout,
@@ -1707,6 +1783,10 @@ impl<'a> KlineWidget<'a> {
             activity,
             layers,
         );
+        if scene.interaction.cursor.is_none() {
+            scene.interaction.cursor = linked;
+            scene.interaction.linked = linked.is_some();
+        }
         Some(scene)
     }
 
@@ -1813,7 +1893,10 @@ where
     }
 
     fn state(&self) -> tree::State {
-        let mut state = State::default();
+        let mut state = State {
+            last_horizontal_world: self.horizontal_world,
+            ..State::default()
+        };
         self.study_objects
             .reconcile_states(&mut state.study_objects);
         tree::State::new(state)
@@ -1821,6 +1904,19 @@ where
 
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<State>();
+        let linked_cursor = self.crosshair_link.cursor();
+        if state.last_linked_cursor != linked_cursor {
+            state.last_linked_cursor = linked_cursor;
+            state.scheduler.request(RenderRequest::Interaction);
+        }
+        if !self.crosshair_link.is_enabled() {
+            state.published_crosshair = None;
+            state.pending_crosshair = None;
+        }
+        if state.last_horizontal_world != self.horizontal_world {
+            state.last_horizontal_world = self.horizontal_world;
+            state.scheduler.request(RenderRequest::All);
+        }
         let active_key = state
             .interaction
             .press_action()
@@ -2055,6 +2151,12 @@ where
                 )));
             }
             Event::Mouse(mouse_event) => {
+                if matches!(mouse_event, mouse::Event::CursorLeft)
+                    && self.crosshair_link.is_enabled()
+                {
+                    state.queue_crosshair(None, shell);
+                }
+
                 if matches!(mouse_event, mouse::Event::WheelScrolled { .. })
                     && matches!(
                         state.interaction.drag_action(),
@@ -2096,6 +2198,11 @@ where
                         return;
                     }
                 } else {
+                    if self.crosshair_link.is_enabled()
+                        && matches!(mouse_event, mouse::Event::CursorMoved { .. })
+                    {
+                        state.queue_crosshair(None, shell);
+                    }
                     state.scheduler.request(RenderRequest::Interaction);
                     return;
                 };
@@ -2318,6 +2425,29 @@ where
                         }
                     }
                     mouse::Event::CursorMoved { .. } => {
+                        if self.crosshair_link.is_enabled() {
+                            let link = scene.as_ref().and_then(|scene| {
+                                if scene.interaction.linked {
+                                    return None;
+                                }
+                                let cursor = scene.interaction.cursor?;
+                                let time = scene.time_for_x_unit(cursor.x_unit)?;
+                                let ticker = self.base_ticker_info()?.ticker;
+                                let price = cursor.y_primary_unit.map(|unit| {
+                                    exchange::unit::Price::from_f32(
+                                        self.panel_value_scale(cursor.panel_index)
+                                            .unit_to_value_f32(unit),
+                                    )
+                                });
+                                Some(LinkedCrosshair {
+                                    time,
+                                    ticker,
+                                    price,
+                                })
+                            });
+                            state.queue_crosshair(link, shell);
+                        }
+
                         if let Some(DrawingMeasure::Pending(measure_state)) =
                             self.drawing_snapshot.measure
                             && let Some(scene) = scene.as_ref()
@@ -2420,6 +2550,16 @@ where
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
+                let link = state
+                    .pending_crosshair
+                    .take()
+                    .unwrap_or(state.published_crosshair)
+                    .filter(|_| cursor.is_over(layout.bounds()));
+                if state.published_crosshair != link {
+                    state.published_crosshair = link;
+                    shell.publish(M::from(KlineWidgetEvent::CrosshairMoved(link)));
+                }
+
                 let layout_tree = state
                     .scene_cache
                     .get(&self.version)
