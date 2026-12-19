@@ -61,6 +61,13 @@ impl ParamsUniform {
         self.grid[2].round().max(1.0) as i64
     }
 
+    pub fn depth_window(&self, reference: i64) -> std::ops::RangeInclusive<i64> {
+        let latest = reference.saturating_add(self.heatmap_map[0] as i64);
+        latest
+            .saturating_sub(self.heatmap_tex[0] as i64)
+            .saturating_add(1)..=latest
+    }
+
     pub fn set_origin_x(&mut self, x: f32) {
         self.origin[0] = x;
     }

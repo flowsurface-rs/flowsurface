@@ -286,14 +286,10 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
         let tooltip = self.tooltip_cache.draw(renderer, bounds.size(), |frame| {
             let cell_height = self.scene.cell.height_px();
 
-            let tex_w = self.depth_grid.tex_w() as i64;
-            let tex_h = self.depth_grid.tex_h() as i64;
-
-            if tex_w <= 0 || tex_h <= 0 {
-                return;
-            }
-
-            if !self.time.origin.is_finite() {
+            if self.depth_grid.tex_w() == 0
+                || self.depth_grid.tex_h() == 0
+                || !self.time.origin.is_finite()
+            {
                 return;
             }
 
@@ -314,8 +310,8 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 steps_at_y / steps_per_y_bin.max(1)
             };
 
-            let snapped_chart_y =
-                view::bin_center(base_rel_y_bin, cell_height * steps_per_y_bin as f32);
+            let bin_height = cell_height * steps_per_y_bin as f32;
+            let snapped_chart_y = view::bin_center(base_rel_y_bin, bin_height);
 
             let snap_px_x = self
                 .scene
@@ -336,23 +332,28 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
             let y_start_bin = self.scene.params.heatmap_start_bin();
 
-            let any_nonzero = self.tooltip_neighborhood_has_data(
-                tex_w,
-                tex_h,
-                base_rel_y_bin,
-                base_bucket_abs,
-                y_start_bin,
-            );
+            let window = self.scene.params.depth_window(self.time.reference_bucket);
+            let cells = TOOLTIP_ROW_OFFSETS.map(|dy| {
+                let row = base_rel_y_bin
+                    .saturating_add(dy)
+                    .saturating_sub(y_start_bin);
+                TOOLTIP_COL_OFFSETS.map(|dx| {
+                    let bucket = base_bucket_abs.saturating_add(dx);
+                    if self.time.chart_x(bucket) > 0.0 {
+                        return None;
+                    }
+                    self.depth_grid.quantities_at(bucket, row, &window)
+                })
+            });
 
-            if !any_nonzero {
+            if cells.iter().flatten().all(Option::is_none) {
                 self.draw_full_crosshair(frame, theme, bounds, x, y);
                 return;
             }
 
             if let Some(neighborhood_rect) = self.tooltip_neighborhood_rect_px(
                 bounds,
-                cell_height,
-                steps_per_y_bin,
+                bin_height,
                 base_rel_y_bin,
                 base_bucket_abs,
             ) {
@@ -372,35 +373,11 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
             frame.fill_rectangle(layout.rect.position(), layout.rect.size(), bg);
 
-            for (row_idx, &dy) in TOOLTIP_ROW_OFFSETS.iter().enumerate() {
-                let rel_y_bin = base_rel_y_bin.saturating_add(dy);
-                let y_tex = rel_y_bin.saturating_sub(y_start_bin);
-                if y_tex < 0 || y_tex >= tex_h {
-                    continue;
-                }
-
-                for (col_idx, &dx) in TOOLTIP_COL_OFFSETS.iter().enumerate() {
-                    let bucket = base_bucket_abs.saturating_add(dx);
-                    let x_ring = self.depth_grid.ring_x_for_bucket(bucket) as i64;
-                    if x_ring < 0 || x_ring >= tex_w {
+            for (row_idx, row) in cells.into_iter().enumerate() {
+                for (col_idx, pair) in row.into_iter().enumerate() {
+                    let Some((bid_u32, ask_u32)) = pair else {
                         continue;
-                    }
-
-                    let idx = (y_tex as usize) * (tex_w as usize) + (x_ring as usize);
-                    if idx >= self.depth_grid.bids_len() || idx >= self.depth_grid.asks_len() {
-                        continue;
-                    }
-
-                    let (bid_u32, ask_u32) =
-                        match (self.depth_grid.get_bid(idx), self.depth_grid.get_ask(idx)) {
-                            (Some(b), Some(a)) => (b, a),
-                            _ => continue,
-                        };
-
-                    if bid_u32 == 0 && ask_u32 == 0 {
-                        continue;
-                    }
-
+                    };
                     let (is_bid, qty_u32) = if bid_u32 >= ask_u32 {
                         (true, bid_u32)
                     } else {
@@ -646,46 +623,10 @@ impl<'a> OverlayCanvas<'a> {
         );
     }
 
-    fn tooltip_neighborhood_has_data(
-        &self,
-        tex_w: i64,
-        tex_h: i64,
-        base_rel_y_bin: i64,
-        base_bucket_abs: i64,
-        y_start_bin: i64,
-    ) -> bool {
-        for &dy in &TOOLTIP_ROW_OFFSETS {
-            let rel_y_bin = base_rel_y_bin.saturating_add(dy);
-            let y_tex = rel_y_bin.saturating_sub(y_start_bin);
-            if y_tex < 0 || y_tex >= tex_h {
-                continue;
-            }
-
-            for &dx in &TOOLTIP_COL_OFFSETS {
-                let bucket = base_bucket_abs.saturating_add(dx);
-                let x_ring = self.depth_grid.ring_x_for_bucket(bucket) as i64;
-                if x_ring < 0 || x_ring >= tex_w {
-                    continue;
-                }
-
-                let idx = (y_tex as usize) * (tex_w as usize) + (x_ring as usize);
-
-                if let Some((bid, ask)) = self.depth_grid.get_pair(idx)
-                    && (bid != 0 || ask != 0)
-                {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
     fn tooltip_neighborhood_rect_px(
         &self,
         bounds: Rectangle,
-        cell_height: f32,
-        steps_per_y_bin: i64,
+        y_bin_h_px: f32,
         base_rel_y_bin: i64,
         base_bucket_abs: i64,
     ) -> Option<Rectangle> {
@@ -697,12 +638,12 @@ impl<'a> OverlayCanvas<'a> {
         let left_bucket = base_bucket_abs.saturating_add(min_col);
         let right_bucket_excl = base_bucket_abs.saturating_add(max_col.saturating_add(1));
 
-        let left_chart_x = self.time.chart_x(left_bucket);
-        let right_chart_x = self.time.chart_x(right_bucket_excl);
+        let window = self.scene.params.depth_window(self.time.reference_bucket);
+        let left_chart_x = self.time.chart_x(left_bucket.max(*window.start()));
+        let right_chart_x = self.time.chart_x(right_bucket_excl).min(0.0);
 
         let min_rel_y_bin = base_rel_y_bin.saturating_add(min_row);
         let max_rel_y_bin = base_rel_y_bin.saturating_add(max_row);
-        let y_bin_h_px = (steps_per_y_bin.max(1) as f32) * cell_height;
 
         let top_chart_y = -((max_rel_y_bin as f32 + 1.0) * y_bin_h_px);
         let bottom_chart_y = -((min_rel_y_bin as f32) * y_bin_h_px);

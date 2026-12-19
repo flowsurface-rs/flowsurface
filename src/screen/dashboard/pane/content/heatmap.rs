@@ -191,11 +191,7 @@ impl HeatmapShader {
     }
 
     fn finish_navigation(&mut self, axis: ZoomAxis) {
-        match axis {
-            ZoomAxis::Horizontal => self.canvas_invalidation.mark_axis_x_motion(),
-            ZoomAxis::Vertical => self.canvas_invalidation.mark_axis_y_motion(),
-            ZoomAxis::Both => self.canvas_invalidation.mark_axes_motion(),
-        }
+        self.canvas_invalidation.mark_motion(axis);
         let resumed = axis != ZoomAxis::Vertical && self.try_resume_if_x0_visible();
         self.try_rebuild_instances();
         if !resumed {
@@ -394,7 +390,9 @@ impl HeatmapShader {
         self.palette = Some(palette);
         self.last_overlay_frame = None;
 
-        self.scene.sync_palette(self.palette.as_ref());
+        self.scene
+            .params
+            .set_palette_rgb(palette.bid_rgb, palette.ask_rgb);
         self.canvas_invalidation.mark_all();
     }
 

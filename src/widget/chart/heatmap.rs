@@ -73,7 +73,6 @@ pub struct HeatmapShaderWidget<'a> {
     y_axis: AxisYLabelCanvas<'a>,
     overlay: OverlayCanvas<'a>,
     y_axis_gutter: Length,
-    x_axis_height: Length,
     indicators: &'a HeatmapIndicators,
     ticker_info: TickerInfo,
     indicator_panels: &'a EnumMap<HeatmapPanel, scene::indicator::Panel>,
@@ -105,17 +104,11 @@ impl<'a> HeatmapShaderWidget<'a> {
             crosshair,
             caches,
             y_axis_gutter: DEFAULT_Y_AXIS_GUTTER,
-            x_axis_height: DEFAULT_X_AXIS_HEIGHT,
         }
     }
 
     pub fn with_y_axis_gutter(mut self, width: impl Into<Length>) -> Self {
         self.y_axis_gutter = width.into();
-        self
-    }
-
-    pub fn with_x_axis_height(mut self, height: impl Into<Length>) -> Self {
-        self.x_axis_height = height.into();
         self
     }
 }
@@ -445,8 +438,8 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             .min(size.width)
             .max(0.0);
         let x_axis_h = iced_layout::Limits::new(Size::ZERO, size)
-            .height(self.x_axis_height)
-            .resolve(Length::Shrink, self.x_axis_height, Size::ZERO)
+            .height(DEFAULT_X_AXIS_HEIGHT)
+            .resolve(Length::Shrink, DEFAULT_X_AXIS_HEIGHT, Size::ZERO)
             .height
             .min(size.height)
             .max(0.0);
@@ -468,7 +461,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         let geometry = HeatmapLayout::from_layout(layout, self.indicators);
         let plot_bounds = geometry.plot;
         let stack_bounds = geometry.stack_bounds();
-        self.x_axis.plot_bounds = Some(stack_bounds);
         let state = tree.state.downcast_mut::<State>();
 
         let cursor_pos = if matches!(event, Event::Mouse(mouse::Event::CursorLeft))
@@ -555,8 +547,17 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         let linked_tooltip = linked_time
             .zip(linked_row)
             .map(|((_, x), (_, y))| Point::new(x, y));
-        self.caches
-            .update_linked_crosshair(linked_time, linked_row, linked_tooltip);
+        let state = tree.state.downcast_ref::<State>();
+        let panning = matches!(state.gesture, Some(Gesture::Pan(_)));
+        let time = self.overlay.time;
+        let window = self.scene.params.depth_window(time.reference_bucket);
+        self.caches.update_crosshair(
+            linked_time,
+            linked_row,
+            linked_tooltip,
+            (*window.start(), *window.end(), time.origin),
+            panning,
+        );
 
         let linked_time = linked_time.map(|(time, _)| time);
         let x_axis = AxisXLabelCanvas {
@@ -572,8 +573,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         let cursor_time = local
             .map(|position| x_axis.time.time_at_x(position.x, plot_bounds.width))
             .or(linked_time);
-        let state = tree.state.downcast_ref::<State>();
-
         {
             use iced_wgpu::primitive::Renderer;
 
@@ -594,13 +593,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             // 2) Overlay canvas on top of shader (same bounds)
             renderer.with_layer(plot_bounds, |renderer| {
                 renderer.with_translation(Vector::new(plot_bounds.x, plot_bounds.y), |renderer| {
-                    for layer in overlay.draw(
-                        &matches!(state.gesture, Some(Gesture::Pan(_))),
-                        renderer,
-                        theme,
-                        plot_bounds,
-                        cursor,
-                    ) {
+                    for layer in overlay.draw(&panning, renderer, theme, plot_bounds, cursor) {
                         renderer.draw_geometry(layer);
                     }
                 });

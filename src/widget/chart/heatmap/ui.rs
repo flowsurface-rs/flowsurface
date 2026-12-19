@@ -22,33 +22,41 @@ pub struct CanvasCaches {
     pub x_axis: iced::widget::canvas::Cache,
     pub overlay: iced::widget::canvas::Cache,
     pub scale_labels: iced::widget::canvas::Cache,
-    linked_crosshair: Cell<LinkedCrosshairGeometry>,
+    crosshair: Cell<CrosshairGeometry>,
 }
 
 #[derive(Clone, Copy, Default)]
-struct LinkedCrosshairGeometry {
+struct CrosshairGeometry {
     time: Option<(exchange::UnixMs, f32)>,
     row: Option<(i64, f32)>,
     tooltip: Option<iced::Point>,
+    window: (i64, i64, f32),
+    panning: bool,
 }
 
 impl CanvasCaches {
-    pub(super) fn update_linked_crosshair(
+    pub(super) fn update_crosshair(
         &self,
         time: Option<(exchange::UnixMs, f32)>,
         row: Option<(i64, f32)>,
         tooltip: Option<iced::Point>,
+        window: (i64, i64, f32),
+        panning: bool,
     ) {
-        let previous =
-            self.linked_crosshair
-                .replace(LinkedCrosshairGeometry { time, row, tooltip });
+        let previous = self.crosshair.replace(CrosshairGeometry {
+            time,
+            row,
+            tooltip,
+            window,
+            panning,
+        });
         if previous.time != time {
             self.x_axis.clear();
         }
         if previous.row != row {
             self.y_axis.clear();
         }
-        if previous.tooltip != tooltip {
+        if previous.window != window || previous.tooltip != tooltip || previous.panning != panning {
             self.overlay.clear();
         }
     }
@@ -75,10 +83,7 @@ impl Default for CanvasInvalidation {
 
 impl CanvasInvalidation {
     pub fn mark_all(&mut self) {
-        self.x_axis = true;
-        self.y_axis = true;
-        self.overlay_tooltip = true;
-        self.overlay_scale_labels = true;
+        *self = Self::default();
     }
 
     pub fn mark_axis_x(&mut self) {
@@ -89,21 +94,12 @@ impl CanvasInvalidation {
         self.y_axis = true;
     }
 
-    pub fn mark_axis_x_motion(&mut self) {
-        self.mark_axis_x();
+    pub fn mark_motion(&mut self, axis: super::scene::ZoomAxis) {
+        use super::scene::ZoomAxis;
+        self.x_axis |= axis != ZoomAxis::Vertical;
+        self.y_axis |= axis != ZoomAxis::Horizontal;
         self.mark_overlay_tooltip();
         self.mark_overlay_scale_labels();
-    }
-
-    pub fn mark_axis_y_motion(&mut self) {
-        self.mark_axis_y();
-        self.mark_overlay_tooltip();
-        self.mark_overlay_scale_labels();
-    }
-
-    pub fn mark_axes_motion(&mut self) {
-        self.mark_axis_x_motion();
-        self.mark_axis_y_motion();
     }
 
     pub fn mark_cursor_moved(&mut self, x_axis_has_cursor_label: bool) {
@@ -126,24 +122,15 @@ impl CanvasInvalidation {
     }
 
     pub fn apply(&mut self, caches: &CanvasCaches) {
-        if self.x_axis {
-            caches.x_axis.clear();
-            self.x_axis = false;
-        }
-
-        if self.y_axis {
-            caches.y_axis.clear();
-            self.y_axis = false;
-        }
-
-        if self.overlay_tooltip {
-            caches.overlay.clear();
-            self.overlay_tooltip = false;
-        }
-
-        if self.overlay_scale_labels {
-            caches.scale_labels.clear();
-            self.overlay_scale_labels = false;
+        for (dirty, cache) in [
+            (&mut self.x_axis, &caches.x_axis),
+            (&mut self.y_axis, &caches.y_axis),
+            (&mut self.overlay_tooltip, &caches.overlay),
+            (&mut self.overlay_scale_labels, &caches.scale_labels),
+        ] {
+            if std::mem::take(dirty) {
+                cache.clear();
+            }
         }
     }
 }

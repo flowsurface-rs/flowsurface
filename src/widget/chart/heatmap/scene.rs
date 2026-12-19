@@ -150,12 +150,6 @@ impl Scene {
         is_full
     }
 
-    pub fn sync_palette(&mut self, palette: Option<&depth_grid::HeatmapPalette>) {
-        if let Some(p) = palette {
-            self.params.set_palette_rgb(p.bid_rgb, p.ask_rgb);
-        }
-    }
-
     pub fn zoom_at(
         &mut self,
         axis: ZoomAxis,
