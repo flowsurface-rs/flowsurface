@@ -27,7 +27,7 @@ pub struct LayoutId {
 
 #[derive(Default)]
 pub struct SharedChartResources {
-    pub(crate) drawings: pane::DrawingLibrary,
+    pub drawings: pane::DrawingLibrary,
     presets: presets::Library,
     indicator_catalog: manifest::State,
 }
@@ -54,7 +54,7 @@ impl SharedChartResources {
         &self.presets
     }
 
-    pub(crate) fn dashboard_resources(&mut self) -> (&presets::Library, &mut pane::DrawingLibrary) {
+    pub fn dashboard_resources(&mut self) -> (&presets::Library, &mut pane::DrawingLibrary) {
         (&self.presets, &mut self.drawings)
     }
 

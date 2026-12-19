@@ -79,19 +79,13 @@ pub enum Action {
 pub struct ChartUpdate {
     pub demands: Vec<FetchDemand>,
     pub action: Option<Action>,
+    pub settings_changed: bool,
 }
 
 impl ChartUpdate {
     fn action(action: Action) -> Self {
         Self {
             action: Some(action),
-            ..Self::default()
-        }
-    }
-
-    fn demands(demands: Vec<FetchDemand>) -> Self {
-        Self {
-            demands,
             ..Self::default()
         }
     }
@@ -126,7 +120,6 @@ pub struct KlineChart {
     settings_reconfigure_pending: bool,
     render_invalidation: RenderInvalidation,
     last_maintenance_at: Instant,
-    settings_revision: u64,
 }
 
 struct PreparedSettings {
@@ -231,7 +224,6 @@ impl KlineChart {
             last_maintenance_at: Instant::now(),
             render_invalidation: RenderInvalidation::new(),
             settings_reconfigure_pending: false,
-            settings_revision: 0,
         };
 
         for &ticker in tickers {
@@ -404,7 +396,7 @@ impl KlineChart {
                         self.drawings.finish_edit();
                         self.viewport.primary_scale_inverted =
                             !self.viewport.primary_scale_inverted;
-                        self.mark_settings_changed();
+                        result.settings_changed = true;
                         self.render_invalidation.invalidate();
                     }
                     KlineWidgetEvent::PanelInteraction(interaction) => match interaction {
@@ -428,7 +420,7 @@ impl KlineChart {
                                 DEFAULT_MIN_PANEL_RATIO,
                             ) {
                                 self.drawings.clear_history();
-                                self.mark_settings_changed();
+                                result.settings_changed = true;
                                 self.render_invalidation.invalidate();
                             }
                         }
@@ -436,7 +428,7 @@ impl KlineChart {
                             self.drawings.finish_edit();
                             if index > 0 && self.indicators.composition.move_panel(index, index - 1)
                             {
-                                self.mark_settings_changed();
+                                result.settings_changed = true;
                                 self.refresh_indicator_presentation();
                                 self.render_invalidation.invalidate();
                             }
@@ -447,14 +439,14 @@ impl KlineChart {
                             if target < self.indicators.composition.panels.len()
                                 && self.indicators.composition.move_panel(index, target)
                             {
-                                self.mark_settings_changed();
+                                result.settings_changed = true;
                                 self.refresh_indicator_presentation();
                                 self.render_invalidation.invalidate();
                             }
                         }
                         PanelInteraction::Close { index } => {
                             if self.close_panel_at_index(index) {
-                                self.mark_settings_changed();
+                                result.settings_changed = true;
                                 self.refresh(ticker_store, Refresh::Configure);
                             }
                         }
@@ -511,7 +503,7 @@ impl KlineChart {
                                 .set_panel_preferred_scale(primary_panel_id, next_scale)
                             {
                                 self.viewport.primary.reset();
-                                self.mark_settings_changed();
+                                result.settings_changed = true;
                                 self.refresh_indicator_presentation();
                                 self.render_invalidation.invalidate();
                             }
@@ -1561,14 +1553,6 @@ impl KlineChart {
         self.apply_command(command, ticker_store)
     }
 
-    pub(crate) fn settings_revision(&self) -> u64 {
-        self.settings_revision
-    }
-
-    fn mark_settings_changed(&mut self) {
-        self.settings_revision = self.settings_revision.wrapping_add(1);
-    }
-
     fn apply_inspector_effect(
         &mut self,
         effect: InspectorEffect,
@@ -1776,21 +1760,24 @@ impl KlineChart {
             .collect();
         self.prune_drawings_for_removed_panels(removed_panels);
 
-        if let Some(policy) = policy {
-            if shareable {
-                self.mark_settings_changed();
-            }
-            self.request_settings_update(policy, ticker_store);
-            if policy != UpdatePolicy::ImmediateReconfigure {
-                self.refresh_indicator_presentation();
-            }
-            if request_fetch && policy == UpdatePolicy::ImmediateReconfigure {
-                return ChartUpdate::demands(
-                    self.request_fetch_action(ticker_store).unwrap_or_default(),
-                );
-            }
+        let Some(policy) = policy else {
+            return ChartUpdate::default();
+        };
+        self.request_settings_update(policy, ticker_store);
+        if policy != UpdatePolicy::ImmediateReconfigure {
+            self.refresh_indicator_presentation();
         }
-        ChartUpdate::default()
+
+        let demands = if request_fetch && policy == UpdatePolicy::ImmediateReconfigure {
+            self.request_fetch_action(ticker_store).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        ChartUpdate {
+            demands,
+            settings_changed: shareable,
+            ..ChartUpdate::default()
+        }
     }
 
     fn sync_studies(
@@ -1813,11 +1800,11 @@ impl KlineChart {
         }
     }
 
-    pub(crate) fn drawing_tool_state(&self) -> DrawingToolState {
+    pub fn drawing_tool_state(&self) -> DrawingToolState {
         self.drawings.tool_state()
     }
 
-    pub(crate) fn sync_drawing_tool_state(&mut self, state: DrawingToolState) {
+    pub fn sync_drawing_tool_state(&mut self, state: DrawingToolState) {
         if self.drawings.sync_tool_state(state) {
             self.render_invalidation.invalidate();
         }
@@ -2133,11 +2120,13 @@ impl KlineChart {
             .copy_comparison_layers_from(&self.indicators.composition);
         prepared.studies.edits = self.studies.snapshot().edits;
         self.selected_preset = Some(id);
-        self.mark_settings_changed();
-        Ok(ChartUpdate::demands(
-            self.apply_prepared_settings(prepared, ticker_store)
+        Ok(ChartUpdate {
+            demands: self
+                .apply_prepared_settings(prepared, ticker_store)
                 .unwrap_or_default(),
-        ))
+            settings_changed: true,
+            ..ChartUpdate::default()
+        })
     }
 
     fn primary_series_style(&self) -> Option<persisted::PrimarySeriesStyle> {

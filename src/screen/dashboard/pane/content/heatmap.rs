@@ -65,7 +65,9 @@ impl HeatmapContent {
 
     pub fn set_indicator_config(&mut self, config: HeatmapIndicatorConfig) {
         match self {
-            Self::Active(chart) => chart.set_indicator_config(config),
+            Self::Active(chart) => {
+                chart.set_indicator_config(config);
+            }
             Self::Parked(previous) => *previous = config,
         }
     }
@@ -842,9 +844,9 @@ impl HeatmapShader {
         &self.depth_distance_input
     }
 
-    pub fn set_indicator_config(&mut self, config: HeatmapIndicatorConfig) {
+    fn set_indicator_config(&mut self, config: HeatmapIndicatorConfig) -> bool {
         if self.indicator_config() == &config {
-            return;
+            return false;
         }
 
         for kind in HeatmapPanel::ALL {
@@ -893,6 +895,7 @@ impl HeatmapShader {
         }
 
         self.canvas_invalidation.mark_all();
+        true
     }
 
     pub fn rebuild_indicators(
@@ -943,7 +946,7 @@ impl HeatmapShader {
         }
     }
 
-    pub fn update_indicator_settings(&mut self, message: HeatmapIndicatorMessage) {
+    pub fn update_indicator_settings(&mut self, message: HeatmapIndicatorMessage) -> bool {
         let mut config = self.indicator_config().clone();
         match message {
             HeatmapIndicatorMessage::SpreadUnit(unit) => config.spread_unit = unit,
@@ -951,17 +954,17 @@ impl HeatmapShader {
             HeatmapIndicatorMessage::Enabled(kind, enabled) => config.set_enabled(kind, enabled),
             HeatmapIndicatorMessage::DistanceEdited(value) => {
                 self.depth_distance_input = value;
-                return;
+                return false;
             }
             HeatmapIndicatorMessage::DistanceSubmitted => {
                 let Some(distance) = DepthDistance::from_percent(&self.depth_distance_input) else {
-                    return;
+                    return false;
                 };
                 self.depth_distance_input = distance.to_string();
                 config.distance = distance;
             }
         }
-        self.set_indicator_config(config);
+        self.set_indicator_config(config)
     }
 
     pub fn visual_config(&self) -> data::chart::heatmap::Config {

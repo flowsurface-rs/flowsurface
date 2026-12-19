@@ -117,36 +117,18 @@ impl Content {
         }
     }
 
-    pub fn settings_snapshot(
-        &self,
-        visual_config: Option<&VisualConfig>,
-    ) -> Option<PaneSettingsSnapshot> {
+    pub(super) fn settings_snapshot(&self) -> Option<PaneSettingsSnapshot> {
         match self {
-            Content::ShaderHeatmap(heatmap) => Some(PaneSettingsSnapshot::Heatmap(
-                data::chart::heatmap::SettingsSnapshot {
-                    config: match heatmap {
-                        HeatmapContent::Active(chart) => chart.visual_config(),
-                        HeatmapContent::Parked(_) => visual_config
-                            .and_then(VisualConfig::heatmap)
-                            .unwrap_or_default(),
-                    },
-                    indicators: heatmap.indicator_config().clone(),
-                },
-            )),
-            Content::TimeAndSales(panel) => Some(PaneSettingsSnapshot::TimeAndSales(
-                panel.as_ref().map(|panel| panel.config).unwrap_or_else(|| {
-                    visual_config
-                        .and_then(VisualConfig::time_and_sales)
-                        .unwrap_or_default()
+            Content::ShaderHeatmap(HeatmapContent::Active(chart)) => Some(
+                PaneSettingsSnapshot::Heatmap(data::chart::heatmap::SettingsSnapshot {
+                    config: chart.visual_config(),
+                    indicators: chart.indicator_config().clone(),
                 }),
-            )),
-            Content::Ladder(panel) => Some(PaneSettingsSnapshot::Ladder(
-                panel.as_ref().map(|panel| panel.config).unwrap_or_else(|| {
-                    visual_config
-                        .and_then(VisualConfig::ladder)
-                        .unwrap_or_default()
-                }),
-            )),
+            ),
+            Content::TimeAndSales(Some(panel)) => {
+                Some(PaneSettingsSnapshot::TimeAndSales(panel.config))
+            }
+            Content::Ladder(Some(panel)) => Some(PaneSettingsSnapshot::Ladder(panel.config)),
             Content::Kline {
                 chart: Some(chart), ..
             } => Some(PaneSettingsSnapshot::Kline {

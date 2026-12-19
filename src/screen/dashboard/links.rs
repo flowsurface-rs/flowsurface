@@ -171,19 +171,21 @@ impl Dashboard {
         if settings.crosshair != previous.crosshair {
             self.clear_crosshair(main);
         }
+        let mut update = pane::ChartDataUpdate::default();
         let mut tasks = Vec::new();
         if settings.ticker
             && !previous.ticker
             && let Some(ticker) = ticker
         {
-            tasks.push(self.sync_group_ticker(store, main, group, ticker));
+            tasks.push(self.sync_group_ticker(store, main, group, ticker, &mut update));
         }
         if settings.basis && !previous.basis {
-            tasks.push(self.reconcile_basis(main, group, basis, store));
+            tasks.push(self.reconcile_basis(main, group, basis, store, &mut update));
         }
         if settings.settings && !previous.settings {
-            tasks.push(self.reconcile_settings(main, group, Some((kind, window, pane)), store));
+            update.extend(self.reconcile_settings(main, group, (kind, window, pane), store));
         }
+        tasks.push(self.refresh_chart_data(main, update));
         Task::batch(tasks)
     }
 
@@ -226,7 +228,7 @@ impl Dashboard {
         } else {
             Task::none()
         };
-        let settings_task = if link.settings
+        let mut update = if link.settings
             && let Some((_, snapshot)) =
                 self.group_settings_source(main, group, kind, None, Some((window, pane)))
         {
@@ -234,13 +236,10 @@ impl Dashboard {
                 (w, p) == (window, pane)
             })
         } else {
-            Task::none()
+            pane::ChartDataUpdate::default()
         };
-        Task::batch([
-            task,
-            settings_task,
-            self.reconcile_basis(main, group, basis, store),
-        ])
+        let basis_task = self.reconcile_basis(main, group, basis, store, &mut update);
+        Task::batch([task, basis_task, self.refresh_chart_data(main, update)])
     }
 
     pub(super) fn sync_group_ticker(
@@ -249,6 +248,7 @@ impl Dashboard {
         main: window::Id,
         group: LinkGroup,
         ticker: TickerInfo,
+        update: &mut pane::ChartDataUpdate,
     ) -> Task<Message> {
         self.clear_crosshair(main);
         let targets = self.group_intervals(main, group);
@@ -259,12 +259,13 @@ impl Dashboard {
             let kind = state.content.kind();
             if kind != super::ContentKind::Starter && state.stream_pair() != Some(ticker) {
                 state.set_content_and_streams(vec![ticker], kind, store);
+                update.streams_changed = true;
             }
         }
         if self.link_settings(Some(group)).basis {
-            self.apply_intervals(main, group, targets, store)
+            self.apply_intervals(main, group, targets, store, update)
         } else {
-            self.refresh_streams(main)
+            Task::none()
         }
     }
 
@@ -281,13 +282,16 @@ impl Dashboard {
             && let Some(group) = state.link_group
             && self.link_settings(Some(group)).basis
         {
-            return self.apply_intervals(main, group, [(state.content.kind(), basis)], store);
+            let targets = [(state.content.kind(), basis)];
+            let mut update = pane::ChartDataUpdate::default();
+            let warnings = self.apply_intervals(main, group, targets, store, &mut update);
+            return Task::batch([warnings, self.refresh_chart_data(main, update)]);
         }
         let Some(state) = self.get_mut_pane(main, window, pane) else {
             return Task::none();
         };
-        let demands = state.set_chart_basis(basis, store);
-        self.refresh_chart_data(main, demands)
+        let update = state.set_chart_basis(basis, store);
+        self.refresh_chart_data(main, update)
     }
 
     fn group_intervals(&self, main: window::Id, group: LinkGroup) -> Vec<(ContentKind, Basis)> {
@@ -307,6 +311,7 @@ impl Dashboard {
         group: LinkGroup,
         requested: Option<(ContentKind, Basis)>,
         store: &data::TickerStore,
+        update: &mut pane::ChartDataUpdate,
     ) -> Task<Message> {
         if !self.link_settings(Some(group)).basis {
             return Task::none();
@@ -317,7 +322,7 @@ impl Dashboard {
         {
             target.1 = basis;
         }
-        self.apply_intervals(main, group, targets, store)
+        self.apply_intervals(main, group, targets, store, update)
     }
 
     fn common_basis(
@@ -361,8 +366,8 @@ impl Dashboard {
         group: LinkGroup,
         targets: impl IntoIterator<Item = (ContentKind, Basis)>,
         store: &data::TickerStore,
+        update: &mut pane::ChartDataUpdate,
     ) -> Task<Message> {
-        let mut demands = Vec::new();
         let mut warnings = Vec::new();
         for (kind, target) in targets {
             let Some(basis) = self.common_basis(main, group, kind, target) else {
@@ -375,17 +380,10 @@ impl Dashboard {
                 .iter_all_panes_mut(main)
                 .filter(|(_, _, s)| s.link_group == Some(group) && s.content.kind() == kind)
             {
-                for demand in state.set_chart_basis(basis, store) {
-                    if !demands.contains(&demand) {
-                        demands.push(demand);
-                    }
-                }
+                update.extend(state.set_chart_basis(basis, store));
             }
         }
-        Task::batch([
-            self.refresh_chart_data(main, demands),
-            Task::batch(warnings),
-        ])
+        Task::batch(warnings)
     }
 
     pub(super) fn sync_selected_preset(
@@ -418,18 +416,18 @@ impl Dashboard {
         window: window::Id,
         pane: pane_grid::Pane,
         store: &data::TickerStore,
-    ) -> Task<Message> {
+    ) -> pane::ChartDataUpdate {
         let Some(group) = self.get_pane(main, window, pane).and_then(|s| s.link_group) else {
-            return Task::none();
+            return pane::ChartDataUpdate::default();
         };
         if !self.link_settings(Some(group)).settings {
-            return Task::none();
+            return pane::ChartDataUpdate::default();
         }
         let Some(snapshot) = self
             .get_pane(main, window, pane)
             .and_then(pane::State::settings_snapshot)
         else {
-            return Task::none();
+            return pane::ChartDataUpdate::default();
         };
         self.sync_group_settings(main, group, (window, pane), &snapshot, store)
     }
@@ -464,29 +462,24 @@ impl Dashboard {
         &mut self,
         main: window::Id,
         group: LinkGroup,
-        requested_source: Option<(ContentKind, window::Id, pane_grid::Pane)>,
+        (source_kind, window, pane): (ContentKind, window::Id, pane_grid::Pane),
         store: &data::TickerStore,
-    ) -> Task<Message> {
-        if !self.link_settings(Some(group)).settings {
-            return Task::none();
-        }
-        let tasks = [
+    ) -> pane::ChartDataUpdate {
+        let mut update = pane::ChartDataUpdate::default();
+        for kind in [
             ContentKind::CandlestickChart,
             ContentKind::ShaderHeatmap,
             ContentKind::Ladder,
             ContentKind::TimeAndSales,
-        ]
-        .into_iter()
-        .filter_map(|kind| {
-            let preferred = requested_source
-                .filter(|(k, _, _)| *k == kind)
-                .map(|(_, w, p)| (w, p));
-            let (source, snapshot) =
-                self.group_settings_source(main, group, kind, preferred, None)?;
-            Some(self.sync_group_settings(main, group, source, &snapshot, store))
-        })
-        .collect::<Vec<_>>();
-        Task::batch(tasks)
+        ] {
+            let preferred = (source_kind == kind).then_some((window, pane));
+            if let Some((source, snapshot)) =
+                self.group_settings_source(main, group, kind, preferred, None)
+            {
+                update.extend(self.sync_group_settings(main, group, source, &snapshot, store));
+            }
+        }
+        update
     }
 
     fn sync_group_settings(
@@ -496,7 +489,7 @@ impl Dashboard {
         source: (window::Id, pane_grid::Pane),
         snapshot: &data::PaneSettingsSnapshot,
         store: &data::TickerStore,
-    ) -> Task<Message> {
+    ) -> pane::ChartDataUpdate {
         self.apply_settings_snapshot_where(main, snapshot, store, |w, p, peer| {
             (w, p) != source && peer.link_group == Some(group)
         })

@@ -170,7 +170,7 @@ impl TickerDrawings {
 }
 
 impl KlineChart {
-    pub(crate) fn commit_drawings(&mut self, library: &mut DrawingLibrary) {
+    pub fn commit_drawings(&mut self, library: &mut DrawingLibrary) {
         if self.drawings.changes.is_empty() {
             return;
         }
@@ -203,7 +203,7 @@ impl KlineChart {
         }
     }
 
-    pub(crate) fn sync_drawings(&mut self, library: &DrawingLibrary) {
+    pub fn sync_drawings(&mut self, library: &DrawingLibrary) {
         let Some(shared) = library.tickers.get(&self.base_ticker_info().ticker) else {
             return;
         };
@@ -225,7 +225,7 @@ impl KlineChart {
         self.drawings.revision = Some(shared.revision);
     }
 
-    pub(crate) fn park_drawings(&mut self, library: &mut DrawingLibrary) {
+    pub fn park_drawings(&mut self, library: &mut DrawingLibrary) {
         self.drawings.finish_edit();
         self.commit_drawings(library);
     }

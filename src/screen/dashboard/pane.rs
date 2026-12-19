@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 pub use content::kline::{DrawingLibrary, DrawingToolState, KlineChart};
 pub use content::{Content, heatmap::HeatmapContent};
-pub(super) use state::Event;
+pub(super) use state::{ChartDataUpdate, Event};
 pub use state::{Effect, Message, State, TickMode};
 
 pub enum Action {
