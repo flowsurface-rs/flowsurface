@@ -212,11 +212,9 @@ impl InstanceBuilder {
             ProfileKind::VisibleRange => (w.earliest, w.latest_vis),
             ProfileKind::FixedWindow(datapoints) => {
                 let aggr = w.aggr_time.max(1);
-                let window_ms = (*datapoints as u64).saturating_mul(aggr);
-                (
-                    latest_profile_time.saturating_sub(window_ms),
-                    latest_profile_time,
-                )
+                let last_bucket = latest_profile_time / aggr * aggr;
+                let span = (datapoints.saturating_sub(1) as u64).saturating_mul(aggr);
+                (last_bucket.saturating_sub(span), latest_profile_time)
             }
         };
 

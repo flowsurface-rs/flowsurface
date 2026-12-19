@@ -12,9 +12,6 @@ const Y_MAX_BLOCK_HEIGHT_BINS: u32 = 16;
 /// Margin before forcing a full recenter rebuild (fraction of tex_h)
 const RECENTER_Y_MARGIN_FRAC: f32 = 0.25;
 
-/// How many aggregated time buckets to keep in the ring buffer horizon.
-const GRID_HORIZON_BUCKETS: u32 = 4800;
-
 const GRID_TEX_H: u32 = 2048; // steps around anchor
 
 /// `wgpu` requires `write_texture` rows to be 256-byte aligned. At 8 bytes per
@@ -24,7 +21,6 @@ const COL_UPLOAD_ROW_PADDING_TEXELS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct GridRing {
-    horizon_buckets: u32,
     tex_w: u32,
     tex_h: u32,
     aggr_time_ms: u64,
@@ -51,7 +47,6 @@ impl Default for GridRing {
 impl GridRing {
     pub fn new() -> Self {
         Self {
-            horizon_buckets: GRID_HORIZON_BUCKETS,
             tex_w: 0,
             tex_h: GRID_TEX_H,
             aggr_time_ms: 0,
@@ -183,7 +178,7 @@ impl GridRing {
     pub fn ensure_layout(&mut self, aggr_time_ms: u64) {
         let aggr_time_ms = aggr_time_ms.max(1);
 
-        let tex_w = self.horizon_buckets.max(1).next_power_of_two();
+        let tex_w = data::chart::heatmap::HEATMAP_HISTORY_BUCKETS;
 
         let needs_realloc = self.aggr_time_ms != aggr_time_ms || self.tex_w != tex_w;
         if !needs_realloc {
