@@ -1,4 +1,4 @@
-use super::{CrosshairLink, LinkedCrosshair};
+use super::CrosshairLink;
 mod instance;
 mod layout;
 pub mod scene;
@@ -42,7 +42,10 @@ pub enum Message {
         index: usize,
         split: f32,
     },
-    BoundsChanged(iced::Rectangle),
+    BoundsChanged {
+        plot: Rectangle,
+        cursor_pos: Option<iced::Point>,
+    },
     PanDeltaPx(iced::Vector),
     ZoomAt {
         factor: f32,
@@ -65,7 +68,7 @@ pub enum Message {
         anchor_screen_x: f32,
         viewport_w: f32,
     },
-    CursorMoved(CrosshairLink),
+    CursorMoved(Option<iced::Point>),
     PauseBtnClicked,
 }
 
@@ -128,21 +131,13 @@ impl<'a> HeatmapShaderWidget<'a> {
 #[derive(Default)]
 struct State {
     scene_state: <Scene as shader::Program<Message>>::State,
-
     x_axis_state: <AxisXLabelCanvas<'static> as canvas::Program<Message>>::State,
     pub y_axis_state: <AxisYLabelCanvas<'static> as canvas::Program<Message>>::State,
     overlay_state: <OverlayCanvas<'static> as canvas::Program<Message>>::State,
-
-    // `Message::BoundsChanged` publishes when plot bounds change,
-    // so `HeatmapShader` keeps working even if the current event is over an axis.
-    last_plot_bounds: Option<Rectangle>,
+    last_bounds: Option<(Rectangle, Rectangle)>,
     panel_drag: Option<PanelDrag>,
     indicator_axis_clicks: EnumMap<HeatmapPanel, Option<Click>>,
-    // Used to publish one extra cursor event when exiting plot so cursor-dependent
-    // labels/tooltips can be cleared without publishing every global mouse move.
-    was_cursor_in_plot: bool,
-    linked_time: std::cell::Cell<Option<exchange::UnixMs>>,
-    linked_row: std::cell::Cell<Option<(i64, f32)>>,
+    was_cursor_in_stack: bool,
 }
 
 enum PanelDrag {
@@ -235,41 +230,35 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         self.x_axis.plot_bounds = Some(stack_bounds);
         let state = tree.state.downcast_mut::<State>();
 
-        if Some(plot_bounds) != state.last_plot_bounds
-            && plot_bounds.width > 0.0
-            && plot_bounds.height > 0.0
+        let cursor_pos = if matches!(event, Event::Mouse(mouse::Event::CursorLeft))
+            || plot_bounds.width < 1.0
+            || plot_bounds.height < 1.0
         {
-            state.last_plot_bounds = Some(plot_bounds);
-            shell.publish(Message::BoundsChanged(plot_bounds));
+            None
+        } else {
+            cursor.position_in(stack_bounds)
+        };
+        let bounds = Some((plot_bounds, stack_bounds));
+        if bounds != state.last_bounds {
+            state.last_bounds = bounds;
+            shell.publish(Message::BoundsChanged {
+                plot: plot_bounds,
+                cursor_pos,
+            });
+            state.was_cursor_in_stack = cursor_pos.is_some();
+        } else if matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+        ) {
+            if cursor_pos.is_some() || state.was_cursor_in_stack {
+                shell.publish(Message::CursorMoved(cursor_pos));
+            }
+            state.was_cursor_in_stack = cursor_pos.is_some();
         }
 
         let over_x = cursor.position_over(x_axis_bounds).is_some();
         let over_y = cursor.position_over(y_axis_bounds).is_some();
         let over_plot = cursor.position_over(plot_bounds).is_some();
-
-        if matches!(
-            event,
-            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
-        ) {
-            let position = cursor.position_in(stack_bounds);
-            if position.is_some() || state.was_cursor_in_plot {
-                let link = if self.crosshair.is_enabled() {
-                    CrosshairLink::Enabled(position.map(|point| {
-                        LinkedCrosshair {
-                            time: self.x_axis.time.time_at_x(point.x, plot_bounds.width),
-                            ticker: self.ticker_info.ticker,
-                            price: cursor
-                                .position_in(plot_bounds)
-                                .and_then(|p| self.y_axis.price_at_y(p.y, plot_bounds)),
-                        }
-                    }))
-                } else {
-                    CrosshairLink::Disabled
-                };
-                shell.publish(Message::CursorMoved(link));
-            }
-            state.was_cursor_in_plot = position.is_some();
-        }
 
         if matches!(
             event,
@@ -564,17 +553,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             .map(|position| x_axis.time.time_at_x(position.x, plot_bounds.width))
             .or(linked_time);
         let state = tree.state.downcast_ref::<State>();
-        let linked_time_changed = state.linked_time.replace(linked_time) != linked_time;
-        let linked_row_changed = state.linked_row.replace(linked_row) != linked_row;
-        if linked_time_changed {
-            x_axis.cache.clear();
-        }
-        if linked_row_changed {
-            y_axis.cache.clear();
-        }
-        if linked_time_changed || linked_row_changed {
-            self.overlay.tooltip_cache.clear();
-        }
 
         {
             use iced_wgpu::primitive::Renderer;

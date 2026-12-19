@@ -294,6 +294,18 @@ impl Dashboard {
                     );
                 }
                 pane::Message::PaneEvent(pane, event) => {
+                    use crate::widget::chart::heatmap::Message as HeatmapMessage;
+
+                    let can_claim_crosshair = match &event {
+                        pane::Event::HeatmapShaderInteraction(HeatmapMessage::CursorMoved(
+                            Some(_),
+                        )) => true,
+                        pane::Event::HeatmapShaderInteraction(HeatmapMessage::BoundsChanged {
+                            cursor_pos: Some(_),
+                            ..
+                        }) => self.crosshair.is_none(),
+                        _ => false,
+                    };
                     let mut chart_settings = self.chart_settings;
                     let mut next_drawing_tool = None;
                     let mut settings_changed = false;
@@ -323,8 +335,16 @@ impl Dashboard {
                         self.drawing_tool = tool_state;
                         self.sync_drawing_tool(main_window.id);
                     }
+                    let effect = effect.flatten().or_else(|| {
+                        self.heatmap_crosshair_effect(
+                            main_window.id,
+                            window,
+                            pane,
+                            can_claim_crosshair,
+                        )
+                    });
                     let (task, out_event) = self.dispatch_pane_effect(
-                        effect.flatten(),
+                        effect,
                         main_window.id,
                         window,
                         pane,
@@ -672,7 +692,7 @@ impl Dashboard {
         if content_kind == ContentKind::Starter {
             return Task::none();
         }
-        self.crosshair = None;
+        self.clear_crosshair(main_window);
 
         {
             let Some(state) = self.get_mut_pane(main_window, window, selected_pane) else {
@@ -1057,6 +1077,8 @@ impl Dashboard {
             }
         }
 
+        self.refresh_crosshair(main_window);
+
         if streams_changed {
             tasks.push(self.refresh_streams(main_window));
         }
@@ -1287,14 +1309,7 @@ impl Dashboard {
                 None,
             ),
             Some(pane::Effect::CrosshairMoved(link)) => {
-                if let Some(cursor) = link {
-                    self.crosshair = Some((window, pane, cursor));
-                } else if self
-                    .crosshair
-                    .is_some_and(|(w, p, _)| (w, p) == (window, pane))
-                {
-                    self.crosshair = None;
-                }
+                self.update_crosshair(main_window, window, pane, link);
                 (Task::none(), None)
             }
             Some(pane::Effect::RefreshStreams) => (self.refresh_streams(main_window), None),

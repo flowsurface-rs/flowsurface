@@ -14,6 +14,7 @@ use crate::widget::chart::heatmap::{
 use super::super::BackgroundJob;
 use crate::screen::dashboard::pane::ChartAction as Action;
 use crate::screen::dashboard::pane::settings::HeatmapIndicatorMessage;
+use crate::widget::chart::LinkedCrosshair;
 use data::chart::Basis;
 use data::chart::heatmap::HeatmapTrades;
 use data::chart::heatmap::indicators::{
@@ -74,12 +75,26 @@ impl HeatmapContent {
             *self = Self::Parked(chart.indicator_config().clone());
         }
     }
+
+    pub fn invalidate_linked_crosshair(&mut self, ticker: exchange::Ticker) {
+        if let Self::Active(chart) = self {
+            chart.invalidate_linked_crosshair(ticker);
+        }
+    }
+
+    pub fn linked_crosshair(&self) -> Option<LinkedCrosshair> {
+        match self {
+            Self::Active(chart) => chart.linked_crosshair(),
+            Self::Parked(_) => None,
+        }
+    }
 }
 
 pub struct HeatmapShader {
     pub last_tick: Option<Instant>,
     scene: Scene,
     viewport: Option<iced::Rectangle>,
+    cursor_pos: Option<iced::Point>,
     palette: Option<HeatmapPalette>,
     instances: InstanceBuilder,
     canvas_caches: CanvasCaches,
@@ -141,6 +156,7 @@ impl HeatmapShader {
             last_tick: None,
             scene: Scene::new(),
             viewport: None,
+            cursor_pos: None,
             palette: None,
             qty_scale,
             latest_time: None,
@@ -176,8 +192,9 @@ impl HeatmapShader {
                 self.indicators.set_panel_split(index, split);
                 self.canvas_invalidation.mark_all();
             }
-            Message::BoundsChanged(bounds) => {
-                self.viewport = Some(bounds);
+            Message::BoundsChanged { plot, cursor_pos } => {
+                self.viewport = (plot.width >= 1.0 && plot.height >= 1.0).then_some(plot);
+                self.cursor_pos = cursor_pos;
                 self.canvas_invalidation.mark_all();
 
                 self.rebuild_policy = self.rebuild_policy.promote_to_immediate();
@@ -314,11 +331,13 @@ impl HeatmapShader {
                     }
                 }
             }
-            Message::CursorMoved(_) => {
+            Message::CursorMoved(pos) => {
+                self.cursor_pos = pos;
                 self.canvas_invalidation
                     .mark_cursor_moved(self.anchor.is_paused());
             }
         }
+        self.canvas_invalidation.apply(&self.canvas_caches);
     }
 
     pub fn view<'a>(
@@ -334,12 +353,10 @@ impl HeatmapShader {
             .into();
         }
 
-        let render_latest_time = self.anchor.render_latest_time();
         let scroll_ref_bucket = self.anchor.scroll_ref_bucket();
         let is_paused = self.anchor.is_paused();
 
-        let aggr_time = self.trades.interval.to_milliseconds();
-        let latest_bucket = (render_latest_time / aggr_time) as i64;
+        let time = self.time_view();
         let render_base_price = self.anchor.effective_base_price(self.base_price);
 
         let overlay_geometry = self.viewport.and_then(|vp| {
@@ -357,13 +374,7 @@ impl HeatmapShader {
         let x_axis = AxisXLabelCanvas {
             linked_time: None,
             cache: &self.canvas_caches.x_axis,
-            time: view::TimeView {
-                camera: &self.scene.camera,
-                latest_bucket,
-                interval_ms: aggr_time,
-                column_world: self.scene.cell.width_world(),
-                phase: self.anchor.x_phase_bucket(),
-            },
+            time,
             timezone,
             plot_bounds: self.viewport,
             is_paused,
@@ -371,17 +382,7 @@ impl HeatmapShader {
                 .viewport
                 .map(|vp| self.scene.profile_start_visible_x0(vp.size())),
         };
-        let y_axis = AxisYLabelCanvas {
-            linked_step: None,
-            cache: &self.canvas_caches.y_axis,
-            plot_bounds: self.viewport,
-            is_paused,
-            camera: &self.scene.camera,
-            base_price: render_base_price,
-            step: self.step,
-            row_h: self.scene.cell.height_world(),
-            label_precision: self.ticker_info.min_ticksize,
-        };
+        let y_axis = self.y_axis();
 
         let overlay = OverlayCanvas {
             scene: &self.scene,
@@ -416,6 +417,45 @@ impl HeatmapShader {
         iced::widget::container(chart).padding(1).into()
     }
 
+    fn linked_crosshair(&self) -> Option<LinkedCrosshair> {
+        let pos = self.cursor_pos?;
+        let plot = self.viewport?;
+        let price = (pos.y < plot.height)
+            .then(|| self.y_axis().price_at_y(pos.y, plot))
+            .flatten();
+
+        Some(LinkedCrosshair {
+            time: self.time_view().time_at_x(pos.x, plot.width),
+            ticker: self.ticker_info.ticker,
+            price,
+        })
+    }
+
+    fn time_view(&self) -> view::TimeView<'_> {
+        let interval_ms = self.trades.interval.to_milliseconds();
+        view::TimeView {
+            camera: &self.scene.camera,
+            latest_bucket: (self.anchor.render_latest_time() / interval_ms) as i64,
+            interval_ms,
+            column_world: self.scene.cell.width_world(),
+            phase: self.anchor.x_phase_bucket(),
+        }
+    }
+
+    fn y_axis(&self) -> AxisYLabelCanvas<'_> {
+        AxisYLabelCanvas {
+            linked_step: None,
+            cache: &self.canvas_caches.y_axis,
+            plot_bounds: self.viewport,
+            is_paused: self.anchor.is_paused(),
+            camera: &self.scene.camera,
+            base_price: self.anchor.effective_base_price(self.base_price),
+            step: self.step,
+            row_h: self.scene.cell.height_world(),
+            label_precision: self.ticker_info.min_ticksize,
+        }
+    }
+
     pub fn update_theme(&mut self, theme: &iced_core::Theme) {
         let palette = HeatmapPalette::from_theme(theme);
         self.palette = Some(palette);
@@ -430,6 +470,14 @@ impl HeatmapShader {
 
     /// called periodically on every window frame
     /// to update time-based rendering and animate/scroll
+    pub fn invalidate_linked_crosshair(&mut self, ticker: exchange::Ticker) {
+        self.canvas_caches.x_axis.clear();
+        self.canvas_caches.overlay.clear();
+        if ticker == self.ticker_info.ticker {
+            self.canvas_caches.y_axis.clear();
+        }
+    }
+
     pub fn invalidate(
         &mut self,
         now: Option<Instant>,

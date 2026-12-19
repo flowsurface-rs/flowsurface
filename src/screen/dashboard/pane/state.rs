@@ -978,15 +978,8 @@ impl State {
                 }
             }
             Event::HeatmapShaderInteraction(message) => {
-                if let Content::ShaderHeatmap(HeatmapContent::Active(c)) = &mut self.content {
-                    let cursor = match &message {
-                        content::heatmap::Message::CursorMoved(link) if link.is_enabled() => {
-                            Some(link.cursor())
-                        }
-                        _ => None,
-                    };
-                    c.update(message);
-                    return cursor.map(Effect::CrosshairMoved);
+                if let Content::ShaderHeatmap(HeatmapContent::Active(chart)) = &mut self.content {
+                    chart.update(message);
                 }
             }
             Event::HeatmapBackground(message) => {
@@ -1616,6 +1609,12 @@ impl State {
 
     pub fn park_for_inactive_layout(&mut self) {
         self.content.park();
+    }
+
+    pub fn invalidate_linked_crosshair(&mut self, ticker: exchange::Ticker) {
+        if let Content::ShaderHeatmap(heatmap) = &mut self.content {
+            heatmap.invalidate_linked_crosshair(ticker);
+        }
     }
 
     pub fn tick(

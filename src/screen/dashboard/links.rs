@@ -1,7 +1,7 @@
 use super::{
     ContentKind, Dashboard, Message, Task, TickerInfo, Timeframe, pane, pane_grid, window,
 };
-use crate::widget::chart::CrosshairLink;
+use crate::widget::chart::{CrosshairLink, LinkedCrosshair};
 use data::{
     chart::Basis,
     layout::{dashboard::LinkSettings, pane::LinkGroup},
@@ -21,7 +21,7 @@ impl Dashboard {
         id: pane_grid::Pane,
         group: Option<LinkGroup>,
     ) -> CrosshairLink {
-        if group.is_none() || !self.link_settings(group).crosshair {
+        if !self.crosshair_enabled(group) {
             return CrosshairLink::Disabled;
         }
         CrosshairLink::Enabled(
@@ -38,6 +38,116 @@ impl Dashboard {
                     .then_some(cursor)
                 }),
         )
+    }
+
+    fn crosshair_enabled(&self, group: Option<LinkGroup>) -> bool {
+        group.is_some() && self.link_settings(group).crosshair
+    }
+
+    pub(super) fn heatmap_crosshair_effect(
+        &self,
+        main: window::Id,
+        window: window::Id,
+        id: pane_grid::Pane,
+        can_claim_source: bool,
+    ) -> Option<pane::Effect> {
+        let previous = self
+            .crosshair
+            .and_then(|(source_window, source_pane, cursor)| {
+                ((source_window, source_pane) == (window, id)).then_some(cursor)
+            });
+        if previous.is_none() && !can_claim_source {
+            return None;
+        }
+
+        let state = self.get_pane(main, window, id)?;
+        let pane::Content::ShaderHeatmap(heatmap) = &state.content else {
+            return None;
+        };
+        let visible = window != main || self.panes.maximized().is_none_or(|pane| pane == id);
+        let next = if visible && self.crosshair_enabled(state.link_group) {
+            heatmap.linked_crosshair()
+        } else {
+            None
+        };
+        (previous != next).then_some(pane::Effect::CrosshairMoved(next))
+    }
+
+    pub(super) fn refresh_crosshair(&mut self, main: window::Id) {
+        let Some((window, id, cursor)) = self.crosshair else {
+            return;
+        };
+        if self
+            .get_pane(main, window, id)
+            .and_then(pane::State::stream_pair)
+            .is_none_or(|ticker| ticker.ticker != cursor.ticker)
+        {
+            self.clear_crosshair(main);
+        } else if let Some(pane::Effect::CrosshairMoved(cursor)) =
+            self.heatmap_crosshair_effect(main, window, id, false)
+        {
+            self.update_crosshair(main, window, id, cursor);
+        }
+    }
+
+    pub(super) fn update_crosshair(
+        &mut self,
+        main: window::Id,
+        window: window::Id,
+        id: pane_grid::Pane,
+        cursor: Option<LinkedCrosshair>,
+    ) {
+        if let Some(cursor) = cursor {
+            self.set_crosshair(main, Some((window, id, cursor)));
+        } else if self
+            .crosshair
+            .is_some_and(|(w, p, _)| (w, p) == (window, id))
+        {
+            self.clear_crosshair(main);
+        }
+    }
+
+    pub(super) fn clear_crosshair(&mut self, main: window::Id) {
+        self.set_crosshair(main, None);
+    }
+
+    fn set_crosshair(
+        &mut self,
+        main: window::Id,
+        next: Option<(window::Id, pane_grid::Pane, LinkedCrosshair)>,
+    ) {
+        if self.crosshair == next {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.crosshair, next);
+        let previous = previous.map(|(window, pane, cursor)| ((window, pane), cursor.ticker));
+        let next = next.map(|(window, pane, cursor)| ((window, pane), cursor.ticker));
+
+        if let Some((source, ticker)) = previous {
+            self.invalidate_linked_heatmaps(main, source, ticker);
+        }
+        if next != previous
+            && let Some((source, ticker)) = next
+        {
+            self.invalidate_linked_heatmaps(main, source, ticker);
+        }
+    }
+
+    fn invalidate_linked_heatmaps(
+        &mut self,
+        main: window::Id,
+        source: (window::Id, pane_grid::Pane),
+        ticker: exchange::Ticker,
+    ) {
+        let group = self
+            .get_pane(main, source.0, source.1)
+            .and_then(|state| state.link_group);
+
+        for (window, pane, state) in self.iter_all_panes_mut(main) {
+            if (window, pane) != source && (group.is_none() || state.link_group == group) {
+                state.invalidate_linked_crosshair(ticker);
+            }
+        }
     }
 
     pub(super) fn update_links(
@@ -59,7 +169,7 @@ impl Dashboard {
         let basis = state.chart_basis().map(|basis| (kind, basis));
         let previous = self.link_groups.insert(group, settings).unwrap_or_default();
         if settings.crosshair != previous.crosshair {
-            self.crosshair = None;
+            self.clear_crosshair(main);
         }
         let mut tasks = Vec::new();
         if settings.ticker
@@ -85,7 +195,7 @@ impl Dashboard {
         group: Option<LinkGroup>,
         store: &data::TickerStore,
     ) -> Task<Message> {
-        self.crosshair = None;
+        self.clear_crosshair(main);
         let Some(state) = self.get_mut_pane(main, window, pane) else {
             return Task::none();
         };
@@ -140,7 +250,7 @@ impl Dashboard {
         group: LinkGroup,
         ticker: TickerInfo,
     ) -> Task<Message> {
-        self.crosshair = None;
+        self.clear_crosshair(main);
         let targets = self.group_intervals(main, group);
         for (_, _, state) in self
             .iter_all_panes_mut(main)
@@ -166,7 +276,7 @@ impl Dashboard {
         basis: Basis,
         store: &data::TickerStore,
     ) -> Task<Message> {
-        self.crosshair = None;
+        self.clear_crosshair(main);
         if let Some(state) = self.get_pane(main, window, pane)
             && let Some(group) = state.link_group
             && self.link_settings(Some(group)).basis
