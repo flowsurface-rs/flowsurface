@@ -1,10 +1,10 @@
 pub mod circle;
 pub mod rectangle;
 
-use super::HeatmapColumnCpu;
 use super::camera::CameraUniform;
 use super::drain_dropped_scene_ids;
 use super::uniform::{GpuUniforms, ParamsUniform};
+use super::{HeatmapUpload, Primitive};
 use circle::{CIRCLE_INDICES, CIRCLE_VERTICES, CircleInstance};
 use rectangle::{RECT_INDICES, RECT_VERTICES, RectInstance};
 
@@ -50,6 +50,28 @@ fn validate_host_layouts() {
     debug_assert_eq!(std::mem::size_of::<ParamsUniform>(), PARAMS_UNIFORM_BYTES);
 }
 
+fn texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("heatmap depth"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
 pub(super) struct InstanceBuffer<T> {
     pub(super) buffer: wgpu::Buffer,
     generation: Option<u64>,
@@ -93,15 +115,37 @@ impl<T: bytemuck::Pod> InstanceBuffer<T> {
     }
 }
 
+struct DepthTextures {
+    levels: wgpu::Texture,
+    bindings: wgpu::BindGroup,
+}
+
+impl DepthTextures {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, width: u32, height: u32) -> Self {
+        let levels = texture(device, width, height, wgpu::TextureFormat::Rg32Uint);
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("heatmap textures"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: bind::HEATMAP_TEX_BINDING,
+                resource: wgpu::BindingResource::TextureView(
+                    &levels.create_view(&Default::default()),
+                ),
+            }],
+        });
+        Self { levels, bindings }
+    }
+
+    fn matches_size(&self, width: u32, height: u32) -> bool {
+        self.levels.width() == width && self.levels.height() == height
+    }
+}
+
 struct PerSceneGpu {
     rectangles: InstanceBuffer<RectInstance>,
     circles: InstanceBuffer<CircleInstance>,
     uniforms: GpuUniforms,
-
-    heatmap_tex: wgpu::Texture,
-    heatmap_view: wgpu::TextureView,
-    heatmap_tex_bind_group: wgpu::BindGroup,
-    heatmap_tex_size: (u32, u32),
+    depth: DepthTextures,
     heatmap_uploaded_gen: u64,
 }
 
@@ -338,69 +382,86 @@ impl Pipeline {
         }
     }
 
-    pub fn update_params(
+    pub(super) fn prepare_scene(
         &mut self,
-        id: u64,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        params: &ParamsUniform,
+        scene: &Primitive,
+        camera: CameraUniform,
     ) {
-        self.ensure_scene(id, device)
-            .uniforms
-            .update_params(queue, params);
-    }
-
-    fn ensure_scene(&mut self, id: u64, device: &wgpu::Device) -> &mut PerSceneGpu {
-        self.per_scene.entry(id).or_insert_with(|| {
-            let uniforms = GpuUniforms::new(
-                device,
-                &self.camera_bind_group_layout,
-                CameraUniform {
-                    center_px: [0.0; 2],
-                    viewport_px: [1.0; 2],
-                    pixel_ratio: 1.0,
-                    origin_x: 0.0,
-                },
-                ParamsUniform::default(),
-            );
-
-            let heatmap_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("heatmap tex (init)"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg32Uint,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let heatmap_view = heatmap_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-            let heatmap_tex_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("heatmap tex bind group (u32 bid+ask packed RG)"),
-                layout: &self.heatmap_tex_bind_group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: bind::HEATMAP_TEX_BINDING,
-                    resource: wgpu::BindingResource::TextureView(&heatmap_view),
-                }],
-            });
-
-            PerSceneGpu {
+        let layout = &self.heatmap_tex_bind_group_layout;
+        let gpu = self
+            .per_scene
+            .entry(scene.id)
+            .or_insert_with(|| PerSceneGpu {
                 rectangles: InstanceBuffer::new(device, 4096),
                 circles: InstanceBuffer::new(device, 4096),
-                uniforms,
-
-                heatmap_tex,
-                heatmap_view,
-                heatmap_tex_bind_group,
-                heatmap_tex_size: (1, 1),
+                uniforms: GpuUniforms::new(
+                    device,
+                    &self.camera_bind_group_layout,
+                    camera,
+                    scene.params,
+                ),
+                depth: DepthTextures::new(device, layout, 1, 1),
                 heatmap_uploaded_gen: 0,
+            });
+        gpu.uniforms.update_camera(queue, &camera);
+        gpu.uniforms.update_params(queue, &scene.params);
+        if let Some(built) = &scene.overlays {
+            gpu.rectangles
+                .upload(device, queue, &built.rects, scene.overlay_gen);
+            gpu.circles
+                .upload(device, queue, &built.circles, scene.overlay_gen);
+        }
+
+        let Some((generation, upload)) = &scene.heatmap_upload else {
+            return;
+        };
+        if let HeatmapUpload::Cols { width, height, .. } = upload
+            && (gpu.heatmap_uploaded_gen == 0 || !gpu.depth.matches_size(*width, *height))
+        {
+            scene
+                .uploaded_generation
+                .store(0, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if *generation > gpu.heatmap_uploaded_gen {
+            let scratch = &mut self.heatmap_upload_scratch;
+            match upload {
+                HeatmapUpload::Full {
+                    width,
+                    height,
+                    bid,
+                    ask,
+                } => {
+                    let (width, height) = (*width, *height);
+                    if width == 0 || height == 0 {
+                        return;
+                    }
+                    if !gpu.depth.matches_size(width, height) {
+                        gpu.depth = DepthTextures::new(device, layout, width, height);
+                    }
+                    Self::write_levels(queue, &gpu.depth.levels, 0, width, bid, ask, scratch);
+                }
+                HeatmapUpload::Cols { cols, .. } => {
+                    for col in cols.iter() {
+                        Self::write_levels(
+                            queue,
+                            &gpu.depth.levels,
+                            col.x,
+                            1,
+                            &col.bid_col,
+                            &col.ask_col,
+                            scratch,
+                        );
+                    }
+                }
             }
-        })
+            gpu.heatmap_uploaded_gen = *generation;
+        }
+        scene
+            .uploaded_generation
+            .fetch_max(*generation, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn cleanup_dropped_scenes(&mut self) {
@@ -418,175 +479,23 @@ impl Pipeline {
         }
     }
 
-    pub(super) fn upload_overlays(
-        &mut self,
-        id: u64,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        built: &super::OverlayBuild,
-        generation: u64,
-    ) {
-        let gpu = self.ensure_scene(id, device);
-        gpu.rectangles
-            .upload(device, queue, &built.rects, generation);
-        gpu.circles
-            .upload(device, queue, &built.circles, generation);
-    }
-
-    pub fn update_heatmap_columns_u32(
-        &mut self,
-        id: u64,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        heatmap_cols: &[HeatmapColumnCpu],
-        generation: u64,
-    ) -> bool {
-        let gpu = self.ensure_scene(id, device);
-        if gpu.heatmap_uploaded_gen == 0 || gpu.heatmap_tex_size != (width, height) {
-            return false;
-        }
-        if generation <= gpu.heatmap_uploaded_gen {
-            return true;
-        }
-
-        let heatmap_tex = self.per_scene.get(&id).unwrap().heatmap_tex.clone();
-
-        for col in heatmap_cols {
-            let x = col.x;
-            debug_assert!(x < width);
-            debug_assert_eq!(col.bid_col.len(), height as usize);
-            debug_assert_eq!(col.ask_col.len(), height as usize);
-
-            Self::write_rg32u_texture_column(
-                queue,
-                &heatmap_tex,
-                x,
-                height,
-                col.bid_col.as_ref(),
-                col.ask_col.as_ref(),
-                &mut self.heatmap_upload_scratch,
-            );
-        }
-
-        let gpu = self.per_scene.get_mut(&id).unwrap();
-        gpu.heatmap_uploaded_gen = generation;
-        true
-    }
-
-    pub fn update_heatmap_textures_u32(
-        &mut self,
-        id: u64,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        bid_col_u32: &[u32], // len == width*height
-        ask_col_u32: &[u32],
-        generation: u64,
-    ) {
-        {
-            let gpu = self.ensure_scene(id, device);
-            if generation <= gpu.heatmap_uploaded_gen {
-                return;
-            }
-            if width == 0 || height == 0 {
-                return;
-            }
-        }
-
-        debug_assert_eq!(bid_col_u32.len(), (width * height) as usize);
-        debug_assert_eq!(ask_col_u32.len(), (width * height) as usize);
-
-        let needs_resize = {
-            let gpu = self.per_scene.get(&id).unwrap();
-            gpu.heatmap_tex_size != (width, height)
-        };
-        if needs_resize {
-            self.resize_heatmap_textures_u32(id, device, width, height);
-        }
-
-        let heatmap_tex = self.per_scene.get(&id).unwrap().heatmap_tex.clone();
-
-        Self::write_rg32u_texture_full(
-            queue,
-            &heatmap_tex,
-            width,
-            height,
-            bid_col_u32,
-            ask_col_u32,
-            &mut self.heatmap_upload_scratch,
-        );
-
-        let gpu = self.per_scene.get_mut(&id).unwrap();
-        gpu.heatmap_uploaded_gen = generation;
-    }
-
     #[inline]
     fn put_u32_le(dst: &mut [u8], off: usize, v: u32) {
         dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    fn write_rg32u_texture_column(
+    fn write_levels(
         queue: &wgpu::Queue,
         tex: &wgpu::Texture,
         origin_x: u32,
-        height: u32,
-        bid_col: &[u32], // len == height
-        ask_col: &[u32], // len == height
-        scratch: &mut Vec<u8>,
-    ) {
-        // 1 texel wide, RG32Uint => 8 bytes per row minimum.
-        let unpadded_bpr: usize = 8;
-        let padded_bpr = (unpadded_bpr + 255) & !255;
-
-        let needed = padded_bpr * (height as usize);
-        if scratch.len() < needed {
-            scratch.resize(needed, 0u8);
-        }
-        let staging = &mut scratch[..needed];
-
-        for y in 0..(height as usize) {
-            let dst_off = y * padded_bpr;
-            Self::put_u32_le(staging, dst_off, bid_col[y]);
-            Self::put_u32_le(staging, dst_off + 4, ask_col[y]);
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: origin_x,
-                    y: 0,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            staging,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_bpr as u32),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
-
-    fn write_rg32u_texture_full(
-        queue: &wgpu::Queue,
-        tex: &wgpu::Texture,
         width: u32,
-        height: u32,
         bid: &[u32], // len == width*height
         ask: &[u32], // len == width*height
         scratch: &mut Vec<u8>,
     ) {
+        let height = tex.height();
+        debug_assert_eq!(bid.len(), (width * height) as usize);
+        debug_assert_eq!(ask.len(), bid.len());
         let w = width as usize;
         let h = height as usize;
 
@@ -615,7 +524,11 @@ impl Pipeline {
             wgpu::TexelCopyTextureInfo {
                 texture: tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d {
+                    x: origin_x,
+                    y: 0,
+                    z: 0,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             staging,
@@ -632,58 +545,6 @@ impl Pipeline {
         );
     }
 
-    fn resize_heatmap_textures_u32(
-        &mut self,
-        id: u64,
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-    ) {
-        let gpu = self.per_scene.get_mut(&id).unwrap();
-        let layout = &self.heatmap_tex_bind_group_layout;
-
-        gpu.heatmap_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("heatmap tex"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg32Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        gpu.heatmap_view = gpu
-            .heatmap_tex
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        gpu.heatmap_tex_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("heatmap tex bind group (resized u32 bid+ask packed RG)"),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: bind::HEATMAP_TEX_BINDING,
-                resource: wgpu::BindingResource::TextureView(&gpu.heatmap_view),
-            }],
-        });
-
-        gpu.heatmap_tex_size = (width, height);
-    }
-
-    pub fn update_camera(
-        &mut self,
-        id: u64,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        camera: &CameraUniform,
-    ) {
-        self.ensure_scene(id, device)
-            .uniforms
-            .update_camera(queue, camera);
-    }
-
     pub fn draw_ordered(
         &self,
         id: u64,
@@ -697,7 +558,7 @@ impl Pipeline {
         pass.set_bind_group(bind::CAMERA_GROUP, &gpu.uniforms.bind_group, &[]);
 
         pass.set_pipeline(&self.heatmap_pipeline);
-        pass.set_bind_group(bind::HEATMAP_GROUP, &gpu.heatmap_tex_bind_group, &[]);
+        pass.set_bind_group(bind::HEATMAP_GROUP, &gpu.depth.bindings, &[]);
         pass.set_vertex_buffer(0, self.heatmap_vertex_buffer.slice(..));
         pass.set_index_buffer(
             self.heatmap_index_buffer.slice(..),

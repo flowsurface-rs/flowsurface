@@ -402,54 +402,7 @@ impl shader::Primitive for Primitive {
             .camera
             .to_uniform(*bounds, PixelRatio::from_product(viewport.scale_factor()));
 
-        pipeline.update_camera(self.id, device, queue, &cam_u);
-        pipeline.update_params(self.id, device, queue, &self.params);
-
-        if let Some(built) = &self.overlays {
-            pipeline.upload_overlays(self.id, device, queue, built, self.overlay_gen);
-        }
-
-        if let Some((generation, upload)) = &self.heatmap_upload {
-            match upload {
-                HeatmapUpload::Full {
-                    width,
-                    height,
-                    bid,
-                    ask,
-                } => {
-                    pipeline.update_heatmap_textures_u32(
-                        self.id,
-                        device,
-                        queue,
-                        *width,
-                        *height,
-                        bid.as_ref(),
-                        ask.as_ref(),
-                        *generation,
-                    );
-                }
-                HeatmapUpload::Cols {
-                    width,
-                    height,
-                    cols,
-                } => {
-                    if !pipeline.update_heatmap_columns_u32(
-                        self.id,
-                        device,
-                        queue,
-                        *width,
-                        *height,
-                        cols.as_ref(),
-                        *generation,
-                    ) {
-                        self.uploaded_generation.store(0, Ordering::Release);
-                        return;
-                    }
-                }
-            }
-            self.uploaded_generation
-                .fetch_max(*generation, Ordering::Release);
-        }
+        pipeline.prepare_scene(device, queue, self, cam_u);
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
