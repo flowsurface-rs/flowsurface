@@ -118,6 +118,7 @@ pub enum Message {
     VisualConfigChanged(pane_grid::Pane, VisualConfig, bool),
     ToggleInspector(pane_grid::Pane, InspectorPage),
     SyncKlineSettings(pane_grid::Pane),
+    CrosshairMoved(pane_grid::Pane, Option<LinkedCrosshair>),
     PaneEvent(pane_grid::Pane, Event),
 }
 
@@ -730,8 +731,11 @@ impl State {
                             crosshair,
                             fetch_coordinator,
                         )
-                        .map(move |message| {
-                            Message::PaneEvent(id, Event::KlineInteraction(message))
+                        .map(move |message| match message {
+                            content::kline::Message::Chart(
+                                widget::chart::kline::KlineWidgetEvent::CrosshairMoved(link),
+                            ) => Message::CrosshairMoved(id, link),
+                            message => Message::PaneEvent(id, Event::KlineInteraction(message)),
                         })
                 } else {
                     uninitialized_base(ContentKind::CandlestickChart)
@@ -1583,14 +1587,12 @@ impl State {
 
     fn finish_kline_action(&mut self, update: content::kline::ChartUpdate) -> Update {
         let action = update.action.map(|action| match action {
-            KlineAction::CrosshairMoved(link) => Effect::CrosshairMoved(link),
             KlineAction::OpenNetworkSettings => Effect::OpenNetworkSettings,
             KlineAction::OpenUrl(url) => Effect::OpenUrl(url),
             KlineAction::FocusWidget(id) => Effect::FocusWidget(id),
             KlineAction::SharedChartResources(message) => Effect::SharedChartResources(message),
         });
-        let streams_changed =
-            !matches!(action, Some(Effect::CrosshairMoved(_))) && self.sync_kline_streams();
+        let streams_changed = self.sync_kline_streams();
 
         Update {
             action,
@@ -1645,12 +1647,6 @@ impl State {
 
     pub fn park_for_inactive_layout(&mut self) {
         self.content.park();
-    }
-
-    pub fn invalidate_linked_crosshair(&mut self, ticker: exchange::Ticker) {
-        if let Content::ShaderHeatmap(heatmap) = &mut self.content {
-            heatmap.invalidate_linked_crosshair(ticker);
-        }
     }
 
     pub fn tick(

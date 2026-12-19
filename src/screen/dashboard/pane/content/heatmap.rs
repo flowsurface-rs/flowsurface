@@ -78,12 +78,6 @@ impl HeatmapContent {
         }
     }
 
-    pub fn invalidate_linked_crosshair(&mut self, ticker: exchange::Ticker) {
-        if let Self::Active(chart) = self {
-            chart.invalidate_linked_crosshair(ticker);
-        }
-    }
-
     pub fn linked_crosshair(&self) -> Option<LinkedCrosshair> {
         match self {
             Self::Active(chart) => chart.linked_crosshair(),
@@ -412,8 +406,9 @@ impl HeatmapShader {
             self.ticker_info,
             &self.indicator_panels,
             pixel_ratio,
+            crosshair,
+            &self.canvas_caches,
         )
-        .with_crosshair_link(crosshair)
         .with_y_axis_gutter(self.y_axis_gutter);
 
         iced::widget::container(chart).padding(1).into()
@@ -472,14 +467,6 @@ impl HeatmapShader {
 
     /// called periodically on every window frame
     /// to update time-based rendering and animate/scroll
-    pub fn invalidate_linked_crosshair(&mut self, ticker: exchange::Ticker) {
-        self.canvas_caches.x_axis.clear();
-        self.canvas_caches.overlay.clear();
-        if ticker == self.ticker_info.ticker {
-            self.canvas_caches.y_axis.clear();
-        }
-    }
-
     pub fn invalidate(
         &mut self,
         now: Option<Instant>,

@@ -175,6 +175,14 @@ impl LayoutManager {
         layout_id: &Uuid,
         ticker_store: &data::TickerStore,
     ) -> Option<(iced::Task<dashboard::Message>, Option<dashboard::Event>)> {
+        let crosshair_only = matches!(
+            message,
+            dashboard::Message::Pane(_, dashboard::pane::Message::CrosshairMoved(..))
+        );
+        if crosshair_only && self.active_layout_id.as_ref() != Some(layout_id) {
+            return None;
+        }
+
         let layout_index = self
             .layouts
             .iter()
@@ -183,6 +191,10 @@ impl LayoutManager {
 
         let (presets, drawings) = self.chart_resources.dashboard_resources();
         let result = dashboard.update(message, main_window, ticker_store, presets, drawings);
+        if crosshair_only {
+            return None;
+        }
+
         dashboard.sync_drawings(main_window.id, drawings);
         Some(result)
     }

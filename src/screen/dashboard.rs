@@ -188,6 +188,9 @@ impl Dashboard {
                 }
             },
             Message::Pane(window, message) => match message {
+                pane::Message::CrosshairMoved(pane, cursor) => {
+                    self.update_crosshair(main_window.id, window, pane, cursor);
+                }
                 pane::Message::PaneClicked(pane) => {
                     self.set_focus(window, pane);
                 }
@@ -690,7 +693,7 @@ impl Dashboard {
         if content_kind == ContentKind::Starter {
             return Task::none();
         }
-        self.clear_crosshair(main_window);
+        self.clear_crosshair();
 
         {
             let Some(state) = self.get_mut_pane(main_window, window, selected_pane) else {

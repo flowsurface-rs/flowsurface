@@ -8,10 +8,10 @@ pub mod view;
 pub use instance::InstanceBuilder;
 
 use crate::widget::chart::heatmap::scene::{InteractionKind, Scene};
-use crate::widget::chart::heatmap::ui::AxisInteraction;
 use crate::widget::chart::heatmap::ui::axisx::AxisXLabelCanvas;
 use crate::widget::chart::heatmap::ui::axisy::AxisYLabelCanvas;
 use crate::widget::chart::heatmap::ui::overlay::OverlayCanvas;
+use crate::widget::chart::heatmap::ui::{AxisInteraction, CanvasCaches};
 
 use self::layout::HeatmapLayout;
 use crate::widget::chart::PANEL_SPLITTER_HEIGHT;
@@ -24,7 +24,7 @@ use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout as iced_layout, renderer};
 use iced::widget::shader::Program;
 use iced::widget::{canvas, shader};
-use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, mouse};
+use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 use iced_core::mouse::{Click, click};
 use iced_core::renderer::Quad;
 use ui::indicator::IndicatorCanvas;
@@ -74,6 +74,7 @@ pub enum Message {
 
 pub struct HeatmapShaderWidget<'a> {
     crosshair: CrosshairLink,
+    caches: &'a CanvasCaches,
     scene: &'a Scene,
     x_axis: AxisXLabelCanvas<'a>,
     y_axis: AxisYLabelCanvas<'a>,
@@ -96,6 +97,8 @@ impl<'a> HeatmapShaderWidget<'a> {
         ticker_info: TickerInfo,
         indicator_panels: &'a EnumMap<HeatmapPanel, scene::indicator::Panel>,
         pixel_ratio: PixelRatio,
+        crosshair: CrosshairLink,
+        caches: &'a CanvasCaches,
     ) -> Self {
         Self {
             scene,
@@ -106,15 +109,11 @@ impl<'a> HeatmapShaderWidget<'a> {
             x_axis,
             y_axis,
             overlay,
-            crosshair: CrosshairLink::Disabled,
+            crosshair,
+            caches,
             y_axis_gutter: DEFAULT_Y_AXIS_GUTTER,
             x_axis_height: DEFAULT_X_AXIS_HEIGHT,
         }
-    }
-
-    pub fn with_crosshair_link(mut self, link: CrosshairLink) -> Self {
-        self.crosshair = link;
-        self
     }
 
     pub fn with_y_axis_gutter(mut self, width: impl Into<Length>) -> Self {
@@ -529,16 +528,23 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         let stack_bounds = geometry.stack_bounds();
         let local = cursor.position_in(stack_bounds);
         let linked = self.crosshair.cursor().filter(|_| local.is_none());
-        let linked_time = linked.map(|link| link.time).filter(|time| {
-            (0.0..=plot_bounds.width).contains(&self.x_axis.time.screen_x(*time, plot_bounds.width))
+        let linked_time = linked.and_then(|link| {
+            let x = self.x_axis.time.screen_x(link.time, plot_bounds.width);
+            (0.0..=plot_bounds.width)
+                .contains(&x)
+                .then_some((link.time, x))
         });
         let linked_row = linked
             .filter(|link| link.ticker == self.ticker_info.ticker)
             .and_then(|link| link.price)
             .and_then(|price| self.y_axis.linked_row(price, plot_bounds));
-        let linked_overlay_cursor = linked_time.zip(linked_row).map(|(time, (_, y))| {
-            iced::Point::new(self.x_axis.time.screen_x(time, plot_bounds.width), y)
-        });
+        let linked_tooltip = linked_time
+            .zip(linked_row)
+            .map(|((_, x), (_, y))| Point::new(x, y));
+        self.caches
+            .update_linked_crosshair(linked_time, linked_row, linked_tooltip);
+
+        let linked_time = linked_time.map(|(time, _)| time);
         let x_axis = AxisXLabelCanvas {
             plot_bounds: Some(stack_bounds),
             linked_time,
@@ -570,7 +576,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             use iced_wgpu::graphics::geometry::Renderer as _;
 
             let overlay = OverlayCanvas {
-                linked_cursor: linked_overlay_cursor,
+                linked_cursor: linked_tooltip,
                 ..self.overlay
             };
 
@@ -679,7 +685,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 );
             };
             if cursor.position_over(plot_bounds).is_none()
-                && linked_overlay_cursor.is_none()
+                && linked_tooltip.is_none()
                 && (x.is_some() || linked_row.is_some())
             {
                 draw_crosshair(plot_bounds, linked_row.map(|(_, y)| y));

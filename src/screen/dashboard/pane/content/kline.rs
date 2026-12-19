@@ -68,7 +68,6 @@ const FLOATING_TOOLBAR_HEIGHT: f32 = 36.0;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.0;
 
 pub enum Action {
-    CrosshairMoved(Option<crate::widget::chart::LinkedCrosshair>),
     OpenUrl(String),
     OpenNetworkSettings,
     FocusWidget(iced::widget::Id),
@@ -330,9 +329,7 @@ impl KlineChart {
             }
             Message::Chart(event) => {
                 match event {
-                    KlineWidgetEvent::CrosshairMoved(link) => {
-                        return ChartUpdate::action(Action::CrosshairMoved(link));
-                    }
+                    KlineWidgetEvent::CrosshairMoved(_) => {}
                     KlineWidgetEvent::Drawing(event) => {
                         let ticker = self.base_ticker_info().ticker;
                         let update = self.drawings.handle_widget_drawing_event(

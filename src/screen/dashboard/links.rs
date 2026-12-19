@@ -82,7 +82,7 @@ impl Dashboard {
             .and_then(pane::State::stream_pair)
             .is_none_or(|ticker| ticker.ticker != cursor.ticker)
         {
-            self.clear_crosshair(main);
+            self.clear_crosshair();
         } else if let Some(pane::Effect::CrosshairMoved(cursor)) =
             self.heatmap_crosshair_effect(main, window, id, false)
         {
@@ -98,56 +98,27 @@ impl Dashboard {
         cursor: Option<LinkedCrosshair>,
     ) {
         if let Some(cursor) = cursor {
-            self.set_crosshair(main, Some((window, id, cursor)));
+            let visible = window != main || self.panes.maximized().is_none_or(|pane| pane == id);
+            if visible
+                && self.get_pane(main, window, id).is_some_and(|state| {
+                    self.crosshair_enabled(state.link_group)
+                        && state
+                            .stream_pair()
+                            .is_some_and(|info| info.ticker == cursor.ticker)
+                })
+            {
+                self.crosshair = Some((window, id, cursor));
+            }
         } else if self
             .crosshair
             .is_some_and(|(w, p, _)| (w, p) == (window, id))
         {
-            self.clear_crosshair(main);
+            self.clear_crosshair();
         }
     }
 
-    pub(super) fn clear_crosshair(&mut self, main: window::Id) {
-        self.set_crosshair(main, None);
-    }
-
-    fn set_crosshair(
-        &mut self,
-        main: window::Id,
-        next: Option<(window::Id, pane_grid::Pane, LinkedCrosshair)>,
-    ) {
-        if self.crosshair == next {
-            return;
-        }
-        let previous = std::mem::replace(&mut self.crosshair, next);
-        let previous = previous.map(|(window, pane, cursor)| ((window, pane), cursor.ticker));
-        let next = next.map(|(window, pane, cursor)| ((window, pane), cursor.ticker));
-
-        if let Some((source, ticker)) = previous {
-            self.invalidate_linked_heatmaps(main, source, ticker);
-        }
-        if next != previous
-            && let Some((source, ticker)) = next
-        {
-            self.invalidate_linked_heatmaps(main, source, ticker);
-        }
-    }
-
-    fn invalidate_linked_heatmaps(
-        &mut self,
-        main: window::Id,
-        source: (window::Id, pane_grid::Pane),
-        ticker: exchange::Ticker,
-    ) {
-        let group = self
-            .get_pane(main, source.0, source.1)
-            .and_then(|state| state.link_group);
-
-        for (window, pane, state) in self.iter_all_panes_mut(main) {
-            if (window, pane) != source && (group.is_none() || state.link_group == group) {
-                state.invalidate_linked_crosshair(ticker);
-            }
-        }
+    pub(super) fn clear_crosshair(&mut self) {
+        self.crosshair = None;
     }
 
     pub(super) fn update_links(
@@ -169,7 +140,7 @@ impl Dashboard {
         let basis = state.chart_basis().map(|basis| (kind, basis));
         let previous = self.link_groups.insert(group, settings).unwrap_or_default();
         if settings.crosshair != previous.crosshair {
-            self.clear_crosshair(main);
+            self.clear_crosshair();
         }
         let mut update = pane::ChartDataUpdate::default();
         let mut tasks = Vec::new();
@@ -197,7 +168,7 @@ impl Dashboard {
         group: Option<LinkGroup>,
         store: &data::TickerStore,
     ) -> Task<Message> {
-        self.clear_crosshair(main);
+        self.clear_crosshair();
         let Some(state) = self.get_mut_pane(main, window, pane) else {
             return Task::none();
         };
@@ -250,7 +221,7 @@ impl Dashboard {
         ticker: TickerInfo,
         update: &mut pane::ChartDataUpdate,
     ) -> Task<Message> {
-        self.clear_crosshair(main);
+        self.clear_crosshair();
         let targets = self.group_intervals(main, group);
         for (_, _, state) in self
             .iter_all_panes_mut(main)
@@ -277,7 +248,7 @@ impl Dashboard {
         basis: Basis,
         store: &data::TickerStore,
     ) -> Task<Message> {
-        self.clear_crosshair(main);
+        self.clear_crosshair();
         if let Some(state) = self.get_pane(main, window, pane)
             && let Some(group) = state.link_group
             && self.link_settings(Some(group)).basis

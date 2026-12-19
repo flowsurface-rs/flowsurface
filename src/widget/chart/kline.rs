@@ -185,7 +185,8 @@ struct State {
     y_axis_gutter_width: f32,
     gutter_cache_key: Option<GutterCacheKey>,
     prepared_key: Option<SceneKey>,
-    published_crosshair: Option<Option<LinkedCrosshair>>,
+    published_crosshair: Option<LinkedCrosshair>,
+    pending_crosshair: Option<Option<LinkedCrosshair>>,
     last_linked_cursor: Option<LinkedCrosshair>,
     last_horizontal_world: HorizontalWorld,
 }
@@ -208,6 +209,7 @@ impl Default for State {
             prepared_key: None,
             scene_cache: SceneCache::default(),
             published_crosshair: None,
+            pending_crosshair: None,
             last_linked_cursor: None,
             last_horizontal_world: HorizontalWorld::new(DEFAULT_HORIZONTAL_SPACING_PX, 0.0),
         }
@@ -227,12 +229,11 @@ impl State {
         })
     }
 
-    fn crosshair_changed(&mut self, link: Option<LinkedCrosshair>) -> bool {
-        if self.published_crosshair == Some(link) {
-            return false;
+    fn queue_crosshair<M>(&mut self, link: Option<LinkedCrosshair>, shell: &mut Shell<'_, M>) {
+        self.pending_crosshair = (self.published_crosshair != link).then_some(link);
+        if self.pending_crosshair.is_some() {
+            shell.request_redraw();
         }
-        self.published_crosshair = Some(link);
-        true
     }
 }
 
@@ -1910,6 +1911,7 @@ where
         }
         if !self.crosshair_link.is_enabled() {
             state.published_crosshair = None;
+            state.pending_crosshair = None;
         }
         if state.last_horizontal_world != self.horizontal_world {
             state.last_horizontal_world = self.horizontal_world;
@@ -2149,6 +2151,12 @@ where
                 )));
             }
             Event::Mouse(mouse_event) => {
+                if matches!(mouse_event, mouse::Event::CursorLeft)
+                    && self.crosshair_link.is_enabled()
+                {
+                    state.queue_crosshair(None, shell);
+                }
+
                 if matches!(mouse_event, mouse::Event::WheelScrolled { .. })
                     && matches!(
                         state.interaction.drag_action(),
@@ -2191,13 +2199,9 @@ where
                     }
                 } else {
                     if self.crosshair_link.is_enabled()
-                        && matches!(
-                            mouse_event,
-                            mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft
-                        )
-                        && state.crosshair_changed(None)
+                        && matches!(mouse_event, mouse::Event::CursorMoved { .. })
                     {
-                        shell.publish(M::from(KlineWidgetEvent::CrosshairMoved(None)));
+                        state.queue_crosshair(None, shell);
                     }
                     state.scheduler.request(RenderRequest::Interaction);
                     return;
@@ -2441,9 +2445,7 @@ where
                                     price,
                                 })
                             });
-                            if state.crosshair_changed(link) {
-                                shell.publish(M::from(KlineWidgetEvent::CrosshairMoved(link)));
-                            }
+                            state.queue_crosshair(link, shell);
                         }
 
                         if let Some(DrawingMeasure::Pending(measure_state)) =
@@ -2548,6 +2550,16 @@ where
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
+                let link = state
+                    .pending_crosshair
+                    .take()
+                    .unwrap_or(state.published_crosshair)
+                    .filter(|_| cursor.is_over(layout.bounds()));
+                if state.published_crosshair != link {
+                    state.published_crosshair = link;
+                    shell.publish(M::from(KlineWidgetEvent::CrosshairMoved(link)));
+                }
+
                 let layout_tree = state
                     .scene_cache
                     .get(&self.version)
