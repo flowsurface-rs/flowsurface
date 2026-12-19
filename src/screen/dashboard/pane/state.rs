@@ -1335,7 +1335,12 @@ impl State {
 
         match &self.modal {
             Some(Modal::LinkGroup) => {
-                let content = link_group_modal(pane, self.link_group, link_settings);
+                let content = modal::link_group_modal(
+                    self.link_group,
+                    link_settings,
+                    move |group| Message::SwitchLinkGroup(pane, group),
+                    move |settings| Message::SetLinkSettings(pane, settings),
+                );
 
                 stack_modal(
                     base,
@@ -1686,90 +1691,6 @@ impl Default for State {
             link_group: None,
         }
     }
-}
-
-fn link_group_modal<'a>(
-    pane: pane_grid::Pane,
-    selected_group: Option<LinkGroup>,
-    settings: LinkSettings,
-) -> Element<'a, Message> {
-    let mut grid = column![].spacing(4);
-    let rows = LinkGroup::ALL.chunks(3);
-
-    for row_groups in rows {
-        let mut button_row = row![].spacing(4);
-
-        for &group in row_groups {
-            let is_selected = selected_group == Some(group);
-            let btn_content = text(group.to_string()).font(style::AZERET_MONO);
-
-            let btn = if is_selected {
-                button_with_tooltip(
-                    btn_content.align_x(iced::Alignment::Center),
-                    Message::SwitchLinkGroup(pane, None),
-                    Some("Unlink"),
-                    tooltip::Position::Bottom,
-                    move |theme, status| style::button::menu_body(theme, status, true),
-                )
-            } else {
-                button(btn_content.align_x(iced::Alignment::Center))
-                    .on_press(Message::SwitchLinkGroup(pane, Some(group)))
-                    .style(move |theme, status| style::button::menu_body(theme, status, false))
-                    .into()
-            };
-
-            button_row = button_row.push(btn);
-        }
-
-        grid = grid.push(button_row);
-    }
-
-    if let Some(group) = selected_group {
-        use iced::widget::checkbox;
-        grid = grid
-            .push(rule::horizontal(1.0).style(style::split_ruler))
-            .push(text(format!("Sync group {group}")))
-            .push(
-                checkbox(settings.ticker)
-                    .label("Ticker")
-                    .on_toggle(move |ticker| {
-                        Message::SetLinkSettings(pane, LinkSettings { ticker, ..settings })
-                    }),
-            )
-            .push(widget::tooltip(
-                checkbox(settings.basis)
-                    .label("Interval")
-                    .on_toggle(move |basis| {
-                        Message::SetLinkSettings(pane, LinkSettings { basis, ..settings })
-                    }),
-                Some(
-                    "Best effort within each pane type.\nCharts and heatmaps each use the nearest\ninterval their exchanges support.",
-                ),
-                tooltip::Position::Right,
-            ))
-            .push(widget::tooltip(
-                checkbox(settings.crosshair)
-                    .label("Crosshair")
-                    .on_toggle(move |crosshair| {
-                        Message::SetLinkSettings(
-                            pane,
-                            LinkSettings {
-                                crosshair,
-                                ..settings
-                            },
-                        )
-                    }),
-                Some(
-                    "Best effort within each pane type.\nSyncs time where visible. Price also syncs\nwhen tickers match.",
-                ),
-                tooltip::Position::Right,
-            ));
-    }
-    container(grid)
-        .max_width(240)
-        .padding(16)
-        .style(style::chart_modal)
-        .into()
 }
 
 fn ticksize_modifier<'a>(
