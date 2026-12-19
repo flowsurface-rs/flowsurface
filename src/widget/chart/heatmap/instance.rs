@@ -1,7 +1,7 @@
 use crate::widget::chart::heatmap::scene::depth_grid::HeatmapPalette;
 use crate::widget::chart::heatmap::scene::pipeline::circle::CircleInstance;
 use crate::widget::chart::heatmap::scene::pipeline::rectangle::RectInstance;
-use crate::widget::chart::heatmap::view::ViewWindow;
+use crate::widget::chart::heatmap::view::{PriceBins, ViewWindow};
 
 use data::chart::heatmap::{Config, HeatmapTrades, ProfileKind};
 use exchange::SizeUnit;
@@ -57,12 +57,11 @@ impl InstanceBuilder {
         self.volume_strip_scale_max_qty = None;
         self.volume_profile_scale_max_qty = None;
 
+        let bins = PriceBins::new(w, base_price, step, y_anchor);
         let circles = self.build_circles(
             w,
             trades,
-            base_price,
-            step,
-            y_anchor,
+            bins,
             scroll_ref_bucket,
             palette,
             config,
@@ -71,15 +70,7 @@ impl InstanceBuilder {
 
         let mut rects: Vec<RectInstance> = Vec::new();
 
-        self.build_depth_profile_rects(
-            w,
-            latest_depth,
-            base_price,
-            step,
-            y_anchor,
-            palette,
-            &mut rects,
-        );
+        self.build_depth_profile_rects(w, latest_depth, bins, palette, &mut rects);
         let prof_end = rects.len() as u32;
 
         if show_volume_strip {
@@ -91,9 +82,7 @@ impl InstanceBuilder {
             self.build_volume_profile_rects(
                 w,
                 trades,
-                base_price,
-                step,
-                y_anchor,
+                bins,
                 latest_time,
                 kind,
                 palette,
@@ -115,9 +104,7 @@ impl InstanceBuilder {
         &mut self,
         w: &ViewWindow,
         trades: &HeatmapTrades,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
+        bins: PriceBins,
         latest_time: u64,
         profile_kind: &ProfileKind,
         palette: &HeatmapPalette,
@@ -127,9 +114,8 @@ impl InstanceBuilder {
             return;
         }
 
-        let min_rel_y_bin = w.y_bin_for_price_texture_aligned(w.lowest, base_price, step, y_anchor);
-        let max_rel_y_bin =
-            w.y_bin_for_price_texture_aligned(w.highest, base_price, step, y_anchor);
+        let min_rel_y_bin = bins.index(w.lowest);
+        let max_rel_y_bin = bins.index(w.highest);
         if max_rel_y_bin < min_rel_y_bin {
             return;
         }
@@ -164,8 +150,7 @@ impl InstanceBuilder {
             .range(UnixMs::new(earliest_profile_time)..=UnixMs::new(latest_profile_time))
         {
             for t in dp.grouped_trades.iter() {
-                let rel_y_bin =
-                    w.y_bin_for_price_texture_aligned(t.price, base_price, step, y_anchor);
+                let rel_y_bin = bins.index(t.price);
                 let idx = rel_y_bin - min_rel_y_bin;
                 if idx < 0 || idx >= len as i64 {
                     continue;
@@ -192,7 +177,7 @@ impl InstanceBuilder {
 
         for i in 0..len {
             let rel_y_bin = min_rel_y_bin + i as i64;
-            let y_px = w.y_center_for_bin(rel_y_bin);
+            let y_px = bins.center(rel_y_bin);
 
             let buy_qty = self.volume_profile_bid_acc[i];
             let sell_qty = self.volume_profile_ask_acc[i];
@@ -242,9 +227,7 @@ impl InstanceBuilder {
         &self,
         w: &ViewWindow,
         trades: &HeatmapTrades,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
+        bins: PriceBins,
         ref_bucket: i64,
         palette: &HeatmapPalette,
         config: &Config,
@@ -289,10 +272,7 @@ impl InstanceBuilder {
                 trade,
                 bucket,
                 ref_bucket,
-                base_price,
-                step,
-                y_anchor,
-                w,
+                bins.center(bins.index(trade.price)),
                 palette,
                 max_qty,
                 config.trade_size_scale,
@@ -307,9 +287,7 @@ impl InstanceBuilder {
         &mut self,
         w: &ViewWindow,
         latest_depth: impl IntoIterator<Item = (Price, Qty, bool)>,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
+        bins: PriceBins,
         palette: &HeatmapPalette,
         rects: &mut Vec<RectInstance>,
     ) {
@@ -317,9 +295,8 @@ impl InstanceBuilder {
             return;
         }
 
-        let min_rel_y_bin = w.y_bin_for_price_texture_aligned(w.lowest, base_price, step, y_anchor);
-        let max_rel_y_bin =
-            w.y_bin_for_price_texture_aligned(w.highest, base_price, step, y_anchor);
+        let min_rel_y_bin = bins.index(w.lowest);
+        let max_rel_y_bin = bins.index(w.highest);
         if max_rel_y_bin < min_rel_y_bin {
             return;
         }
@@ -338,7 +315,7 @@ impl InstanceBuilder {
                 continue;
             }
 
-            let rel_y_bin = w.y_bin_for_price_texture_aligned(price, base_price, step, y_anchor);
+            let rel_y_bin = bins.index(price);
             let idx = rel_y_bin - min_rel_y_bin;
             if idx < 0 || idx >= len as i64 {
                 continue;
@@ -363,7 +340,7 @@ impl InstanceBuilder {
 
         for i in 0..len {
             let rel_y_bin = min_rel_y_bin + i as i64;
-            let y = w.y_center_for_bin(rel_y_bin);
+            let y = bins.center(rel_y_bin);
 
             for (is_bid, qty) in [
                 (true, self.depth_profile_bid_acc[i]),

@@ -376,13 +376,12 @@ impl GridRing {
     }
 
     fn price_delta_y_bins(&self, price: Price, anchor: Price, step_units: i64) -> i64 {
-        let delta_steps = {
-            let step_units = step_units.max(1);
-            price.saturating_sub(anchor).units.div_euclid(step_units)
-        };
-
-        let steps_per_y_bin = self.steps_per_y_bin.max(1);
-        delta_steps / steps_per_y_bin
+        crate::widget::chart::heatmap::view::price_bin(
+            price,
+            anchor,
+            step_units,
+            self.steps_per_y_bin,
+        )
     }
 
     fn texture_y_index(half_h: i64, delta_bins: i64, tex_h: u32) -> Option<u32> {

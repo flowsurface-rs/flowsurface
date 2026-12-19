@@ -399,33 +399,9 @@ impl FrameClock {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ViewConfig {
-    // Overlays
-    pub depth_profile_col_width_px: f32,
-    pub volume_strip_height_pct: f32,
-    pub volume_profile_width_pct: f32,
-
-    // Y downsampling
-    pub max_steps_per_y_bin: i64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct OverlayGeometryConfig {
-    pub depth_profile_col_width_px: f32,
-    pub volume_strip_height_pct: f32,
-    pub volume_profile_width_pct: f32,
-}
-
-impl ViewConfig {
-    fn overlay_geometry_config(&self) -> OverlayGeometryConfig {
-        OverlayGeometryConfig {
-            depth_profile_col_width_px: self.depth_profile_col_width_px,
-            volume_strip_height_pct: self.volume_strip_height_pct,
-            volume_profile_width_pct: self.volume_profile_width_pct,
-        }
-    }
-}
+const DEPTH_PROFILE_WIDTH_PX: f32 = 160.0;
+const VOLUME_PROFILE_WIDTH_FRACTION: f32 = 0.10;
+const VOLUME_STRIP_HEIGHT_FRACTION: f32 = 0.10;
 
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayGeometry {
@@ -440,11 +416,7 @@ pub struct OverlayGeometry {
 }
 
 impl OverlayGeometry {
-    pub fn compute(
-        camera: &Camera,
-        viewport_px: iced::Size,
-        cfg: OverlayGeometryConfig,
-    ) -> Option<Self> {
+    pub fn compute(camera: &Camera, viewport_px: iced::Size) -> Option<Self> {
         let [vw_px, vh_px] = viewport_px.into();
 
         if !vw_px.is_finite() || vw_px <= 1.0 || !vh_px.is_finite() || vh_px <= 1.0 {
@@ -458,29 +430,10 @@ impl OverlayGeometry {
         let top_edge_px = y_center - half_h_px;
         let bottom_edge_px = y_center + half_h_px;
 
-        let visible_space_right_of_zero_px = right_edge_px.max(0.0);
-
-        let depth_profile_max_width_px = {
-            let desired_profile_w_px = cfg.depth_profile_col_width_px.max(0.0);
-
-            if desired_profile_w_px > visible_space_right_of_zero_px {
-                let pad_px = DEPTH_PROFILE_RIGHT_PAD_PX;
-                (visible_space_right_of_zero_px - pad_px).max(0.0)
-            } else {
-                desired_profile_w_px
-            }
-        };
-
-        let volume_profile_width_pct = if cfg.volume_profile_width_pct.is_finite() {
-            cfg.volume_profile_width_pct.max(0.0)
+        let depth_profile_max_width_px = if right_edge_px < DEPTH_PROFILE_WIDTH_PX {
+            (right_edge_px - DEPTH_PROFILE_RIGHT_PAD_PX).max(0.0)
         } else {
-            0.0
-        };
-
-        let volume_strip_height_pct = if cfg.volume_strip_height_pct.is_finite() {
-            cfg.volume_strip_height_pct.max(0.0)
-        } else {
-            0.0
+            DEPTH_PROFILE_WIDTH_PX
         };
 
         Some(Self {
@@ -489,8 +442,8 @@ impl OverlayGeometry {
             top_edge_px,
             bottom_edge_px,
             depth_profile_max_width_px,
-            volume_profile_max_width_px: (vw_px * volume_profile_width_pct).max(0.0),
-            volume_strip_height_px: (vh_px * volume_strip_height_pct).max(0.0),
+            volume_profile_max_width_px: vw_px * VOLUME_PROFILE_WIDTH_FRACTION,
+            volume_strip_height_px: vh_px * VOLUME_STRIP_HEIGHT_FRACTION,
         })
     }
 }
@@ -505,6 +458,7 @@ pub struct ViewInputs {
     pub step: PriceStep,
 
     pub cell: Cell,
+    pub max_steps_per_y_bin: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -531,39 +485,20 @@ pub struct ViewWindow {
 
     // Y downsampling
     pub steps_per_y_bin: i64,
-    pub y_bin_h_px: f32,
 }
 
 impl ViewWindow {
-    pub fn compute(
-        cfg: ViewConfig,
-        camera: &Camera,
-        viewport_px: iced::Size,
-        input: ViewInputs,
-    ) -> Option<Self> {
+    pub fn compute(camera: &Camera, viewport_px: iced::Size, input: ViewInputs) -> Option<Self> {
         if input.aggr_time == 0 || input.latest_time_data == 0 {
             return None;
         }
 
-        let overlay = OverlayGeometry::compute(camera, viewport_px, cfg.overlay_geometry_config())?;
-
-        // chart x-range visible (plus margins)
-        let x_max = overlay.right_edge_px;
-        let x_min = overlay.left_edge_px;
+        let overlay = OverlayGeometry::compute(camera, viewport_px)?;
 
         let col_w_px = input.cell.width_px();
-
-        // Strict buckets (what is actually visible)
-        let bucket_min_strict = (x_min / col_w_px).floor() as i64;
-        let bucket_max_strict = (x_max / col_w_px).ceil() as i64;
-
-        // Padded buckets (used for building content without edge artifacts)
-        let bucket_min = bucket_min_strict.saturating_sub(2);
-        let bucket_max = bucket_max_strict.saturating_add(2);
-
-        // chart y-range visible
-        let y_min = overlay.top_edge_px;
-        let y_max = overlay.bottom_edge_px;
+        // Pad the visible range by two buckets to avoid edge artifacts.
+        let bucket_min = ((overlay.left_edge_px / col_w_px).floor() as i64).saturating_sub(2);
+        let bucket_max = ((overlay.right_edge_px / col_w_px).ceil() as i64).saturating_add(2);
 
         // time range derived from buckets
         let latest_time_for_view: u64 = input.latest_time_render.max(input.latest_time_data);
@@ -592,16 +527,10 @@ impl ViewWindow {
             step: input.step,
             row_h,
         };
-        let (lowest, highest) = prices.price_bounds(y_min, y_max)?;
+        let (lowest, highest) = prices.price_bounds(overlay.top_edge_px, overlay.bottom_edge_px)?;
 
-        // y-downsampling
-        let px_per_step = row_h;
-        let mut steps_per_y_bin: i64 = 1;
-        if px_per_step.is_finite() && px_per_step > 0.0 {
-            steps_per_y_bin = (MIN_CELL_PX / px_per_step).ceil() as i64;
-            steps_per_y_bin = steps_per_y_bin.clamp(1, cfg.max_steps_per_y_bin.max(1));
-        }
-        let y_bin_h_px = row_h * steps_per_y_bin as f32;
+        let steps_per_y_bin =
+            ((MIN_CELL_PX / row_h).ceil() as i64).clamp(1, input.max_steps_per_y_bin.max(1));
 
         Some(ViewWindow {
             aggr_time: input.aggr_time,
@@ -617,65 +546,51 @@ impl ViewWindow {
             volume_area_bottom_y: overlay.bottom_edge_px,
             left_edge_px: overlay.left_edge_px,
             steps_per_y_bin,
-            y_bin_h_px,
         })
     }
 
-    fn y_bin_for_price_against_anchor(
-        &self,
-        price: Price,
-        anchor_price: Price,
-        step_units: i64,
-        steps_per: i64,
-    ) -> i64 {
-        let delta_units = price.saturating_sub(anchor_price).units;
-
-        let dy_steps: i64 = delta_units.div_euclid(step_units);
-        dy_steps / steps_per
+    pub fn bin_height(&self) -> f32 {
+        self.row_h * self.steps_per_y_bin as f32
     }
+}
 
-    /// Texture-aligned mapping: price -> y-bin in the same relative frame used by heatmap texture.
-    pub fn y_bin_for_price_texture_aligned(
-        &self,
-        price: Price,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
-    ) -> i64 {
-        let step_units = step.units.max(1);
-        let steps_per = self.steps_per_y_bin.max(1);
+pub(super) fn bin_center(bin: i64, height: f32) -> f32 {
+    -(bin as f32 + 0.5) * height
+}
 
-        if let Some(anchor_price) = y_anchor {
-            let price_vs_anchor =
-                self.y_bin_for_price_against_anchor(price, anchor_price, step_units, steps_per);
-            let base_vs_anchor = self.y_bin_for_price_against_anchor(
-                base_price,
-                anchor_price,
-                step_units,
-                steps_per,
-            );
+/// Match heatmap_tex.wgsl: floor to a price step, then divide toward zero.
+pub(super) fn price_bin(price: Price, anchor: Price, units: i64, steps: i64) -> i64 {
+    price.saturating_sub(anchor).units.div_euclid(units.max(1)) / steps.max(1)
+}
 
-            return price_vs_anchor.saturating_sub(base_vs_anchor);
+#[derive(Clone, Copy)]
+pub(super) struct PriceBins {
+    anchor: Price,
+    units: i64,
+    steps: i64,
+    base_bin: i64,
+    height: f32,
+}
+
+impl PriceBins {
+    pub fn new(w: &ViewWindow, base: Price, step: PriceStep, anchor: Option<Price>) -> Self {
+        let anchor = anchor.unwrap_or(base);
+        let steps = w.steps_per_y_bin;
+        Self {
+            anchor,
+            units: step.units,
+            steps,
+            base_bin: price_bin(base, anchor, step.units, steps),
+            height: w.bin_height(),
         }
-
-        self.y_bin_for_price_against_anchor(price, base_price, step_units, steps_per)
     }
 
-    /// Shader-consistent y-center for a y-bin (center of the bin).
-    pub fn y_center_for_bin(&self, y_bin: i64) -> f32 {
-        -((y_bin as f32 + 0.5) * self.y_bin_h_px)
+    pub fn index(self, price: Price) -> i64 {
+        price_bin(price, self.anchor, self.units, self.steps).saturating_sub(self.base_bin)
     }
 
-    /// Texture-aligned convenience: price -> y-center in chart coordinates.
-    pub fn y_center_for_price_texture_aligned(
-        &self,
-        price: Price,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
-    ) -> f32 {
-        let yb = self.y_bin_for_price_texture_aligned(price, base_price, step, y_anchor);
-        self.y_center_for_bin(yb)
+    pub fn center(self, index: i64) -> f32 {
+        bin_center(index, self.height)
     }
 }
 

@@ -11,7 +11,7 @@ use crate::widget::chart::heatmap::{
         CanvasCaches, CanvasInvalidation, axisx::AxisXLabelCanvas, axisy::AxisYLabelCanvas,
         overlay::OverlayCanvas,
     },
-    view::{self, ViewConfig, ViewInputs, ViewWindow},
+    view::{self, ViewInputs, ViewWindow},
 };
 
 use super::super::BackgroundJob;
@@ -34,17 +34,8 @@ use exchange::{TickerInfo, UnixMs};
 
 use std::time::Instant;
 
-// Volume strip
-const STRIP_HEIGHT_FRAC: f32 = 0.10;
-
 // Debounce heavy CPU rebuilds (notably `rebuild_from_historical`) during interaction
 const REBUILD_DEBOUNCE_MS: u64 = 250;
-
-// Volume profile width as % of viewport width
-const VOLUME_PROFILE_WIDTH_PCT: f32 = 0.10;
-
-// Depth profile width in pixels fixed
-const DEPTH_PROFILE_WIDTH_PX: f32 = 160.0;
 
 pub type Message = heatmap_widget::Message;
 
@@ -286,17 +277,9 @@ impl HeatmapShader {
 
         let time = self.time_view();
 
-        let overlay_geometry = self.viewport.and_then(|vp| {
-            view::OverlayGeometry::compute(
-                &self.scene.camera,
-                vp.size(),
-                view::OverlayGeometryConfig {
-                    depth_profile_col_width_px: DEPTH_PROFILE_WIDTH_PX,
-                    volume_strip_height_pct: STRIP_HEIGHT_FRAC,
-                    volume_profile_width_pct: VOLUME_PROFILE_WIDTH_PCT,
-                },
-            )
-        });
+        let overlay_geometry = self
+            .viewport
+            .and_then(|vp| view::OverlayGeometry::compute(&self.scene.camera, vp.size()));
 
         let x_axis = AxisXLabelCanvas {
             linked_time: None,
@@ -966,13 +949,6 @@ impl HeatmapShader {
         let latest_time = self.latest_time?.as_u64();
         let base_price = self.anchor.effective_base_price(self.base_price)?;
 
-        let cfg = ViewConfig {
-            depth_profile_col_width_px: DEPTH_PROFILE_WIDTH_PX,
-            volume_strip_height_pct: STRIP_HEIGHT_FRAC,
-            volume_profile_width_pct: VOLUME_PROFILE_WIDTH_PCT,
-            max_steps_per_y_bin: i64::from(self.depth_grid.tex_h()),
-        };
-
         let latest_render = self.anchor.effective_render_latest_time(latest_time);
         let latest_data_for_view = if self.anchor.is_paused() && latest_render > 0 {
             latest_render
@@ -987,9 +963,10 @@ impl HeatmapShader {
             base_price,
             step: self.step,
             cell: self.scene.cell,
+            max_steps_per_y_bin: i64::from(self.depth_grid.tex_h()),
         };
 
-        ViewWindow::compute(cfg, &self.scene.camera, viewport_size, input)
+        ViewWindow::compute(&self.scene.camera, viewport_size, input)
     }
 
     /// Rebuild only CPU overlay instances (profile/volume/trades). This is intended to be
@@ -1018,13 +995,7 @@ impl HeatmapShader {
         // If we are interacting (debounced), keep overlays on the *same* y-binning
         let mut effective_window = *w;
         if self.rebuild_policy.is_interacting() {
-            let heatmap_steps_per_y_bin: i64 = self.scene.params.steps_per_y_bin();
-
-            if effective_window.steps_per_y_bin != heatmap_steps_per_y_bin {
-                effective_window.steps_per_y_bin = heatmap_steps_per_y_bin;
-                effective_window.y_bin_h_px =
-                    effective_window.row_h * (heatmap_steps_per_y_bin as f32);
-            }
+            effective_window.steps_per_y_bin = self.scene.params.steps_per_y_bin();
         }
 
         let latest_depth =

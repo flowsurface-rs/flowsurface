@@ -177,10 +177,6 @@ fn step_floor_from_chart_y(chart_y: f32, row_h: f32) -> i64 {
     ((-(chart_y)) / row_h).floor() as i64
 }
 
-fn chart_y_for_y_bin_center(y_bin: i64, steps_per_y_bin: i64, row_h: f32) -> f32 {
-    -((y_bin as f32 + 0.5) * (steps_per_y_bin.max(1) as f32) * row_h)
-}
-
 pub(super) fn wheel_zoom_factor(delta: iced_core::mouse::ScrollDelta) -> f32 {
     let amount = match delta {
         iced_core::mouse::ScrollDelta::Lines { y, .. } => y * 0.02,

@@ -74,7 +74,7 @@ impl RectInstance {
 
         Self {
             position: [center_x, y_px],
-            size: [w_px, w.y_bin_h_px],
+            size: [w_px, w.bin_height()],
             color: [rgb[0], rgb[1], rgb[2], Self::DEPTH_PROFILE_ALPHA],
             x0_bin: 0,
             x1_bin_excl: 0,
@@ -135,7 +135,7 @@ impl RectInstance {
 
         Self {
             position: [center_x, y_px],
-            size: [width_px, w.y_bin_h_px],
+            size: [width_px, w.bin_height()],
             color: [rgb[0], rgb[1], rgb[2], Self::VOLUME_PROFILE_ALPHA],
             x0_bin: 0,
             x1_bin_excl: 0,
@@ -143,11 +143,6 @@ impl RectInstance {
             fade_mode: 1,
             subpx_alpha,
         }
-    }
-
-    #[inline]
-    pub fn y_center_for_bin(y_bin: i64, w: &ViewWindow) -> f32 {
-        -((y_bin as f32 + 0.5) * w.y_bin_h_px)
     }
 }
 

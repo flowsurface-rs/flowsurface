@@ -353,7 +353,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
             };
 
             let snapped_chart_y =
-                super::chart_y_for_y_bin_center(base_rel_y_bin, steps_per_y_bin, cell_height);
+                view::bin_center(base_rel_y_bin, cell_height * steps_per_y_bin as f32);
 
             let snap_px_x = self
                 .scene
