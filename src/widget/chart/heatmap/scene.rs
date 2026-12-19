@@ -150,17 +150,10 @@ impl Scene {
         is_full
     }
 
-    pub fn zoom_at(
-        &mut self,
-        axis: ZoomAxis,
-        factor: f32,
-        anchor: iced::Point,
-        size: iced::Size,
-    ) -> bool {
-        if !factor.is_finite()
-            || factor <= 0.
-            || !anchor.x.is_finite()
-            || !anchor.y.is_finite()
+    pub fn zoom_at(&mut self, axis: ZoomAxis, target: f32, anchor: f32, size: iced::Size) -> bool {
+        if !target.is_finite()
+            || target <= 0.
+            || !anchor.is_finite()
             || !size.width.is_finite()
             || !size.height.is_finite()
             || size.width <= 1.
@@ -168,18 +161,16 @@ impl Scene {
         {
             return false;
         }
-
-        let old = self.cell;
-        self.cell.zoom(axis, factor);
-        let ratio_x = self.cell.width_px() / old.width_px();
-        let ratio_y = self.cell.height_px() / old.height_px();
-        if ratio_x == 1.0 && ratio_y == 1.0 {
+        let ratio = self.cell.resize(axis, target);
+        if ratio == 1.0 {
             return false;
         }
 
-        let [x, y] = self.camera.screen_to_chart(anchor.x, anchor.y, size);
-        self.camera.offset_px[0] += x * (ratio_x - 1.0);
-        self.camera.offset_px[1] += y * (ratio_y - 1.0);
+        let (index, coordinate) = match axis {
+            ZoomAxis::Horizontal => (0, self.camera.screen_to_chart_x(anchor, size.width)),
+            ZoomAxis::Vertical => (1, self.camera.screen_to_chart_y(anchor, size.height)),
+        };
+        self.camera.offset_px[index] += coordinate * (ratio - 1.0);
         true
     }
 

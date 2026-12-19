@@ -1,4 +1,6 @@
-use super::CrosshairLink;
+use super::{CrosshairLink, navigation};
+use iced::keyboard;
+use scene::ZoomAxis::{self, Horizontal, Vertical};
 mod instance;
 mod layout;
 pub mod scene;
@@ -47,20 +49,12 @@ pub enum Message {
         cursor_pos: Option<iced::Point>,
     },
     PanDeltaPx(iced::Vector),
-    ZoomAt {
-        factor: f32,
-        cursor: iced::Point,
+    Zoom {
+        axis: ZoomAxis,
+        target: f32,
+        anchor: f32,
     },
-    ScrolledAxisY {
-        factor: f32,
-        cursor_y: f32,
-    },
-    AxisYDoubleClicked,
-    AxisXDoubleClicked,
-    ScrolledAxisX {
-        factor: f32,
-        cursor_x: f32,
-    },
+    ResetAxis(ZoomAxis),
     CursorMoved(Option<iced::Point>),
     PauseBtnClicked,
 }
@@ -157,6 +151,7 @@ struct CrosshairGeometry {
 
 #[derive(Default)]
 struct State {
+    modifiers: keyboard::Modifiers,
     last_crosshair: Option<CrosshairGeometry>,
     x_click: Option<Click>,
     y_click: Option<Click>,
@@ -169,31 +164,29 @@ struct State {
 impl State {
     fn axis_pointer(&self, over_x: bool, over_y: bool) -> Option<mouse::Interaction> {
         use mouse::Interaction;
-        match self.gesture {
-            Some(Gesture::ZoomX { .. }) => Some(if over_x {
-                Interaction::Grabbing
-            } else {
-                Interaction::default()
-            }),
-            _ if over_x => Some(Interaction::ResizingHorizontally),
-            Some(Gesture::ZoomY(_)) => Some(if over_y {
-                Interaction::Grabbing
-            } else {
-                Interaction::default()
-            }),
-            _ if over_y => Some(Interaction::ResizingVertically),
+        let dragging = match self.gesture {
+            Some(Gesture::Zoom { axis, .. }) => Some(axis),
             _ => None,
+        };
+        match dragging {
+            Some(Horizontal) if over_x => Some(Interaction::Grabbing),
+            _ if over_x => Some(Interaction::ResizingHorizontally),
+            Some(Vertical) if over_y => Some(Interaction::Grabbing),
+            Some(_) => Some(Interaction::default()),
+            None if over_y => Some(Interaction::ResizingVertically),
+            None => None,
         }
     }
 }
 
 enum Gesture {
     Pan(Point),
-    ZoomX {
-        last: f32,
+    Zoom {
+        axis: ZoomAxis,
+        origin: f32,
         anchor: f32,
+        initial: f32,
     },
-    ZoomY(f32),
     Splitter(usize),
     TimePan(iced::Point),
     IndicatorY {
@@ -210,12 +203,8 @@ fn double_click(previous: &mut Option<Click>, position: Point) -> bool {
     click.kind() == click::Kind::Double
 }
 
-fn wheel_notches(delta: mouse::ScrollDelta, pixels: f32) -> f32 {
-    match delta {
-        mouse::ScrollDelta::Lines { y, .. } => y,
-        mouse::ScrollDelta::Pixels { y, .. } => y / pixels,
-    }
-    .clamp(-6.0, 6.0)
+fn zoom_target(initial: f32, delta: f32) -> f32 {
+    initial * (delta / data::chart::axis::ZOOM_SENSITIVITY).exp()
 }
 
 impl HeatmapShaderWidget<'_> {
@@ -237,25 +226,22 @@ impl HeatmapShaderWidget<'_> {
                     shell.publish(Message::PanDeltaPx(delta));
                 }
             }
-            Gesture::ZoomX { last, anchor } => {
-                let delta = position.x - *last;
-                *last = position.x;
-                let factor = (-delta * 1.5 / stack_bounds.width.max(200.0))
-                    .exp()
-                    .clamp(0.01, 100.0);
-                shell.publish(Message::ScrolledAxisX {
-                    factor,
-                    cursor_x: *anchor,
+            Gesture::Zoom {
+                axis,
+                origin,
+                anchor,
+                initial,
+            } => {
+                let delta = match axis {
+                    Horizontal => navigation::drag_x(*origin - position.x),
+                    Vertical => navigation::drag_y(*origin - position.y),
+                };
+                shell.publish(Message::Zoom {
+                    axis: *axis,
+                    anchor: *anchor,
+                    target: zoom_target(*initial, delta),
                 });
-            }
-            Gesture::ZoomY(last) => {
-                let delta = position.y - *last;
-                *last = position.y;
-                let factor = (-delta * 0.004).exp().clamp(0.01, 100.0);
-                shell.publish(Message::ScrolledAxisY {
-                    factor,
-                    cursor_y: geometry.y_axis.height * 0.5,
-                });
+                shell.capture_event();
             }
             Gesture::TimePan(last) => {
                 shell.publish(Message::PanDeltaPx(Vector::new(position.x - last.x, 0.0)));
@@ -292,7 +278,7 @@ impl HeatmapShaderWidget<'_> {
                 initial_range,
                 bounds,
             } => {
-                let delta = (origin.y - position.y).round() * 0.1;
+                let delta = navigation::drag_y(origin.y - position.y);
 
                 if let Some(range) = self.indicator_panels[*kind].zoom_range(
                     *initial_range,
@@ -357,22 +343,28 @@ impl HeatmapShaderWidget<'_> {
             return;
         }
         if let Some(p) = cursor.position_over(geometry.x_axis) {
+            shell.capture_event();
             if double_click(&mut state.x_click, p) {
-                shell.publish(Message::AxisXDoubleClicked);
+                shell.publish(Message::ResetAxis(Horizontal));
             } else {
-                let width = geometry.stack_bounds().width;
-                let anchor = if self.x_axis.is_x0_visible == Some(true) {
-                    self.scene.camera.chart_to_screen_x(0.0, width)
-                } else {
-                    width
-                };
-                state.gesture = Some(Gesture::ZoomX { last: p.x, anchor });
+                state.gesture = Some(Gesture::Zoom {
+                    axis: Horizontal,
+                    origin: p.x,
+                    anchor: (p.x - geometry.plot.x).clamp(0., geometry.plot.width),
+                    initial: self.scene.cell.width_px(),
+                });
             }
         } else if let Some(p) = cursor.position_over(geometry.y_axis) {
+            shell.capture_event();
             if double_click(&mut state.y_click, p) {
-                shell.publish(Message::AxisYDoubleClicked);
+                shell.publish(Message::ResetAxis(Vertical));
             } else {
-                state.gesture = Some(Gesture::ZoomY(p.y));
+                state.gesture = Some(Gesture::Zoom {
+                    axis: Vertical,
+                    origin: p.y,
+                    anchor: geometry.y_axis.height * 0.5,
+                    initial: self.scene.cell.height_px(),
+                });
             }
         } else if let Some(p) = cursor.position_over(geometry.plot) {
             if ui::paused_control_hovered(self.overlay.is_paused, Some(geometry.plot), cursor) {
@@ -385,32 +377,39 @@ impl HeatmapShaderWidget<'_> {
 
     fn wheel(
         &self,
+        state: &State,
         delta: mouse::ScrollDelta,
         geometry: &HeatmapLayout,
         cursor: mouse::Cursor,
         shell: &mut Shell<'_, Message>,
     ) {
-        if let Some(region) = geometry.indicator_axis_at(cursor)
-            && let Some(position) = cursor.position()
-        {
+        if matches!(
+            state.gesture,
+            Some(Gesture::Zoom { .. } | Gesture::IndicatorY { .. })
+        ) {
+            shell.capture_event();
+            return;
+        }
+        let Some(zoom) = navigation::wheel_deltas(delta) else {
+            return;
+        };
+        let Some(position) = cursor.position() else {
+            return;
+        };
+        if let Some(region) = geometry.indicator_axis_at(cursor) {
             let kind = region.kind;
             let bounds = region.bounds;
-            let delta = wheel_notches(delta, 40.0);
+            let scale = kind.value_scale(self.indicators.config(), self.ticker_info);
             let panel = &self.indicator_panels[kind];
 
-            if delta.abs() > f32::EPSILON
-                && let Some(initial) = panel.range(
-                    kind.value_scale(self.indicators.config(), self.ticker_info),
-                    bounds.height,
-                    self.pixel_ratio,
-                )
+            if let Some(initial) = panel.range(scale, bounds.height, self.pixel_ratio)
                 && let Some(range) = panel.zoom_range(
                     initial,
                     f64::from(1.0 - (position.y - bounds.y) / bounds.height.max(1.0)),
-                    delta,
+                    zoom.y,
                     bounds.height,
                     self.pixel_ratio,
-                    kind.value_scale(self.indicators.config(), self.ticker_info),
+                    scale,
                 )
             {
                 shell.publish(Message::IndicatorYRangeChanged {
@@ -422,31 +421,34 @@ impl HeatmapShaderWidget<'_> {
             shell.capture_event();
             return;
         }
-        if geometry.indicator_plot_at(cursor).is_some()
-            && let Some(position) = cursor.position()
-        {
-            shell.publish(Message::ScrolledAxisX {
-                factor: ui::wheel_zoom_factor(delta),
-                cursor_x: position.x - geometry.plot.x,
-            });
-            shell.capture_event();
-        } else if let Some(p) = cursor.position_in(geometry.x_axis) {
-            shell.publish(Message::ScrolledAxisX {
-                factor: ui::wheel_zoom_factor(delta),
-                cursor_x: p.x,
-            });
-        } else if let Some(p) = cursor.position_in(geometry.y_axis) {
-            shell.publish(Message::ScrolledAxisY {
-                factor: ui::wheel_zoom_factor(delta),
-                cursor_y: p.y,
-            });
-        } else if let Some(p) = cursor.position_in(geometry.plot) {
-            let notches = wheel_notches(delta, 120.0);
-            shell.publish(Message::ZoomAt {
-                factor: 1.08_f32.powf(notches).clamp(0.01, 100.0),
-                cursor: p,
-            });
-        }
+
+        let cell = self.scene.cell;
+        let width = geometry.plot.width;
+        let (axis, anchor, target) = if let Some(p) = cursor.position_in(geometry.y_axis) {
+            (Vertical, p.y, zoom_target(cell.height_px(), zoom.y))
+        } else {
+            let anchor = if let Some(p) = cursor.position_in(geometry.x_axis) {
+                p.x.clamp(0., width)
+            } else if geometry.indicator_plot_at(cursor).is_some() || cursor.is_over(geometry.plot)
+            {
+                let latest = self.scene.camera.chart_to_screen_x(0., width);
+                navigation::plot_anchor(
+                    state.modifiers,
+                    position.x - geometry.plot.x,
+                    latest,
+                    width,
+                )
+            } else {
+                return;
+            };
+            (Horizontal, anchor, zoom_target(cell.width_px(), zoom.x))
+        };
+        shell.publish(Message::Zoom {
+            axis,
+            anchor,
+            target,
+        });
+        shell.capture_event();
     }
 }
 
@@ -545,13 +547,19 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         }
 
         match event {
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if matches!(
-                    state.gesture.take(),
-                    Some(Gesture::TimePan(_) | Gesture::Splitter(_) | Gesture::IndicatorY { .. })
-                ) {
-                    shell.capture_event();
-                }
+            Event::Keyboard(
+                keyboard::Event::KeyPressed { modifiers, .. }
+                | keyboard::Event::KeyReleased { modifiers, .. }
+                | keyboard::Event::ModifiersChanged(modifiers),
+            ) => state.modifiers = *modifiers,
+            Event::Window(iced::window::Event::Unfocused) => {
+                state.modifiers = keyboard::Modifiers::empty();
+                state.gesture = None;
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if !matches!(state.gesture.take(), None | Some(Gesture::Pan(_))) =>
+            {
+                shell.capture_event();
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 if let Some(gesture) = &mut state.gesture {
@@ -562,7 +570,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 self.press(state, &geometry, cursor, shell);
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                self.wheel(*delta, &geometry, cursor, shell)
+                self.wheel(state, *delta, &geometry, cursor, shell)
             }
             _ => {}
         }

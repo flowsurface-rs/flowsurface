@@ -5,7 +5,6 @@ const MAX_CELL_PX: f32 = 20.0;
 pub enum ZoomAxis {
     Horizontal,
     Vertical,
-    Both,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -32,24 +31,21 @@ impl Cell {
         self.height_px
     }
 
-    pub fn set_default_width(&mut self) {
-        self.width_px = Self::default().width_px;
+    pub fn reset(&mut self, axis: ZoomAxis) {
+        let default = Self::default();
+        match axis {
+            ZoomAxis::Horizontal => self.width_px = default.width_px,
+            ZoomAxis::Vertical => self.height_px = default.height_px,
+        }
     }
 
-    pub fn zoom(&mut self, axis: ZoomAxis, factor: f32) {
-        let factor = if axis == ZoomAxis::Both {
-            factor.clamp(
-                MIN_CELL_PX / self.width_px.min(self.height_px),
-                MAX_CELL_PX / self.width_px.max(self.height_px),
-            )
-        } else {
-            factor
+    pub(super) fn resize(&mut self, axis: ZoomAxis, target: f32) -> f32 {
+        let dimension = match axis {
+            ZoomAxis::Horizontal => &mut self.width_px,
+            ZoomAxis::Vertical => &mut self.height_px,
         };
-        if axis != ZoomAxis::Vertical {
-            self.width_px = (self.width_px * factor).clamp(MIN_CELL_PX, MAX_CELL_PX);
-        }
-        if axis != ZoomAxis::Horizontal {
-            self.height_px = (self.height_px * factor).clamp(MIN_CELL_PX, MAX_CELL_PX);
-        }
+        let old = *dimension;
+        *dimension = target.clamp(MIN_CELL_PX, MAX_CELL_PX);
+        *dimension / old
     }
 }

@@ -1,14 +1,17 @@
-use crate::widget::chart::heatmap::scene::ZoomAxis;
 mod rebuild;
 mod resume;
 use crate::widget::chart::heatmap::{
     self as heatmap_widget, DEFAULT_Y_AXIS_GUTTER, HeatmapShaderWidget, InstanceBuilder,
     scene::{
         Scene,
+        ZoomAxis::{Horizontal, Vertical},
         depth_grid::{GridRing, HeatmapPalette},
     },
     ui::{
-        CanvasCaches, CanvasInvalidation, axisx::AxisXLabelCanvas, axisy::AxisYLabelCanvas,
+        CanvasCaches, CanvasInvalidation,
+        Motion::{self, Axis, Both},
+        axisx::AxisXLabelCanvas,
+        axisy::AxisYLabelCanvas,
         overlay::OverlayCanvas,
     },
     view::{self, ViewInputs, ViewWindow},
@@ -180,19 +183,9 @@ impl HeatmapShader {
         }
     }
 
-    fn zoom_at(&mut self, axis: ZoomAxis, factor: f32, anchor: iced::Point) {
-        let Some(size) = self.viewport_size_px() else {
-            return;
-        };
-        if !self.scene.zoom_at(axis, factor, anchor, size) {
-            return;
-        }
-        self.finish_navigation(axis);
-    }
-
-    fn finish_navigation(&mut self, axis: ZoomAxis) {
-        self.canvas_invalidation.mark_motion(axis);
-        let resumed = axis != ZoomAxis::Vertical && self.try_resume_if_x0_visible();
+    fn finish_navigation(&mut self, motion: Motion) {
+        self.canvas_invalidation.mark_motion(motion);
+        let resumed = motion != Axis(Vertical) && self.try_resume_if_x0_visible();
         self.try_rebuild_instances();
         if !resumed {
             self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
@@ -218,32 +211,38 @@ impl HeatmapShader {
             Message::PanDeltaPx(delta_px) => {
                 self.scene.camera.offset_px[0] -= delta_px.x;
                 self.scene.camera.offset_px[1] -= delta_px.y;
-                self.finish_navigation(ZoomAxis::Both);
+                let motion = match (delta_px.x != 0., delta_px.y != 0.) {
+                    (true, true) => Both,
+                    (true, false) => Axis(Horizontal),
+                    (false, true) => Axis(Vertical),
+                    (false, false) => return,
+                };
+                self.finish_navigation(motion);
             }
-            Message::ZoomAt { factor, cursor } => self.zoom_at(ZoomAxis::Both, factor, cursor),
-            Message::ScrolledAxisY { factor, cursor_y } => {
-                self.zoom_at(ZoomAxis::Vertical, factor, iced::Point::new(0.0, cursor_y))
-            }
-            Message::ScrolledAxisX { factor, cursor_x } => self.zoom_at(
-                ZoomAxis::Horizontal,
-                factor,
-                iced::Point::new(cursor_x, 0.0),
-            ),
-            Message::AxisYDoubleClicked => {
-                self.scene.camera.offset_px[1] = 0.0;
-                self.finish_navigation(ZoomAxis::Vertical);
-            }
-            Message::AxisXDoubleClicked => {
-                if self.viewport.is_some() {
-                    self.scene.camera.reset_to_live_edge(false);
-                    self.scene.cell.set_default_width();
-                    self.finish_navigation(ZoomAxis::Horizontal);
+            Message::Zoom {
+                axis,
+                target,
+                anchor,
+            } => {
+                if let Some(size) = self.viewport_size_px()
+                    && self.scene.zoom_at(axis, target, anchor, size)
+                {
+                    self.finish_navigation(Axis(axis));
                 }
+            }
+            Message::ResetAxis(axis) => {
+                match axis {
+                    Horizontal if self.viewport.is_none() => return,
+                    Horizontal => self.scene.camera.reset_to_live_edge(false),
+                    Vertical => self.scene.camera.offset_px[1] = 0.0,
+                }
+                self.scene.cell.reset(axis);
+                self.finish_navigation(Axis(axis));
             }
             Message::PauseBtnClicked => {
                 if self.viewport.is_some() {
                     self.scene.camera.reset_to_live_edge(true);
-                    self.finish_navigation(ZoomAxis::Both);
+                    self.finish_navigation(Both);
                 }
             }
             Message::CursorMoved(pos) => {
@@ -284,9 +283,6 @@ impl HeatmapShader {
             timezone,
             plot_bounds: self.viewport,
             is_paused,
-            is_x0_visible: self
-                .viewport
-                .map(|vp| self.scene.profile_start_visible_x0(vp.size())),
         };
         let y_axis = self.y_axis();
 

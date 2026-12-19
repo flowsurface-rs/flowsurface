@@ -1,4 +1,4 @@
-use super::{DragAction, HorizontalWheelZoomMode, LayerEffects, PointerMotion, UserInteraction};
+use super::{DragAction, LayerEffects, PointerMotion, UserInteraction};
 use crate::widget::chart::kline::{
     KlineWidgetEvent, PANEL_SPLITTER_HEIGHT, PanelInteraction, chrome,
     composition::PanelScaleMode,
@@ -6,14 +6,11 @@ use crate::widget::chart::kline::{
     painting::RenderRequest,
     scene::{CursorTarget, Scene, viewport::PanelViewportView},
 };
+use crate::widget::chart::navigation;
 use data::chart::kline::HorizontalWorld;
 use data::chart::kline::viewport::PanelYValueRange;
 use iced::{Point, Vector, keyboard, mouse};
 use iced_core::mouse::click;
-
-const PIXELS_PER_SCROLL_LINE: f32 = 40.0;
-const HORIZONTAL_DRAG_SCALE_DELTA_PER_PX: f32 = 0.3 / 9.0;
-const Y_AXIS_DRAG_SCALE_DELTA_PER_PX: f32 = 0.1;
 
 pub struct NavigationView<'a> {
     pub viewports: PanelViewportView<'a>,
@@ -29,13 +26,9 @@ impl NavigationView<'_> {
         modifiers: keyboard::Modifiers,
         scene: Option<&Scene>,
     ) -> LayerEffects<KlineWidgetEvent> {
-        let scroll_y = match delta {
-            mouse::ScrollDelta::Lines { y, .. } => y,
-            mouse::ScrollDelta::Pixels { y, .. } => y / PIXELS_PER_SCROLL_LINE,
-        };
-        if !scroll_y.is_finite() || scroll_y.abs() <= f32::EPSILON {
+        let Some(zoom) = navigation::wheel_deltas(delta) else {
             return LayerEffects::default();
-        }
+        };
         let Some(scene) = scene else {
             return LayerEffects::default();
         };
@@ -53,26 +46,21 @@ impl NavigationView<'_> {
                 {
                     return LayerEffects::default();
                 }
-                let zoom_mode = if matches!(
-                    zone,
-                    LayoutHitZone::PanelXAxis(_) | LayoutHitZone::BottomXAxis
-                ) {
-                    HorizontalWheelZoomMode::Cursor
-                } else {
-                    HorizontalWheelZoomMode::from_modifiers(modifiers)
-                };
-                let delta = scroll_y / 2.0;
-                if delta.abs() <= f32::EPSILON {
+                if zoom.x.abs() <= f32::EPSILON {
                     return LayerEffects::default();
                 }
                 let right_edge = scene.x_axis_plot_width().max(1.0);
-                let anchor_x =
-                    self.horizontal_zoom_anchor(scene, position.x, right_edge, zoom_mode);
+                let cursor_x = position.x - scene.layout.regions.plot.x;
+                let anchor_x = if matches!(zone, LayoutHitZone::PanelPlot(_)) {
+                    navigation::plot_anchor(modifiers, cursor_x, scene.map_x_plot(0), right_edge)
+                } else {
+                    cursor_x.clamp(0.0, right_edge)
+                };
                 let world = self.horizontal_world.zoom_around_screen(
                     scene.effective_right_x_unit(),
                     anchor_x,
                     right_edge,
-                    delta,
+                    zoom.x,
                 );
                 self.horizontal_zoom_effects(world)
             }
@@ -80,13 +68,7 @@ impl NavigationView<'_> {
                 let Some(viewport) = self.viewports.panel_y_zoom_range(scene, panel_index) else {
                     return LayerEffects::default();
                 };
-                self.y_zoom(
-                    scene,
-                    panel_index,
-                    position.y,
-                    viewport,
-                    scroll_y.clamp(-6.0, 6.0),
-                )
+                self.y_zoom(scene, panel_index, position.y, viewport, zoom.y)
             }
             _ => LayerEffects::default(),
         }
@@ -175,8 +157,7 @@ impl NavigationView<'_> {
                 initial_world,
                 initial_right_unit,
             } => {
-                let total_delta = (motion.origin.x - motion.current.x).round()
-                    * HORIZONTAL_DRAG_SCALE_DELTA_PER_PX;
+                let total_delta = navigation::drag_x(motion.origin.x - motion.current.x);
                 if total_delta.abs() > f32::EPSILON
                     && let Some(scene) = scene
                 {
@@ -211,8 +192,7 @@ impl NavigationView<'_> {
                 anchor_y,
                 initial_viewport,
             } => {
-                let scale_delta =
-                    (motion.origin.y - motion.current.y).round() * Y_AXIS_DRAG_SCALE_DELTA_PER_PX;
+                let scale_delta = navigation::drag_y(motion.origin.y - motion.current.y);
                 if let Some(scene) = scene {
                     self.y_zoom(scene, panel_index, anchor_y, initial_viewport, scale_delta)
                 } else {
@@ -293,24 +273,5 @@ impl NavigationView<'_> {
         let mut effects = LayerEffects::captured(RenderRequest::All);
         effects.publish(KlineWidgetEvent::HorizontalWorldChanged(world));
         effects
-    }
-
-    fn horizontal_zoom_anchor(
-        &self,
-        scene: &Scene,
-        cursor_x: f32,
-        plot_width: f32,
-        zoom_mode: HorizontalWheelZoomMode,
-    ) -> f32 {
-        let cursor_x = (cursor_x - scene.layout.regions.plot.x).clamp(0.0, plot_width);
-        if matches!(zoom_mode, HorizontalWheelZoomMode::Cursor) {
-            return cursor_x;
-        }
-        let latest_x = scene.map_x_plot(0);
-        if latest_x.is_finite() && (0.0..=plot_width).contains(&latest_x) {
-            latest_x
-        } else {
-            plot_width
-        }
     }
 }

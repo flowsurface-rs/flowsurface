@@ -1,4 +1,4 @@
-use super::CrosshairGeometry;
+use super::{CrosshairGeometry, scene::ZoomAxis};
 
 pub mod axisx;
 pub mod axisy;
@@ -15,6 +15,12 @@ const PAUSED_CTRL_ICON_GAP_PX: f32 = 6.0;
 const PAUSED_CTRL_BG_PAD_X: f32 = 6.0;
 const PAUSED_CTRL_BG_PAD_Y: f32 = 3.0;
 const PAUSED_CTRL_LABEL_WIDTH_FACTOR: f32 = 0.62;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Motion {
+    Axis(ZoomAxis),
+    Both,
+}
 
 #[derive(Default)]
 pub struct CanvasCaches {
@@ -73,10 +79,9 @@ impl CanvasInvalidation {
         self.y_axis = true;
     }
 
-    pub fn mark_motion(&mut self, axis: super::scene::ZoomAxis) {
-        use super::scene::ZoomAxis;
-        self.x_axis |= axis != ZoomAxis::Vertical;
-        self.y_axis |= axis != ZoomAxis::Horizontal;
+    pub fn mark_motion(&mut self, motion: Motion) {
+        self.x_axis |= motion != Motion::Axis(ZoomAxis::Vertical);
+        self.y_axis |= motion != Motion::Axis(ZoomAxis::Horizontal);
         self.mark_overlay_tooltip();
         self.mark_overlay_scale_labels();
     }
@@ -116,15 +121,6 @@ impl CanvasInvalidation {
 
 fn step_floor_from_chart_y(chart_y: f32, row_h: f32) -> i64 {
     ((-(chart_y)) / row_h).floor() as i64
-}
-
-pub(super) fn wheel_zoom_factor(delta: iced_core::mouse::ScrollDelta) -> f32 {
-    let amount = match delta {
-        iced_core::mouse::ScrollDelta::Lines { y, .. } => y * 0.02,
-        iced_core::mouse::ScrollDelta::Pixels { y, .. } => y * 0.002,
-    };
-
-    (1.0 + amount).clamp(0.01, 100.0)
 }
 
 pub(super) fn paused_control_hovered(

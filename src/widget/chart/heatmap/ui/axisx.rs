@@ -19,7 +19,6 @@ pub struct AxisXLabelCanvas<'a> {
     pub timezone: data::UserTimezone,
     pub plot_bounds: Option<Rectangle>,
     pub is_paused: bool,
-    pub is_x0_visible: Option<bool>,
 }
 
 impl<'a> canvas::Program<Message> for AxisXLabelCanvas<'a> {

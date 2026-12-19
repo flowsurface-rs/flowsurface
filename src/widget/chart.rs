@@ -1,5 +1,6 @@
 pub mod heatmap;
 pub mod kline;
+mod navigation;
 
 use iced::{Color, Rectangle, theme::palette::Extended};
 

@@ -199,22 +199,6 @@ pub enum SceneActivity {
     Drag,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HorizontalWheelZoomMode {
-    LiveEdge,
-    Cursor,
-}
-
-impl HorizontalWheelZoomMode {
-    pub(super) fn from_modifiers(modifiers: keyboard::Modifiers) -> Self {
-        if modifiers.intersects(keyboard::Modifiers::COMMAND) {
-            Self::Cursor
-        } else {
-            Self::LiveEdge
-        }
-    }
-}
-
 pub(super) struct LayerEffects<E> {
     pub(super) events: Vec<E>,
     pub(super) render_request: RenderRequest,
