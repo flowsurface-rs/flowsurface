@@ -279,7 +279,6 @@ impl<'a> SettingsContext<'a> {
 pub(super) enum InspectorEffect {
     None,
     Command(ChartCommand),
-    StudyConfigurator(KlineStudy),
     OpenUrl(String),
 }
 
@@ -350,7 +349,7 @@ pub enum Message {
     ResetStudyInputs(KlineStudyId),
     ResetStudyStyle(KlineStudyId),
     StudyTabSelected(inspector::InspectorTab),
-    Study(KlineStudy),
+    Study(study::StudyUpdate),
     Indicator {
         instance_id: data::chart::kline::IndicatorInstanceId,
         message: IndicatorIdSettingsMessage,
@@ -2147,7 +2146,15 @@ impl InspectorState {
                     super::StudyCommand::ResetStyle(id),
                 ));
             }
-            Message::Study(message) => return InspectorEffect::StudyConfigurator(message),
+            Message::Study(message) => {
+                let command = match message {
+                    study::StudyUpdate::Configure(study) => super::StudyCommand::Configure(study),
+                    study::StudyUpdate::SetVolumeProfileSchedule { id, schedule } => {
+                        super::StudyCommand::SetVolumeProfileSchedule { id, schedule }
+                    }
+                };
+                return InspectorEffect::Command(ChartCommand::Study(command));
+            }
             Message::SeriesEditor(_) => return InspectorEffect::None,
         }
 

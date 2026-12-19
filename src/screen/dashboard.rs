@@ -1245,8 +1245,20 @@ impl Dashboard {
                 (Task::none(), None)
             }
             Some(pane::Effect::RefreshStreams) => (self.refresh_streams(main_window), None),
-            Some(pane::Effect::RequestFetch(demands)) => {
-                (self.refresh_chart_data(main_window, demands), None)
+            Some(pane::Effect::RequestFetch(demands, action)) => {
+                let task = self.refresh_chart_data(main_window, demands);
+                if let Some(action) = action {
+                    let (extra, event) = self.dispatch_pane_effect(
+                        Some(*action),
+                        main_window,
+                        window,
+                        pane,
+                        ticker_store,
+                    );
+                    (Task::batch([task, extra]), event)
+                } else {
+                    (task, None)
+                }
             }
             Some(pane::Effect::SwitchTickersInGroup(ticker_info)) => (
                 self.switch_tickers_in_group(ticker_store, main_window, ticker_info),

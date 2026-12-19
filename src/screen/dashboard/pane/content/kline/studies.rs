@@ -8,12 +8,18 @@ use data::chart::Basis;
 use data::chart::kline::{
     FetchRange, KlineData, SettingsSnapshot, TpoBoundaryEdits, TpoProfileStatus,
 };
-use data::chart::kline::{KlineStudy, KlineStudyId, SourceConstraint, StudyDataSource};
+use data::chart::kline::{
+    KlineStudy, KlineStudyId, SourceConstraint, StudyDataSource, VolumeProfileSchedule,
+};
 use exchange::adapter::StreamKind;
 use exchange::{TickerInfo, Timeframe, UnixMs};
 
 pub enum StudyCommand {
     Configure(KlineStudy),
+    SetVolumeProfileSchedule {
+        id: KlineStudyId,
+        schedule: VolumeProfileSchedule,
+    },
     ResetInputs(KlineStudyId),
     ResetStyle(KlineStudyId),
     Toggle(KlineStudy),
@@ -525,7 +531,6 @@ impl StudyState {
                 };
                 // Style edits carry the displayed interval, which may be a basis-specific fallback.
                 if let KlineStudy::VolumeProfile { schedule, .. } = &mut study
-                    && current.volume_profile_schedule() == Some(*schedule)
                     && let Some(saved) = settings
                         .get(current.id())
                         .and_then(|s| s.volume_profile_schedule())
@@ -533,6 +538,29 @@ impl StudyState {
                     *schedule = saved;
                 }
                 settings.remember(study);
+            }
+            StudyCommand::SetVolumeProfileSchedule { id, schedule } => {
+                if self.study(id).is_none() {
+                    return StudyChange::Unchanged;
+                }
+                if let Some(KlineStudy::VolumeProfile {
+                    source,
+                    colors,
+                    width_percent,
+                    opacity_percent,
+                    visible,
+                    ..
+                }) = settings.get(id)
+                {
+                    settings.remember(KlineStudy::VolumeProfile {
+                        source,
+                        schedule,
+                        colors,
+                        width_percent,
+                        opacity_percent,
+                        visible,
+                    });
+                }
             }
             StudyCommand::ResetInputs(id) => {
                 if self.study(id).is_none() {

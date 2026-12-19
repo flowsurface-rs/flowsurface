@@ -6,7 +6,7 @@ use crate::{
     },
 };
 use data::chart::kline::{
-    KlineStudy, MAX_TPO_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_OPACITY_PERCENT,
+    KlineStudy, KlineStudyId, MAX_TPO_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_OPACITY_PERCENT,
     MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_TPO_VALUE_AREA_PERCENT,
     MIN_VOLUME_PROFILE_OPACITY_PERCENT, MIN_VOLUME_PROFILE_WIDTH_PERCENT, StudyDataSource,
     TpoAnchor, TpoColorConfig, VolumeProfileColorConfig, VolumeProfileSchedule,
@@ -20,12 +20,21 @@ use iced::{
     widget::{checkbox, column, container, pick_list, radio, text},
 };
 
+#[derive(Debug, Clone, Copy)]
+pub enum StudyUpdate {
+    Configure(KlineStudy),
+    SetVolumeProfileSchedule {
+        id: KlineStudyId,
+        schedule: VolumeProfileSchedule,
+    },
+}
+
 pub fn view(
     study: KlineStudy,
     basis: data::chart::Basis,
     theme_accents: ThemeAccents,
     tab: inspector::InspectorTab,
-) -> Option<Element<'static, KlineStudy>> {
+) -> Option<Element<'static, StudyUpdate>> {
     if tab == inspector::InspectorTab::Source
         || (tab == inspector::InspectorTab::Inputs
             && matches!(
@@ -39,7 +48,48 @@ pub fn view(
         return None;
     }
 
-    Some(kline_study_config_view(&study, basis, theme_accents, tab))
+    if let KlineStudy::VolumeProfile { schedule, .. } = study
+        && tab == inspector::InspectorTab::Inputs
+    {
+        return Some(volume_profile_inputs_view(study.id(), schedule, basis));
+    }
+
+    Some(kline_study_config_view(&study, basis, theme_accents, tab).map(StudyUpdate::Configure))
+}
+
+fn volume_profile_inputs_view<'a>(
+    id: KlineStudyId,
+    schedule: VolumeProfileSchedule,
+    basis: data::chart::Basis,
+) -> Element<'a, StudyUpdate> {
+    if matches!(schedule, VolumeProfileSchedule::Recurring { .. }) && !basis.is_time() {
+        return iced::widget::center(text("Recurring volume profiles require a time-based chart"))
+            .into();
+    }
+
+    let VolumeProfileSchedule::Recurring { interval } = schedule else {
+        return column![].into();
+    };
+    let intervals = VolumeProfileSchedule::recurring_intervals_for(basis);
+    let interval_control: Element<'_, StudyUpdate> = if intervals.is_empty() {
+        text("No recurring interval is at least 4x the chart timeframe").into()
+    } else {
+        let selected_interval = intervals.contains(&interval).then_some(interval);
+        pick_list(intervals, selected_interval, move |new_interval| {
+            StudyUpdate::SetVolumeProfileSchedule {
+                id,
+                schedule: VolumeProfileSchedule::Recurring {
+                    interval: new_interval,
+                },
+            }
+        })
+        .width(Length::Fill)
+        .into()
+    };
+
+    column![study_setting("Interval", interval_control)]
+        .spacing(inspector::MODAL_SECTION_SPACING)
+        .into()
 }
 
 fn study_setting<'a, M>(

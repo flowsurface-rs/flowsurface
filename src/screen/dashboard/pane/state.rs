@@ -60,7 +60,7 @@ pub enum Effect {
     SelectChartBasis(Basis),
     CrosshairMoved(Option<LinkedCrosshair>),
     RefreshStreams,
-    RequestFetch(Vec<FetchDemand>),
+    RequestFetch(Vec<FetchDemand>, Option<Box<Effect>>),
     SwitchTickersInGroup(TickerInfo),
     FocusWidget(iced::widget::Id),
     OpenUrl(String),
@@ -230,12 +230,9 @@ impl State {
         else {
             return Vec::new();
         };
-        let action = chart.apply_command(ChartCommand::SetBasis(basis), store);
+        let update = chart.apply_command(ChartCommand::SetBasis(basis), store);
         self.sync_kline_streams();
-        match action {
-            Some(super::ChartAction::RequestFetch(fetch)) => fetch,
-            _ => Vec::new(),
-        }
+        update.demands
     }
 
     fn sync_kline_streams(&mut self) -> bool {
@@ -883,13 +880,13 @@ impl State {
                 {
                     return None;
                 }
-                let action = match &mut self.content {
+                let update = match &mut self.content {
                     Content::Kline { chart: Some(c), .. } => {
                         c.update(message, chart_settings, ticker_store)
                     }
-                    _ => None,
+                    _ => return None,
                 };
-                return self.finish_kline_action(action, ticker_store);
+                return self.finish_kline_action(update);
             }
             Event::Settings(message) => return self.update_settings(message),
             Event::LadderInteraction(message) => {
@@ -1017,13 +1014,11 @@ impl State {
                                     return None;
                                 }
 
-                                let _ = c.apply_command(
+                                let update = c.apply_command(
                                     ChartCommand::AddTicker { ticker_info: ti },
                                     ticker_store,
                                 );
-                                if self.sync_kline_streams() {
-                                    return Some(Effect::RefreshStreams);
-                                }
+                                return self.finish_kline_action(update);
                             }
                         }
                         RowSelection::Remove(ti) => {
@@ -1031,13 +1026,11 @@ impl State {
                                 return self.change_timesales_ticker(sel);
                             }
                             if let Content::Kline { chart: Some(c), .. } = &mut self.content {
-                                let _ = c.apply_command(
+                                let update = c.apply_command(
                                     ChartCommand::RemoveTicker { ticker_info: ti },
                                     ticker_store,
                                 );
-                                if self.sync_kline_streams() {
-                                    return Some(Effect::RefreshStreams);
-                                }
+                                return self.finish_kline_action(update);
                             }
                         }
                         RowSelection::Switch(ti) => {
@@ -1513,9 +1506,9 @@ impl State {
         let result = chart.apply_preset(id, &preset.settings, ticker_store);
 
         match result {
-            Ok(action) => {
+            Ok(update) => {
                 self.reconcile_inspector();
-                self.finish_kline_action(action, ticker_store)
+                self.finish_kline_action(update)
             }
             Err(error) => {
                 self.notifications.push(Toast::error(error));
@@ -1540,13 +1533,8 @@ impl State {
         self.preset_editor.command_completed();
     }
 
-    fn finish_kline_action(
-        &mut self,
-        action: Option<KlineAction>,
-        ticker_store: &data::TickerStore,
-    ) -> Option<Effect> {
-        let effect = match action {
-            Some(KlineAction::RequestFetch(fetch)) => Some(Effect::RequestFetch(fetch)),
+    fn finish_kline_action(&mut self, update: content::kline::ChartUpdate) -> Option<Effect> {
+        let effect = match update.action {
             Some(KlineAction::CrosshairMoved(link)) => return Some(Effect::CrosshairMoved(link)),
             Some(KlineAction::OpenNetworkSettings) => Some(Effect::OpenNetworkSettings),
             Some(KlineAction::OpenUrl(url)) => Some(Effect::OpenUrl(url)),
@@ -1554,20 +1542,14 @@ impl State {
             Some(KlineAction::SharedChartResources(message)) => {
                 Some(Effect::SharedChartResources(message))
             }
-            Some(KlineAction::RemoveSeries(ticker_info)) => {
-                if let Content::Kline {
-                    chart: Some(chart), ..
-                } = &mut self.content
-                {
-                    let _ = chart
-                        .apply_command(ChartCommand::RemoveTicker { ticker_info }, ticker_store);
-                }
-                Some(Effect::RefreshStreams)
-            }
             None => None,
         };
         let streams_changed = self.sync_kline_streams();
-        effect.or_else(|| streams_changed.then_some(Effect::RefreshStreams))
+        if !update.demands.is_empty() {
+            Some(Effect::RequestFetch(update.demands, effect.map(Box::new)))
+        } else {
+            effect.or_else(|| streams_changed.then_some(Effect::RefreshStreams))
+        }
     }
 
     pub fn clear_missing_preset(&mut self, presets: &PresetLibrary) {
