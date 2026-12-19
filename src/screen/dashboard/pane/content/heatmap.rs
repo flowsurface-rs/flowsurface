@@ -119,6 +119,7 @@ pub struct HeatmapShader {
     depth_grid: GridRing,
     depth_norm: view::DepthNormCache,
     data_gen: u64,
+    last_overlay_frame: Option<(u64, ViewWindow)>,
     qty_scale: f32,
     rebuild_policy: view::RebuildPolicy,
     indicators: HeatmapIndicators,
@@ -181,6 +182,7 @@ impl HeatmapShader {
             depth_grid: GridRing::default(),
             depth_norm: view::DepthNormCache::new(),
             data_gen: 1,
+            last_overlay_frame: None,
             rebuild_policy: view::RebuildPolicy::Idle,
             anchor: view::Anchor::default(),
             config: config.unwrap_or_default(),
@@ -425,6 +427,7 @@ impl HeatmapShader {
     pub fn update_theme(&mut self, theme: &iced_core::Theme) {
         let palette = HeatmapPalette::from_theme(theme);
         self.palette = Some(palette);
+        self.last_overlay_frame = None;
 
         self.scene.sync_palette(self.palette.as_ref());
         self.canvas_invalidation.mark_all();
@@ -1094,6 +1097,7 @@ impl HeatmapShader {
         self.scene.set_circles(built.circles);
         self.scene.set_rectangles(built.rects);
         self.scene.set_draw_list(draw_list);
+        self.last_overlay_frame = Some((self.data_gen, *w));
         self.canvas_invalidation.mark_overlay_scale_labels();
     }
 
@@ -1246,20 +1250,22 @@ impl HeatmapShader {
             scroll_ref_bucket,
         );
 
-        let (do_overlays, do_full, next_policy) =
-            self.rebuild_policy.decide(now_i, REBUILD_DEBOUNCE_MS);
-
-        if do_overlays {
-            self.rebuild_instances(w);
-        }
-        if do_full {
+        if self
+            .rebuild_policy
+            .full_rebuild_due(now_i, REBUILD_DEBOUNCE_MS)
+        {
             self.rebuild_all(*w, history, recenter_target);
+            self.rebuild_policy = view::RebuildPolicy::Idle;
+        } else if matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. })
+            && self.last_overlay_frame != Some((self.data_gen, *w))
+        {
+            // Input and trade updates build immediately. Frames only need to catch up
+            // with depth changes or a moving time window during the debounce.
+            self.rebuild_instances(w);
         }
 
         self.scene
             .sync_heatmap_upload_from_grid(&mut self.depth_grid, false);
-
-        self.rebuild_policy = next_policy;
 
         self.update_depth_norm_and_params(*w, now_i, history);
     }

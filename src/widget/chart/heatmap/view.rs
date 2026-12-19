@@ -424,28 +424,12 @@ impl RebuildPolicy {
     }
 
     #[inline]
-    pub fn decide(self, now: Instant, debounce_ms: u64) -> (bool, bool, RebuildPolicy) {
+    pub fn full_rebuild_due(self, now: Instant, debounce_ms: u64) -> bool {
         match self {
-            RebuildPolicy::Immediate { .. } => (false, true, RebuildPolicy::Idle),
-            RebuildPolicy::Idle => (false, false, RebuildPolicy::Idle),
-            RebuildPolicy::Debounced {
-                last_input,
-                force_rebuild_from_historical,
-            } => {
-                let due =
-                    (now.saturating_duration_since(last_input).as_millis() as u64) >= debounce_ms;
-                if due {
-                    (true, true, RebuildPolicy::Idle)
-                } else {
-                    (
-                        true,
-                        false,
-                        RebuildPolicy::Debounced {
-                            last_input,
-                            force_rebuild_from_historical,
-                        },
-                    )
-                }
+            Self::Immediate { .. } => true,
+            Self::Idle => false,
+            Self::Debounced { last_input, .. } => {
+                now.saturating_duration_since(last_input) >= Duration::from_millis(debounce_ms)
             }
         }
     }
@@ -591,7 +575,7 @@ pub struct ViewInputs {
     pub cell: Cell,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewWindow {
     // Derived time window (padded; used for building buffers/textures safely)
     pub aggr_time: u64,
