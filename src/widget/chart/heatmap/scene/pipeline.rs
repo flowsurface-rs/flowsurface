@@ -2,11 +2,14 @@ pub mod circle;
 pub mod rectangle;
 
 use super::camera::CameraUniform;
-use super::drain_dropped_scene_ids;
 use super::uniform::{GpuUniforms, ParamsUniform};
 use super::{HeatmapUpload, Primitive};
 use circle::{CIRCLE_INDICES, CIRCLE_VERTICES, CircleInstance};
 use rectangle::{RECT_INDICES, RECT_VERTICES, RectInstance};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 use iced::wgpu;
 use iced::wgpu::PipelineCompilationOptions;
@@ -142,6 +145,8 @@ impl DepthTextures {
 }
 
 struct PerSceneGpu {
+    // The scene and its in-flight primitives share the upload acknowledgement.
+    lifetime: Weak<AtomicU64>,
     rectangles: InstanceBuffer<RectInstance>,
     circles: InstanceBuffer<CircleInstance>,
     uniforms: GpuUniforms,
@@ -394,6 +399,7 @@ impl Pipeline {
             .per_scene
             .entry(scene.id)
             .or_insert_with(|| PerSceneGpu {
+                lifetime: Arc::downgrade(&scene.uploaded_generation),
                 rectangles: InstanceBuffer::new(device, 4096),
                 circles: InstanceBuffer::new(device, 4096),
                 uniforms: GpuUniforms::new(
@@ -420,9 +426,7 @@ impl Pipeline {
         if let HeatmapUpload::Cols { width, height, .. } = upload
             && (gpu.heatmap_uploaded_gen == 0 || !gpu.depth.matches_size(*width, *height))
         {
-            scene
-                .uploaded_generation
-                .store(0, std::sync::atomic::Ordering::Release);
+            scene.uploaded_generation.store(0, Ordering::Release);
             return;
         }
         if *generation > gpu.heatmap_uploaded_gen {
@@ -461,17 +465,12 @@ impl Pipeline {
         }
         scene
             .uploaded_generation
-            .fetch_max(*generation, std::sync::atomic::Ordering::Release);
-    }
-
-    pub(super) fn cleanup_dropped_scenes(&mut self) {
-        for id in drain_dropped_scene_ids() {
-            self.per_scene.remove(&id);
-        }
+            .fetch_max(*generation, Ordering::Release);
     }
 
     pub fn trim_pipeline_cache(&mut self) {
-        self.cleanup_dropped_scenes();
+        self.per_scene
+            .retain(|_, gpu| gpu.lifetime.strong_count() > 0);
 
         if self.per_scene.is_empty() {
             self.heatmap_upload_scratch.clear();
