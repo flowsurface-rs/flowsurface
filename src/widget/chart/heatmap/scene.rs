@@ -55,7 +55,7 @@ impl Default for Scene {
 }
 
 pub struct Scene {
-    pub id: u64,
+    id: u64,
 
     overlays: Option<Arc<OverlayBuild>>,
     overlay_gen: u64,
@@ -63,7 +63,7 @@ pub struct Scene {
     pub camera: camera::Camera,
     pub params: ParamsUniform,
 
-    pub heatmap_tex_gen: u64,
+    heatmap_tex_gen: u64,
     heatmap_upload: Option<(u64, HeatmapUpload)>,
     uploaded_generation: Arc<AtomicU64>,
 
@@ -72,21 +72,16 @@ pub struct Scene {
 
 impl Scene {
     pub fn new() -> Self {
-        let cell = Cell::default();
-
-        let mut params = ParamsUniform::default();
-        params.set_cell_px(cell.width_px(), cell.height_px());
-
         Self {
             id: next_scene_id(),
             overlays: None,
             overlay_gen: 0,
             camera: camera::Camera::default(),
-            params,
+            params: ParamsUniform::default(),
             heatmap_tex_gen: 1,
             heatmap_upload: None,
             uploaded_generation: Arc::new(AtomicU64::new(1)),
-            cell,
+            cell: Cell::default(),
         }
     }
 
@@ -113,16 +108,6 @@ impl Scene {
         self.overlay_gen = self.overlay_gen.wrapping_add(1);
     }
 
-    fn bump_heatmap_gen(&mut self) -> u64 {
-        self.heatmap_tex_gen = self.heatmap_tex_gen.wrapping_add(1);
-        self.heatmap_tex_gen
-    }
-
-    fn schedule_heatmap_upload(&mut self, upload: HeatmapUpload) {
-        let generation = self.bump_heatmap_gen();
-        self.heatmap_upload = Some((generation, upload));
-    }
-
     /// Is the *profile start boundary* (chart x=0) visible on screen?
     /// Uses the camera's full chart->screen mapping (includes right_pad_frac).
     #[inline]
@@ -137,48 +122,6 @@ impl Scene {
         let [sx, _sy] = self.camera.chart_to_screen(0.0, y, vw_px, vh_px);
 
         sx.is_finite() && (0.0..=vw_px).contains(&sx)
-    }
-
-    pub fn set_default_column_width(&mut self) {
-        self.cell.set_default_width();
-        self.sync_cell_px_uniform();
-    }
-
-    fn sync_cell_px_uniform(&mut self) {
-        self.params
-            .set_cell_px(self.cell.width_px(), self.cell.height_px());
-    }
-
-    /// Synchronizes heatmap texture parameters with the depth grid state
-    pub fn sync_heatmap_texture(
-        &mut self,
-        depth_grid: &depth_grid::GridRing,
-        base_price: Price,
-        step: PriceStep,
-        qty_scale: f32,
-        latest_time: u64,
-        aggr_time: u64,
-        scroll_ref_bucket: i64,
-    ) {
-        let tex_w = depth_grid.tex_w();
-        let tex_h = depth_grid.tex_h();
-
-        if tex_w == 0 || tex_h == 0 {
-            return;
-        }
-
-        let latest_bucket: i64 = (latest_time / aggr_time) as i64;
-        let latest_rel: i64 = latest_bucket - scroll_ref_bucket;
-
-        self.params.set_heatmap_latest_rel_bucket(latest_rel);
-
-        let latest_x_ring: u32 = depth_grid.ring_x_for_bucket(latest_bucket);
-        self.params.set_heatmap_latest_x_ring(latest_x_ring);
-
-        self.params.set_heatmap_tex_info(tex_w, tex_h, qty_scale);
-
-        self.params
-            .set_heatmap_y_start_bin(depth_grid.heatmap_y_start_bin(base_price, step));
     }
 
     /// Pulls an upload from the grid and schedules it on the scene.
@@ -209,7 +152,8 @@ impl Scene {
         };
 
         let is_full = matches!(&upload, HeatmapUpload::Full { .. });
-        self.schedule_heatmap_upload(upload);
+        self.heatmap_tex_gen = self.heatmap_tex_gen.wrapping_add(1);
+        self.heatmap_upload = Some((self.heatmap_tex_gen, upload));
         is_full
     }
 
@@ -251,7 +195,6 @@ impl Scene {
             .screen_to_chart(anchor.x, anchor.y, size.width, size.height);
         self.camera.offset_px[0] += x * (ratio_x - 1.0);
         self.camera.offset_px[1] += y * (ratio_y - 1.0);
-        self.sync_cell_px_uniform();
         true
     }
 
@@ -326,10 +269,12 @@ impl shader::Program<Message> for Scene {
         _cursor: mouse::Cursor,
         _bounds: Rectangle,
     ) -> Self::Primitive {
+        let mut params = self.params;
+        params.set_cell_px(self.cell.width_px(), self.cell.height_px());
         Primitive {
             id: self.id,
             camera: self.camera,
-            params: self.params,
+            params,
             overlays: self.overlays.clone(),
             overlay_gen: self.overlay_gen,
             heatmap_upload: self.heatmap_upload.clone(),

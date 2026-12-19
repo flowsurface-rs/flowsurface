@@ -1,6 +1,7 @@
-use super::{camera::CameraUniform, pipeline::rectangle::BAR_GAP_FRACTION};
+use super::{camera::CameraUniform, depth_grid::GridRing, pipeline::rectangle::BAR_GAP_FRACTION};
 use crate::widget::chart::heatmap::view::ViewWindow;
 use bytemuck::{Pod, Zeroable};
+use exchange::unit::{Price, PriceStep};
 use iced::wgpu::{self, util::DeviceExt};
 
 // Shift volume-strip rects left by half a bucket to align with circle centers
@@ -64,19 +65,27 @@ impl ParamsUniform {
         self.origin[0] = x;
     }
 
-    pub fn set_heatmap_latest_rel_bucket(&mut self, latest_rel_bucket: i64) {
-        self.heatmap_map[0] = latest_rel_bucket as f32;
-    }
-
-    pub fn set_heatmap_y_start_bin(&mut self, y_start_bin: f32) {
-        self.heatmap_map[1] = y_start_bin;
-    }
-
-    pub fn set_heatmap_latest_x_ring(&mut self, x_ring: u32) {
-        self.heatmap_map[3] = x_ring as f32;
-    }
-
-    pub fn set_heatmap_tex_info(&mut self, tex_w: u32, tex_h: u32, qty_scale: f32) {
+    pub fn sync_heatmap_texture(
+        &mut self,
+        grid: &GridRing,
+        base_price: Price,
+        step: PriceStep,
+        qty_scale: f32,
+        latest_time: u64,
+        aggr_time: u64,
+        scroll_ref_bucket: i64,
+    ) {
+        let (tex_w, tex_h) = (grid.tex_w(), grid.tex_h());
+        if tex_w == 0 || tex_h == 0 {
+            return;
+        }
+        let bucket = (latest_time / aggr_time) as i64;
+        self.heatmap_map = [
+            (bucket - scroll_ref_bucket) as f32,
+            grid.heatmap_y_start_bin(base_price, step),
+            1.0,
+            grid.ring_x_for_bucket(bucket) as f32,
+        ];
         debug_assert!(
             tex_w.is_power_of_two(),
             "heatmap tex width must be power-of-two because shader wraps with bitmask (& (tex_w-1))"
@@ -106,13 +115,12 @@ impl ParamsUniform {
     }
 
     pub fn set_trade_fade(&mut self, view_window: &ViewWindow) {
-        let fade_start = view_window.volume_profile_max_width * PROFILE_FADE_START_MULT;
-        let fade_end = view_window.left_edge_px;
-
-        let alpha_min = PROFILE_FADE_ALPHA_MIN;
-        let alpha_max = PROFILE_FADE_ALPHA_MAX;
-
-        self.fade = [fade_end, fade_start, alpha_min, alpha_max];
+        self.fade = [
+            view_window.left_edge_px,
+            view_window.volume_profile_max_width * PROFILE_FADE_START_MULT,
+            PROFILE_FADE_ALPHA_MIN,
+            PROFILE_FADE_ALPHA_MAX,
+        ];
     }
 
     pub fn heatmap_start_bin(&self) -> i64 {

@@ -249,7 +249,7 @@ impl HeatmapShader {
             Message::AxisXDoubleClicked => {
                 if let Some(size) = self.viewport_size_px() {
                     self.scene.camera.reset_to_live_edge(size.width, false);
-                    self.scene.set_default_column_width();
+                    self.scene.cell.set_default_width();
                     self.finish_navigation(ZoomAxis::Horizontal);
                 }
             }
@@ -1102,7 +1102,7 @@ impl HeatmapShader {
             self.data_gen = self.data_gen.wrapping_add(1);
         }
 
-        self.scene.sync_heatmap_texture(
+        self.scene.params.sync_heatmap_texture(
             &self.depth_grid,
             base_price,
             self.step,
@@ -1168,7 +1168,7 @@ impl HeatmapShader {
         };
 
         self.scene.params.set_origin_x(origin_x);
-        self.scene.sync_heatmap_texture(
+        self.scene.params.sync_heatmap_texture(
             &self.depth_grid,
             base_price,
             self.step,
