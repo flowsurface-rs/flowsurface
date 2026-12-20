@@ -91,16 +91,12 @@ impl<'a> HeatmapShaderWidget<'a> {
             .filter(|link| link.ticker == self.ticker_info.ticker)
             .and_then(|link| link.price)
             .and_then(|price| self.y_axis.prices?.linked_row(price, plot_bounds.height));
-        let linked_tooltip = linked_time
-            .zip(linked_row)
-            .map(|((_, x), (_, y))| Point::new(x, y));
         let time = self.overlay.time;
         let window = self.scene.params.depth_window(time.reference_bucket);
         CrosshairGeometry {
             scene_id: self.scene.id,
             time: linked_time,
             row: linked_row,
-            tooltip: linked_tooltip,
             window: (*window.start(), *window.end(), time.origin),
             panning,
         }
@@ -144,9 +140,16 @@ struct CrosshairGeometry {
     scene_id: u64,
     time: Option<(exchange::UnixMs, f32)>,
     row: Option<(i64, f32)>,
-    tooltip: Option<iced::Point>,
     window: (i64, i64, f32),
     panning: bool,
+}
+
+impl CrosshairGeometry {
+    fn tooltip(&self) -> Option<Point> {
+        let (_, x) = self.time?;
+        let (_, y) = self.row?;
+        Some(Point::new(x, y))
+    }
 }
 
 #[derive(Default)]
@@ -558,10 +561,11 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 state.modifiers = keyboard::Modifiers::empty();
                 state.gesture = None;
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if !matches!(state.gesture.take(), None | Some(Gesture::Pan(_))) =>
-            {
-                shell.capture_event();
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let gesture = state.gesture.take();
+                if !matches!(gesture, None | Some(Gesture::Pan(_))) {
+                    shell.capture_event();
+                }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 if let Some(gesture) = &mut state.gesture {
@@ -606,13 +610,8 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         let x_cache = stale.x_axis.then(canvas::Cache::default);
         let y_cache = stale.y_axis.then(canvas::Cache::default);
         let tooltip_cache = stale.overlay_tooltip.then(canvas::Cache::default);
-        let CrosshairGeometry {
-            time: linked_time,
-            row: linked_row,
-            tooltip: linked_tooltip,
-            ..
-        } = projected;
-        let linked_time = linked_time.map(|(time, _)| time);
+        let linked_tooltip = projected.tooltip();
+        let linked_time = projected.time.map(|(time, _)| time);
         let x_axis = AxisXLabelCanvas {
             cache: x_cache.as_ref().unwrap_or(self.x_axis.cache),
             plot_bounds: Some(stack_bounds),
@@ -622,7 +621,7 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         let y_axis = AxisYLabelCanvas {
             cache: y_cache.as_ref().unwrap_or(self.y_axis.cache),
             plot_bounds: Some(plot_bounds),
-            linked_step: linked_row.map(|(step, _)| step),
+            linked_step: projected.row.map(|(step, _)| step),
             ..self.y_axis
         };
         let cursor_time = local
@@ -631,7 +630,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
         {
             use iced_wgpu::primitive::Renderer;
 
-            // 1) Shader
             renderer.draw_primitive(plot_bounds, self.scene.draw(&(), cursor, plot_bounds));
         }
 
@@ -646,7 +644,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 ..self.overlay
             };
 
-            // 2) Overlay canvas on top of shader (same bounds)
             renderer.with_layer(plot_bounds, |renderer| {
                 renderer.with_translation(Vector::new(plot_bounds.x, plot_bounds.y), |renderer| {
                     for layer in overlay.draw(&panning, renderer, theme, plot_bounds, cursor) {
@@ -655,7 +652,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 });
             });
 
-            // 3) Axes canvases
             renderer.with_translation(Vector::new(x_axis_bounds.x, x_axis_bounds.y), |renderer| {
                 for layer in x_axis.draw(&(), renderer, theme, x_axis_bounds, cursor) {
                     renderer.draw_geometry(layer);
@@ -746,9 +742,9 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
             };
             if cursor.position_over(plot_bounds).is_none()
                 && linked_tooltip.is_none()
-                && (x.is_some() || linked_row.is_some())
+                && (x.is_some() || projected.row.is_some())
             {
-                draw_crosshair(plot_bounds, linked_row.map(|(_, y)| y));
+                draw_crosshair(plot_bounds, projected.row.map(|(_, y)| y));
             }
             if x.is_some() {
                 for region in &geometry.indicators {
@@ -768,7 +764,6 @@ impl<'a> Widget<Message, Theme, Renderer> for HeatmapShaderWidget<'a> {
                 );
             }
 
-            // 4) Splitters
             let splitter_color = splitter_style.color;
 
             // Divider above the shared time axis.

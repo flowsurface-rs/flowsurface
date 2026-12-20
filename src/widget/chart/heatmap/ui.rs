@@ -60,7 +60,7 @@ impl CanvasInvalidation {
             y_axis: previous.is_none_or(|old| old.row != current.row),
             overlay_tooltip: previous.is_none_or(|old| {
                 old.window != current.window
-                    || old.tooltip != current.tooltip
+                    || old.tooltip() != current.tooltip()
                     || old.panning != current.panning
             }),
             overlay_scale_labels: false,
