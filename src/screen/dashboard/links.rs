@@ -7,6 +7,11 @@ use data::{
     layout::{dashboard::LinkSettings, pane::LinkGroup},
 };
 
+enum IntervalSource {
+    Selection,
+    Reconciliation,
+}
+
 impl Dashboard {
     pub(super) fn link_settings(&self, group: Option<LinkGroup>) -> LinkSettings {
         group
@@ -234,7 +239,14 @@ impl Dashboard {
             }
         }
         if self.link_settings(Some(group)).basis {
-            self.apply_intervals(main, group, targets, store, update)
+            self.apply_intervals(
+                main,
+                group,
+                targets,
+                IntervalSource::Reconciliation,
+                store,
+                update,
+            )
         } else {
             Task::none()
         }
@@ -255,7 +267,14 @@ impl Dashboard {
         {
             let targets = [(state.content.kind(), basis)];
             let mut update = pane::ChartDataUpdate::default();
-            let warnings = self.apply_intervals(main, group, targets, store, &mut update);
+            let warnings = self.apply_intervals(
+                main,
+                group,
+                targets,
+                IntervalSource::Selection,
+                store,
+                &mut update,
+            );
             return Task::batch([warnings, self.refresh_chart_data(main, update)]);
         }
         let Some(state) = self.get_mut_pane(main, window, pane) else {
@@ -293,7 +312,14 @@ impl Dashboard {
         {
             target.1 = basis;
         }
-        self.apply_intervals(main, group, targets, store, update)
+        self.apply_intervals(
+            main,
+            group,
+            targets,
+            IntervalSource::Reconciliation,
+            store,
+            update,
+        )
     }
 
     fn common_basis(
@@ -336,6 +362,7 @@ impl Dashboard {
         main: window::Id,
         group: LinkGroup,
         targets: impl IntoIterator<Item = (ContentKind, Basis)>,
+        source: IntervalSource,
         store: &data::TickerStore,
         update: &mut pane::ChartDataUpdate,
     ) -> Task<Message> {
@@ -347,6 +374,13 @@ impl Dashboard {
                 ))));
                 continue;
             };
+
+            if matches!(source, IntervalSource::Selection) && basis != target {
+                warnings.push(Task::done(Message::Notification(super::Toast::warn(
+                    format!("{target} isn't supported by all linked charts. Disable interval linking to use it on this chart."),
+                ))));
+            }
+
             for (_, _, state) in self
                 .iter_all_panes_mut(main)
                 .filter(|(_, _, s)| s.link_group == Some(group) && s.content.kind() == kind)
