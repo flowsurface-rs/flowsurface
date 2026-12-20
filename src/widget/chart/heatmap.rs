@@ -350,7 +350,7 @@ impl HeatmapShaderWidget<'_> {
                 state.gesture = Some(Gesture::Zoom {
                     axis: Horizontal,
                     origin: p.x,
-                    anchor: (p.x - geometry.plot.x).clamp(0., geometry.plot.width),
+                    anchor: self.horizontal_anchor(state, geometry, p),
                     initial: self.scene.cell.width_px(),
                 });
             }
@@ -373,6 +373,16 @@ impl HeatmapShaderWidget<'_> {
                 state.gesture = Some(Gesture::Pan(p));
             }
         }
+    }
+
+    fn horizontal_anchor(&self, state: &State, geometry: &HeatmapLayout, position: Point) -> f32 {
+        let width = geometry.plot.width;
+        navigation::horizontal_anchor(
+            state.modifiers,
+            position.x - geometry.plot.x,
+            self.scene.camera.chart_to_screen_x(0., width),
+            width,
+        )
     }
 
     fn wheel(
@@ -423,24 +433,16 @@ impl HeatmapShaderWidget<'_> {
         }
 
         let cell = self.scene.cell;
-        let width = geometry.plot.width;
         let (axis, anchor, target) = if let Some(p) = cursor.position_in(geometry.y_axis) {
             (Vertical, p.y, zoom_target(cell.height_px(), zoom.y))
         } else {
-            let anchor = if let Some(p) = cursor.position_in(geometry.x_axis) {
-                p.x.clamp(0., width)
-            } else if geometry.indicator_plot_at(cursor).is_some() || cursor.is_over(geometry.plot)
+            if !cursor.is_over(geometry.x_axis)
+                && geometry.indicator_plot_at(cursor).is_none()
+                && !cursor.is_over(geometry.plot)
             {
-                let latest = self.scene.camera.chart_to_screen_x(0., width);
-                navigation::plot_anchor(
-                    state.modifiers,
-                    position.x - geometry.plot.x,
-                    latest,
-                    width,
-                )
-            } else {
                 return;
-            };
+            }
+            let anchor = self.horizontal_anchor(state, geometry, position);
             (Horizontal, anchor, zoom_target(cell.width_px(), zoom.x))
         };
         shell.publish(Message::Zoom {

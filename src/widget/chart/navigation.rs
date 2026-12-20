@@ -17,7 +17,7 @@ pub(super) fn drag_y(dy: f32) -> f32 {
     dy.round() * 0.1
 }
 
-pub(super) fn plot_anchor(
+pub(super) fn horizontal_anchor(
     modifiers: keyboard::Modifiers,
     cursor: f32,
     latest: f32,

@@ -123,6 +123,7 @@ pub(super) enum DragAction {
         initial_viewport: PanelYValueRange,
     },
     XAxisScale {
+        anchor_x: f32,
         initial_world: HorizontalWorld,
         initial_right_unit: f32,
     },

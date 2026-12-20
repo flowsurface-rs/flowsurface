@@ -12,6 +12,15 @@ use data::chart::kline::viewport::PanelYValueRange;
 use iced::{Point, Vector, keyboard, mouse};
 use iced_core::mouse::click;
 
+fn horizontal_anchor(scene: &Scene, position: Point, modifiers: keyboard::Modifiers) -> f32 {
+    navigation::horizontal_anchor(
+        modifiers,
+        position.x - scene.layout.regions.plot.x,
+        scene.map_x_plot(0),
+        scene.x_axis_plot_width().max(1.0),
+    )
+}
+
 pub struct NavigationView<'a> {
     pub viewports: PanelViewportView<'a>,
     pub horizontal_world: HorizontalWorld,
@@ -50,12 +59,7 @@ impl NavigationView<'_> {
                     return LayerEffects::default();
                 }
                 let right_edge = scene.x_axis_plot_width().max(1.0);
-                let cursor_x = position.x - scene.layout.regions.plot.x;
-                let anchor_x = if matches!(zone, LayoutHitZone::PanelPlot(_)) {
-                    navigation::plot_anchor(modifiers, cursor_x, scene.map_x_plot(0), right_edge)
-                } else {
-                    cursor_x.clamp(0.0, right_edge)
-                };
+                let anchor_x = horizontal_anchor(scene, position, modifiers);
                 let world = self.horizontal_world.zoom_around_screen(
                     scene.effective_right_x_unit(),
                     anchor_x,
@@ -135,6 +139,7 @@ impl NavigationView<'_> {
                 }
             }
             LayoutHitZone::PanelXAxis(_) | LayoutHitZone::BottomXAxis => DragAction::XAxisScale {
+                anchor_x: horizontal_anchor(scene?, position, interaction.modifiers()),
                 initial_world: self.horizontal_world,
                 initial_right_unit: scene?.effective_right_x_unit(),
             },
@@ -154,6 +159,7 @@ impl NavigationView<'_> {
     ) -> LayerEffects<KlineWidgetEvent> {
         match action {
             DragAction::XAxisScale {
+                anchor_x,
                 initial_world,
                 initial_right_unit,
             } => {
@@ -162,8 +168,6 @@ impl NavigationView<'_> {
                     && let Some(scene) = scene
                 {
                     let right_edge = scene.x_axis_plot_width().max(1.0);
-                    let anchor_x =
-                        (motion.origin.x - scene.layout.regions.plot.x).clamp(0.0, right_edge);
                     let world = initial_world.zoom_around_screen(
                         initial_right_unit,
                         anchor_x,
