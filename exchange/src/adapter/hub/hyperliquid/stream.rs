@@ -7,7 +7,10 @@ use crate::{
     },
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
     serde_util::de_string_to_number,
-    unit::qty::{QtyNormalization, SizeUnit, volume_size_unit},
+    unit::{
+        MinTicksize,
+        qty::{QtyNormalization, SizeUnit, volume_size_unit},
+    },
 };
 
 use super::{HyperliquidHandle, WS_DOMAIN, raw_qty_unit_from_market_type};
@@ -76,7 +79,11 @@ fn snap_multiplier_to_125(multiplier: u16) -> (i32, i32) {
     (kf as i32, mantissa)
 }
 
-fn config_from_multiplier(price: f64, multiplier: u16) -> DepthFeedConfig {
+fn config_from_multiplier(
+    price: f64,
+    min_ticksize: MinTicksize,
+    multiplier: u16,
+) -> DepthFeedConfig {
     if price <= 0.0 {
         return DepthFeedConfig::full_precision();
     }
@@ -84,18 +91,16 @@ fn config_from_multiplier(price: f64, multiplier: u16) -> DepthFeedConfig {
         return DepthFeedConfig::full_precision();
     }
 
-    let int_digits = if price >= 1.0 {
-        (price.abs().log10().floor() as i32 + 1).max(1)
-    } else {
-        0
-    };
+    // Significant figures the book has at full precision: `SIG_FIG_LIMIT`, or
+    // the integer digit count above it, and fewer when the max-decimals rule
+    // caps the tick size. The tick comes from the ticker metadata, so it can
+    // be finer than the current price allows; never go above the price rule.
+    let int_digits = price.log10().floor() as i32 + 1;
+    let tick_sig_figs = int_digits - i32::from(min_ticksize.power);
+    let full_sig_figs = tick_sig_figs.min(int_digits.max(SIG_FIG_LIMIT));
 
     let (k, m125) = snap_multiplier_to_125(multiplier);
-    let n = if int_digits > SIG_FIG_LIMIT {
-        (int_digits - k).clamp(2, SIG_FIG_LIMIT)
-    } else {
-        (SIG_FIG_LIMIT - k).clamp(2, SIG_FIG_LIMIT)
-    };
+    let n = (full_sig_figs - k).clamp(2, SIG_FIG_LIMIT);
 
     let mantissa = if n == SIG_FIG_LIMIT && (m125 == 2 || m125 == 5) {
         Some(m125)
@@ -362,7 +367,11 @@ impl WsAdapter for DepthAdapter {
             return Err("Depth snapshot missing bids".to_string());
         };
 
-        let depth_cfg = config_from_multiplier(best_bid_price, self.user_multiplier);
+        let depth_cfg = config_from_multiplier(
+            best_bid_price,
+            self.ticker_info.min_ticksize,
+            self.user_multiplier,
+        );
         let snapshot_time_ms = snapshot.time.as_u64();
 
         self.local_depth_cache.update_with_qty_norm(
@@ -633,4 +642,41 @@ pub fn connect_kline_stream(
     };
 
     WsSession::new(stream_scope).run(adapter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_config_uncapped_tick_keeps_five_sig_figs_base() {
+        // BTC-like perp: 1.0 tick at 6 integer digits
+        let cfg = config_from_multiplier(100_000.0, MinTicksize::new(0), 10);
+        assert_eq!(cfg.n_sig_figs, Some(5));
+
+        // ETH-like perp: 0.1 tick, 5 sig figs at full precision
+        let cfg = config_from_multiplier(3_000.0, MinTicksize::new(-1), 10);
+        assert_eq!(cfg.n_sig_figs, Some(4));
+
+        let cfg = config_from_multiplier(3_000.0, MinTicksize::new(-1), 2);
+        assert_eq!(cfg.n_sig_figs, Some(5));
+        assert_eq!(cfg.mantissa, Some(2));
+
+        // Price moved past 9999 since the 0.1 tick was computed: still 5 sig
+        // figs at full precision, so 10x aggregates to 4.
+        let cfg = config_from_multiplier(10_001.0, MinTicksize::new(-1), 10);
+        assert_eq!(cfg.n_sig_figs, Some(4));
+    }
+
+    #[test]
+    fn depth_config_respects_decimal_capped_tick() {
+        // Perp with szDecimals = 0 trading at 0.003: the 6-decimal cap gives a
+        // 1e-6 tick, i.e. only 4 significant figures at full precision.
+        // A 10x multiplier must aggregate to 1e-5 (3 sig figs), not 1e-6.
+        let cfg = config_from_multiplier(0.003_456, MinTicksize::new(-6), 10);
+        assert_eq!(cfg.n_sig_figs, Some(3));
+
+        let cfg = config_from_multiplier(0.003_456, MinTicksize::new(-6), 100);
+        assert_eq!(cfg.n_sig_figs, Some(2));
+    }
 }
