@@ -279,6 +279,9 @@ impl WsSession {
                                             drained += 1;
                                             match drain {
                                                 Ok(payload) => {
+                                                    if payload.is_empty() {
+                                                        continue;
+                                                    }
                                                     match adapter.on_text(&payload).await {
                                                         Ok(events) => {
                                                             for event in events {

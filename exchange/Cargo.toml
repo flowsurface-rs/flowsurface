@@ -40,4 +40,5 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2
 csv = "1.4.0"
 tokio-socks = "0.5.2"
 base64 = "0.22.1"
+flate2.workspace = true
 futures = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }

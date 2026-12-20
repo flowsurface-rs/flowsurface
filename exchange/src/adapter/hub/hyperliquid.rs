@@ -9,6 +9,7 @@ use crate::{
 use super::{AdapterError, HttpHub, RequestPort};
 use std::time::Duration;
 
+mod book;
 pub mod fetch;
 pub mod stream;
 

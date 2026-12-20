@@ -5,7 +5,7 @@ use crate::{
         MarketKind, StreamKind, StreamTicksize,
         hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport},
     },
-    depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
+    depth::{DepthUpdate, LocalDepthCache},
     serde_util::de_string_to_number,
     unit::{
         MinTicksize,
@@ -13,6 +13,7 @@ use crate::{
     },
 };
 
+use super::book::{HyperliquidBook, L2Update, L2WirePayload};
 use super::{HyperliquidHandle, WS_DOMAIN, raw_qty_unit_from_market_type};
 use crate::adapter::hub::AdapterError;
 use fastwebsockets::Frame;
@@ -50,6 +51,28 @@ impl DepthFeedConfig {
             n_sig_figs: None,
             mantissa: None,
         }
+    }
+
+    fn subscribe_message(self, coin: &str) -> Value {
+        let mut msg = json!({
+            "method": "subscribe",
+            "subscription": {
+                "type": "l2",
+                "c": coin,
+            }
+        });
+
+        if let Some(n) = self.n_sig_figs {
+            msg["subscription"]["s"] = json!(n);
+        }
+        if let (Some(m), Some(SIG_FIG_LIMIT)) = (self.mantissa, self.n_sig_figs)
+            && m != 1
+            && ALLOWED_MANTISSA.contains(&m)
+        {
+            msg["subscription"]["m"] = json!(m);
+        }
+
+        msg
     }
 }
 
@@ -112,20 +135,6 @@ fn config_from_multiplier(
 }
 
 #[derive(Debug, Deserialize)]
-struct HyperliquidDepth {
-    levels: [Vec<HyperliquidLevel>; 2],
-    time: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct HyperliquidLevel {
-    #[serde(deserialize_with = "de_string_to_number")]
-    px: f64,
-    #[serde(deserialize_with = "de_string_to_number")]
-    sz: f64,
-}
-
-#[derive(Debug, Deserialize)]
 struct HyperliquidTrade {
     coin: String,
     side: String,
@@ -158,8 +167,48 @@ struct HyperliquidKline {
 
 enum StreamData {
     Trade(Vec<HyperliquidTrade>),
-    Depth(HyperliquidDepth),
     Kline(HyperliquidKline),
+}
+
+#[derive(Debug, Deserialize)]
+struct DepthWsEnvelope {
+    channel: String,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+enum DepthWsMessage {
+    Update(L2Update),
+    Ignore,
+}
+
+fn parse_depth_message(payload: &[u8]) -> Result<DepthWsMessage, String> {
+    let envelope: DepthWsEnvelope = serde_json::from_slice(payload)
+        .map_err(|e| format!("Failed to parse Hyperliquid depth message: {e}"))?;
+
+    match envelope.channel.as_str() {
+        "subscriptionResponse" | "pong" => Ok(DepthWsMessage::Ignore),
+        "error" => {
+            let reason = match envelope.data {
+                Some(Value::String(s)) => s,
+                Some(other) => other.to_string(),
+                None => "unknown error".to_string(),
+            };
+            Err(format!("Hyperliquid subscription error: {reason}"))
+        }
+        "l2" => {
+            let data = envelope
+                .data
+                .ok_or_else(|| "Missing data field in Hyperliquid l2 message".to_string())?;
+            let wire: L2WirePayload = serde_json::from_value(data)
+                .map_err(|e| format!("Invalid Hyperliquid l2 payload: {e}"))?;
+            let update = wire
+                .into_update()
+                .map_err(|e| format!("Failed to decode Hyperliquid l2 update: {e}"))?;
+            Ok(DepthWsMessage::Update(update))
+        }
+        other => Err(format!("Unexpected Hyperliquid depth channel: {other}")),
+    }
 }
 
 async fn connect_websocket(
@@ -185,11 +234,6 @@ fn parse_websocket_message(payload: &[u8]) -> Result<StreamData, AdapterError> {
             let trades: Vec<HyperliquidTrade> = serde_json::from_value(json["data"].clone())
                 .map_err(|e| AdapterError::ParseError(e.to_string()))?;
             Ok(StreamData::Trade(trades))
-        }
-        "l2Book" => {
-            let depth: HyperliquidDepth = serde_json::from_value(json["data"].clone())
-                .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-            Ok(StreamData::Depth(depth))
         }
         "candle" => {
             let kline: HyperliquidKline = serde_json::from_value(json["data"].clone())
@@ -343,11 +387,18 @@ struct DepthAdapter {
     handle: HyperliquidHandle,
     stream: StreamKind,
     ticker_info: TickerInfo,
-    symbol_str: String,
     qty_norm: QtyNormalization,
     user_multiplier: u16,
+    book: HyperliquidBook,
     local_depth_cache: LocalDepthCache,
     proxy_cfg: Option<crate::proxy::Proxy>,
+}
+
+impl DepthAdapter {
+    fn reset_state(&mut self) {
+        self.book.clear();
+        self.local_depth_cache = LocalDepthCache::default();
+    }
 }
 
 impl WsAdapter for DepthAdapter {
@@ -380,23 +431,7 @@ impl WsAdapter for DepthAdapter {
             .await
             .map_err(|e| format!("Failed to connect to websocket: {e}"))?;
 
-        let mut depth_subscription = json!({
-            "method": "subscribe",
-            "subscription": {
-                "type": "l2Book",
-                "coin": self.symbol_str,
-            }
-        });
-
-        if let Some(n) = depth_cfg.n_sig_figs {
-            depth_subscription["subscription"]["nSigFigs"] = json!(n);
-        }
-        if let (Some(m), Some(5)) = (depth_cfg.mantissa, depth_cfg.n_sig_figs)
-            && m != 1
-            && ALLOWED_MANTISSA.contains(&m)
-        {
-            depth_subscription["subscription"]["mantissa"] = json!(m);
-        }
+        let depth_subscription = depth_cfg.subscribe_message(self.book.coin());
 
         websocket
             .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
@@ -409,49 +444,37 @@ impl WsAdapter for DepthAdapter {
     }
 
     async fn on_connected(&mut self) -> Vec<Event> {
+        self.reset_state();
         Vec::new()
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
-        if let Ok(StreamData::Depth(depth)) = parse_websocket_message(payload) {
-            let bids = depth.levels[0]
-                .iter()
-                .map(|level| DeOrder {
-                    price: level.px,
-                    qty: level.sz,
-                })
-                .collect();
-            let asks = depth.levels[1]
-                .iter()
-                .map(|level| DeOrder {
-                    price: level.px,
-                    qty: level.sz,
-                })
-                .collect();
+        let update = match parse_depth_message(payload)? {
+            DepthWsMessage::Update(update) => update,
+            DepthWsMessage::Ignore => return Ok(Vec::new()),
+        };
 
-            let depth_payload = DepthPayload {
-                last_update_id: depth.time,
-                time: depth.time.into(),
-                bids,
-                asks,
-            };
-            self.local_depth_cache.update_with_qty_norm(
-                DepthUpdate::Snapshot(depth_payload),
-                self.ticker_info.min_ticksize,
-                Some(self.qty_norm),
-            );
+        let depth_payload = self
+            .book
+            .apply(update)
+            .map_err(|e| format!("Hyperliquid l2 book error: {e}"))?;
+        let time = depth_payload.time;
 
-            return Ok(vec![Event::DepthReceived(
-                self.stream,
-                depth.time.into(),
-                self.local_depth_cache.depth.clone(),
-            )]);
-        }
+        self.local_depth_cache.update_with_qty_norm(
+            DepthUpdate::Snapshot(depth_payload),
+            self.ticker_info.min_ticksize,
+            Some(self.qty_norm),
+        );
 
-        Ok(Vec::new())
+        Ok(vec![Event::DepthReceived(
+            self.stream,
+            time,
+            self.local_depth_cache.depth.clone(),
+        )])
     }
 
     async fn on_disconnected(&mut self, _reason: &str) -> Vec<Event> {
+        self.reset_state();
         Vec::new()
     }
 }
@@ -489,9 +512,9 @@ pub fn connect_depth_stream(
         handle,
         stream,
         ticker_info,
-        symbol_str,
         qty_norm,
         user_multiplier,
+        book: HyperliquidBook::new(symbol_str),
         local_depth_cache: LocalDepthCache::default(),
         proxy_cfg,
     };

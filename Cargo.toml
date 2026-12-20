@@ -41,6 +41,7 @@ arrow-array = { version = "59.1", default-features = false }
 arrow-schema = { version = "59.1", default-features = false }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1.52.3", default-features = false, features = ["rt"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 
 [dependencies]
 iced = { version = "0.14.0", default-features = false, features = [
@@ -71,7 +72,7 @@ fern = "0.7.1"
 reqwest.workspace = true
 tokio.workspace = true
 rodio = { version = "0.22.2", default-features = false, features = [ "playback", "wav" ]}
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+flate2.workspace = true
 
 bytemuck = "1.25.0"
 iced_wgpu = "0.14.0"
