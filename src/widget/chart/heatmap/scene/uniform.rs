@@ -1,5 +1,5 @@
 use super::{camera::CameraUniform, depth_grid::GridRing, pipeline::rectangle::BAR_GAP_FRACTION};
-use crate::widget::chart::heatmap::view::ViewWindow;
+use crate::widget::chart::heatmap::view::VOLUME_PROFILE_WIDTH_FRACTION;
 use bytemuck::{Pod, Zeroable};
 use exchange::unit::{Price, PriceStep};
 use iced::wgpu::{self, util::DeviceExt};
@@ -28,7 +28,7 @@ pub struct ParamsUniform {
     heatmap_map: [f32; 4],
     /// (tex_w, tex_h, tex_w_mask=(tex_w-1, requires power-of-two width), inv_qty_scale)
     heatmap_tex: [f32; 4],
-    /// (x_left_px, width_px, alpha_min, alpha_max)
+    /// (width_fraction, alpha_min, alpha_max, *pad*)
     fade: [f32; 4],
 }
 
@@ -42,7 +42,7 @@ impl Default for ParamsUniform {
             origin: [0.0, 0.0, BAR_GAP_FRACTION, VOLUME_X_SHIFT_BUCKET],
             heatmap_map: [0.0, 0.0, 1.0, 0.0],
             heatmap_tex: [0.0, 0.0, 0.0, 0.0],
-            fade: [0.0, 0.0, 1.0, 1.0],
+            fade: [0.0, 1.0, 1.0, 0.0],
         }
     }
 }
@@ -121,12 +121,16 @@ impl ParamsUniform {
         self.depth[0] = denom;
     }
 
-    pub fn set_trade_fade(&mut self, view_window: &ViewWindow) {
+    pub fn set_profile_fade(&mut self, enabled: bool) {
         self.fade = [
-            view_window.left_edge_px,
-            view_window.volume_profile_max_width * PROFILE_FADE_START_MULT,
-            PROFILE_FADE_ALPHA_MIN,
+            VOLUME_PROFILE_WIDTH_FRACTION * PROFILE_FADE_START_MULT,
+            if enabled {
+                PROFILE_FADE_ALPHA_MIN
+            } else {
+                PROFILE_FADE_ALPHA_MAX
+            },
             PROFILE_FADE_ALPHA_MAX,
+            0.0,
         ];
     }
 

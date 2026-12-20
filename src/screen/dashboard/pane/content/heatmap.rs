@@ -982,9 +982,9 @@ impl HeatmapShader {
             None => return,
         };
 
-        // Keep trade-profile fade params synchronized with the same window used for
-        // instance building so overlay labels anchor to current geometry immediately.
-        self.scene.params.set_trade_fade(w);
+        self.scene
+            .params
+            .set_profile_fade(self.indicators.config().volume_profile.is_some());
 
         // If we are interacting (debounced), keep overlays on the *same* y-binning
         let mut effective_window = *w;
@@ -1112,7 +1112,9 @@ impl HeatmapShader {
         let Some(recenter_target) = self.scene.price_at_center(base_price, self.step) else {
             return;
         };
-        self.scene.params.set_trade_fade(w);
+        self.scene
+            .params
+            .set_profile_fade(self.indicators.config().volume_profile.is_some());
         if !self.resume.is_idle() {
             if !self.advance_resume(history, w, recenter_target) {
                 return;

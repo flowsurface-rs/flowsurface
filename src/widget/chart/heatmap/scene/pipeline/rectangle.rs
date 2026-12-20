@@ -12,9 +12,10 @@ pub const MAX_BAR_BUCKETS: i64 = 4096;
 #[repr(u32)]
 #[derive(Clone, Copy)]
 pub enum RectXLayout {
-    Absolute = 0,
+    VolumeProfile = 0,
     VolumeBar = 1,
     IndicatorPair = 2,
+    DepthProfile = 3,
     PixelBar = 4,
 }
 
@@ -78,7 +79,7 @@ impl RectInstance {
             color: [rgb[0], rgb[1], rgb[2], Self::DEPTH_PROFILE_ALPHA],
             x0_bin: 0,
             x1_bin_excl: 0,
-            x_layout: RectXLayout::Absolute as u32,
+            x_layout: RectXLayout::DepthProfile as u32,
             fade_mode: 0,
             subpx_alpha,
         }
@@ -124,24 +125,20 @@ impl RectInstance {
 
     pub fn volume_profile_split_bar(
         y_px: f32,
-        width_px: f32,
-        left_edge_px: f32,
+        width_fraction: f32,
+        left_fraction: f32,
         w: &ViewWindow,
         rgb: [f32; 3],
     ) -> Self {
-        let raw_width_px = width_px.max(0.0);
-        let (width_px, subpx_alpha) = Self::extent_and_subpx_alpha(raw_width_px);
-        let center_x = left_edge_px + 0.5 * width_px;
-
         Self {
-            position: [center_x, y_px],
-            size: [width_px, w.bin_height()],
+            position: [left_fraction, y_px],
+            size: [width_fraction, w.bin_height()],
             color: [rgb[0], rgb[1], rgb[2], Self::VOLUME_PROFILE_ALPHA],
             x0_bin: 0,
             x1_bin_excl: 0,
-            x_layout: RectXLayout::Absolute as u32,
+            x_layout: RectXLayout::VolumeProfile as u32,
             fade_mode: 1,
-            subpx_alpha,
+            subpx_alpha: 1.0,
         }
     }
 }

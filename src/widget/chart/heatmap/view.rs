@@ -400,7 +400,7 @@ impl FrameClock {
 }
 
 const DEPTH_PROFILE_WIDTH_PX: f32 = 160.0;
-const VOLUME_PROFILE_WIDTH_FRACTION: f32 = 0.10;
+pub(super) const VOLUME_PROFILE_WIDTH_FRACTION: f32 = 0.10;
 const VOLUME_STRIP_HEIGHT_FRACTION: f32 = 0.10;
 
 #[derive(Debug, Clone, Copy)]
@@ -411,7 +411,6 @@ pub struct OverlayGeometry {
     pub bottom_edge_px: f32,
 
     pub depth_profile_max_width_px: f32,
-    pub volume_profile_max_width_px: f32,
     pub volume_strip_height_px: f32,
 }
 
@@ -442,7 +441,6 @@ impl OverlayGeometry {
             top_edge_px,
             bottom_edge_px,
             depth_profile_max_width_px,
-            volume_profile_max_width_px: vw_px * VOLUME_PROFILE_WIDTH_FRACTION,
             volume_strip_height_px: vh_px * VOLUME_STRIP_HEIGHT_FRACTION,
         })
     }
@@ -475,13 +473,9 @@ pub struct ViewWindow {
     pub column_width_px: f32,
 
     // Overlays
-    pub volume_profile_max_width: f32,
     pub depth_profile_max_width: f32,
     pub volume_area_max_height: f32,
     pub volume_area_bottom_y: f32,
-
-    // Chart x bounds
-    pub left_edge_px: f32,
 
     // Y downsampling
     pub steps_per_y_bin: i64,
@@ -540,11 +534,9 @@ impl ViewWindow {
             highest,
             row_h,
             column_width_px: col_w_px,
-            volume_profile_max_width: overlay.volume_profile_max_width_px,
             depth_profile_max_width: overlay.depth_profile_max_width_px,
             volume_area_max_height: overlay.volume_strip_height_px,
             volume_area_bottom_y: overlay.bottom_edge_px,
-            left_edge_px: overlay.left_edge_px,
             steps_per_y_bin,
         })
     }

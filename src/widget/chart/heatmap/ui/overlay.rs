@@ -206,19 +206,14 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                         label(qty, Point::new(x, pad), Alignment::End, Alignment::Start);
                     }
                 }
-                if let Some(qty) = self.volume_profile_max_qty
-                    && geometry.volume_profile_max_width_px > 0.0
-                {
-                    let end = geometry.left_edge_px + geometry.volume_profile_max_width_px;
-                    let x = self.scene.camera.chart_to_screen_x(end, width);
-                    if (0.0..=width).contains(&x) {
-                        label(
-                            qty,
-                            Point::new((x - pad).clamp(0.0, width), pad),
-                            Alignment::Start,
-                            Alignment::Start,
-                        );
-                    }
+                if let Some(qty) = self.volume_profile_max_qty {
+                    let x = width * view::VOLUME_PROFILE_WIDTH_FRACTION;
+                    label(
+                        qty,
+                        Point::new((x - pad).max(0.0), pad),
+                        Alignment::Start,
+                        Alignment::Start,
+                    );
                 }
             });
 

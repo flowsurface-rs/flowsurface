@@ -20,11 +20,13 @@ struct VertexOutput {
     @location(5) @interpolate(flat) coverage_x: vec3<f32>,
     @location(6) @interpolate(flat) coverage_y: vec3<f32>,
     @location(7) @interpolate(flat) coverage_mode: u32,
+    @location(8) row_y: f32,
 };
 
-const X_ABSOLUTE: u32 = 0u;
+const X_VOLUME_PROFILE: u32 = 0u;
 const X_VOLUME_BAR: u32 = 1u;
 const X_INDICATOR_PAIR: u32 = 2u;
+const X_DEPTH_PROFILE: u32 = 3u;
 const X_PIXEL_BAR: u32 = 4u;
 
 const VOLUME_DELTA_TINT_TO_WHITE: f32 = 0.12;
@@ -46,7 +48,7 @@ fn subpx_visibility(alpha: f32) -> f32 {
 fn vs_main(input: VertexInput) -> VertexOutput {
     var chart_pos: vec2<f32>;
     var out: VertexOutput;
-    let subpx_alpha = clamp(input.subpx_alpha, 0.0, 1.0);
+    var subpx_alpha = clamp(input.subpx_alpha, 0.0, 1.0);
 
     let col_w = params.grid.x;
     let now_bucket_rel_f = params.origin.x;
@@ -58,9 +60,17 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     let paired = input.x_layout == X_INDICATOR_PAIR;
     let volume = input.x_layout == X_VOLUME_BAR;
 
-    if input.x_layout == X_ABSOLUTE {
+    if input.x_layout == X_VOLUME_PROFILE || input.x_layout == X_DEPTH_PROFILE {
         chart_pos = input.position + input.local_pos * input.size;
+        if input.x_layout == X_VOLUME_PROFILE {
+            // Cached profile bars follow the viewport during resize.
+            let width = input.size.x * camera.viewport_px.x;
+            let left = camera.center_px.x + (input.position.x - 0.5) * camera.viewport_px.x;
+            chart_pos.x = left + (input.local_pos.x + 0.5) * max(width, 1.0);
+            subpx_alpha = min(width, 1.0);
+        }
         out.pos = chart_to_clip(chart_pos);
+        out.row_y = input.local_pos.y * 2.0;
         out.coverage_mode = input.x_layout;
     } else {
         let start = f32(input.x0_bin) + volume_x_shift_bucket;
@@ -131,7 +141,7 @@ fn pixel_overlap(start: f32, end: f32, center: f32) -> f32 {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    if input.coverage_mode != X_ABSOLUTE {
+    if input.coverage_mode != X_VOLUME_PROFILE && input.coverage_mode != X_DEPTH_PROFILE {
         let primary_coverage = pixel_overlap(input.coverage_x.x, input.coverage_x.y, input.pos.x)
             * pixel_overlap(input.coverage_y.x, input.coverage_y.z, input.pixel_y);
         var alpha: f32;
@@ -170,6 +180,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let fade = select(fade_factor(input.chart_x), 1.0, input.fade_mode != 0u);
-    let visibility = fade * subpx_visibility(input.subpx_alpha);
+    let visibility = fade * subpx_visibility(input.subpx_alpha) * row_opacity(abs(input.row_y));
     return vec4<f32>(input.color.rgb, input.color.a * visibility);
 }

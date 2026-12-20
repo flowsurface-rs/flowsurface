@@ -87,6 +87,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     c = c + (1.0 - a) * params.bid_rgb.xyz * bid_a;
     a = a + (1.0 - a) * bid_a;
 
-    let fade = fade_factor(chart.x);
+    let row = -chart.y / (row_h * steps_per);
+    let distance = abs(fract(row) * 2.0 - 1.0);
+    let fade = fade_factor(chart.x) * row_opacity(distance);
     return vec4<f32>(c * fade, a * fade);
 }

@@ -15,7 +15,7 @@ struct Params {
     origin: vec4<f32>,
     heatmap_map: vec4<f32>,
     heatmap_tex: vec4<f32>,
-    fade: vec4<f32>, // (x_left, width, alpha_min, alpha_max)
+    fade: vec4<f32>, // (width_fraction, alpha_min, alpha_max, padding)
 };
 @group(0) @binding(1)
 var<uniform> params: Params;
@@ -47,12 +47,25 @@ fn bucket_rel_to_chart_x(bucket_rel: f32, now_bucket_rel_f: f32, col_w: f32) -> 
 }
 
 fn fade_factor(chart_x: f32) -> f32 {
-    let x0 = params.fade.x;
-    let w = max(params.fade.y, 1e-6);
+    let x0 = camera.center_px.x - camera.viewport_px.x * 0.5;
+    let w = max(camera.viewport_px.x * params.fade.x, 1e-6);
     let t = clamp((chart_x - x0) / w, 0.0, 1.0);
 
     var s = smoothstep(0.0, 1.0, t);
     s = s * s;
 
-    return params.fade.z + s * (params.fade.w - params.fade.z);
+    return mix(params.fade.y, params.fade.z, s);
+}
+
+fn row_opacity(distance: f32) -> f32 {
+    let height = params.grid.y * params.grid.z * camera.pixel_ratio;
+    if height <= 2.0 {
+        return 1.0;
+    }
+
+    // Reserve half a physical pixel at the center and edge for pixel-center sampling.
+    let d = clamp((distance * height - 1.0) / (height - 2.0), 0.0, 1.0);
+    let d2 = d * d;
+    let d4 = d2 * d2;
+    return mix(1.0, 0.08, d4 * d4 * smoothstep(2.0, 5.0, height));
 }
