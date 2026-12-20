@@ -60,7 +60,7 @@ pub struct Scene {
     pub params: ParamsUniform,
 
     heatmap_tex_gen: u64,
-    heatmap_upload: Option<(u64, HeatmapUpload)>,
+    heatmap_upload: Option<HeatmapUpload>,
     uploaded_generation: Arc<AtomicU64>,
 
     pub cell: cell::Cell,
@@ -146,7 +146,7 @@ impl Scene {
 
         let is_full = matches!(&upload, HeatmapUpload::Full { .. });
         self.heatmap_tex_gen = self.heatmap_tex_gen.wrapping_add(1);
-        self.heatmap_upload = Some((self.heatmap_tex_gen, upload));
+        self.heatmap_upload = Some(upload);
         is_full
     }
 
@@ -206,7 +206,10 @@ impl shader::Program<Message> for Scene {
             params,
             overlays: self.overlays.clone(),
             overlay_gen: self.overlay_gen,
-            heatmap_upload: self.heatmap_upload.clone(),
+            heatmap_upload: self
+                .heatmap_upload
+                .clone()
+                .map(|upload| (self.heatmap_tex_gen, upload)),
             uploaded_generation: self.uploaded_generation.clone(),
         }
     }
