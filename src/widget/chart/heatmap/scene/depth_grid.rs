@@ -65,25 +65,25 @@ impl GridRing {
         }
     }
 
-    pub fn bids_len(&self) -> usize {
-        self.bid.len()
-    }
-
-    pub fn asks_len(&self) -> usize {
-        self.ask.len()
-    }
-
-    pub fn get_bid(&self, idx: usize) -> Option<u32> {
-        self.bid.get(idx).copied()
-    }
-
-    pub fn get_ask(&self, idx: usize) -> Option<u32> {
-        self.ask.get(idx).copied()
-    }
-
-    /// `None` if `idx` is beyond the end of either buffer.
-    pub fn get_pair(&self, idx: usize) -> Option<(u32, u32)> {
-        Some((self.get_bid(idx)?, self.get_ask(idx)?))
+    pub fn quantities_at(
+        &self,
+        bucket: i64,
+        row: i64,
+        window: &std::ops::RangeInclusive<i64>,
+    ) -> Option<(u32, u32)> {
+        if bucket < *window.start()
+            || self.tex_w == 0
+            || window.end().checked_sub(*window.start()) != Some(i64::from(self.tex_w) - 1)
+        {
+            return None;
+        }
+        let bucket = bucket.min(*window.end());
+        if !(0..i64::from(self.tex_h)).contains(&row) {
+            return None;
+        }
+        let idx = row as usize * self.tex_w as usize + self.ring_x_for_bucket(bucket) as usize;
+        let pair = (*self.bid.get(idx)?, *self.ask.get(idx)?);
+        (pair != (0, 0)).then_some(pair)
     }
 
     #[inline]
@@ -376,13 +376,12 @@ impl GridRing {
     }
 
     fn price_delta_y_bins(&self, price: Price, anchor: Price, step_units: i64) -> i64 {
-        let delta_steps = {
-            let step_units = step_units.max(1);
-            price.saturating_sub(anchor).units.div_euclid(step_units)
-        };
-
-        let steps_per_y_bin = self.steps_per_y_bin.max(1);
-        delta_steps / steps_per_y_bin
+        crate::widget::chart::heatmap::view::price_bin(
+            price,
+            anchor,
+            step_units,
+            self.steps_per_y_bin,
+        )
     }
 
     fn texture_y_index(half_h: i64, delta_bins: i64, tex_h: u32) -> Option<u32> {

@@ -413,10 +413,16 @@ impl<'a> DepthHistoryView<'a> {
         high: Price,
         mut visit: impl FnMut(DepthUpdate, &Depth),
     ) {
-        let _ = p.run_windows(self.chunks(), None, Some((low, high)), |u, d, _, _| {
-            visit(u, d);
-            ControlFlow::Continue(())
-        });
+        let _ = p.run_windows(
+            self.chunks(),
+            None,
+            Some((low, high)),
+            &mut ReplayState::default(),
+            |u, d, _, _| {
+                visit(u, d);
+                ControlFlow::Continue(())
+            },
+        );
     }
 
     pub fn at(self, time: UnixMs, step: PriceStep) -> Option<Depth> {
@@ -452,32 +458,53 @@ impl DepthCursor {
     }
 }
 
-impl DepthHistorySnapshot {
-    /// Yield only after a complete bucket. Each chunk starts with an independent checkpoint.
-    pub fn replay_slice(
+#[derive(Default)]
+struct ReplayState {
+    chunk: usize,
+    update: usize,
+    offset: ChangeOffsets,
+    depth: Depth,
+}
+
+pub struct DepthReplay {
+    snapshot: DepthHistorySnapshot,
+    bounds: Option<(Price, Price)>,
+    state: ReplayState,
+}
+
+impl DepthReplay {
+    pub fn projection(&self) -> DepthProjection {
+        self.snapshot.projection
+    }
+
+    pub fn watermark(&self) -> u64 {
+        self.snapshot.watermark
+    }
+
+    /// A slice can yield only after a complete bucket, even across checkpoints.
+    pub fn advance(
         &mut self,
-        bounds: Option<(Price, Price)>,
         mut visit: impl FnMut(DepthUpdate, &Depth) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let p = self.projection;
-        let first = self
-            .chunks
-            .partition_point(|c| c.updates.last().unwrap().time < p.start);
-        p.run_windows(
-            self.chunks[first..].iter().map(Arc::as_ref),
+        self.snapshot.projection.run_windows(
+            self.snapshot.chunks.iter().map(Arc::as_ref),
             None,
+            self.bounds,
+            &mut self.state,
+            |u, book, _, _| visit(u, book),
+        )?;
+        self.state.chunk = self.snapshot.chunks.len();
+        ControlFlow::Continue(())
+    }
+}
+
+impl DepthHistorySnapshot {
+    pub fn into_replay(self, bounds: Option<(Price, Price)>) -> DepthReplay {
+        DepthReplay {
+            snapshot: self,
             bounds,
-            |u, book, _, _| {
-                if visit(u, book).is_break() {
-                    self.projection.start = u
-                        .time
-                        .floor_to(p.interval)
-                        .saturating_add(p.interval.to_milliseconds());
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            },
-        )
+            state: ReplayState::default(),
+        }
     }
 
     /// Visit two inclusive windows with a common step and interval in one replay.
@@ -493,6 +520,7 @@ impl DepthHistorySnapshot {
             self.chunks.iter().map(Arc::as_ref),
             Some(norm),
             bounds,
+            &mut ReplayState::default(),
             |u, book, a, b| {
                 cancelled()?;
                 if a {
@@ -552,7 +580,13 @@ impl DepthProjection {
         chunks: impl Iterator<Item = &'a Chunk>,
         mut visit: impl FnMut(DepthUpdate, &Depth) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.run_windows(chunks, None, None, |u, d, _, _| visit(u, d))
+        self.run_windows(
+            chunks,
+            None,
+            None,
+            &mut ReplayState::default(),
+            |u, d, _, _| visit(u, d),
+        )
     }
 
     fn run_windows<'a>(
@@ -560,31 +594,39 @@ impl DepthProjection {
         chunks: impl Iterator<Item = &'a Chunk>,
         other: Option<Self>,
         bounds: Option<(Price, Price)>,
+        state: &mut ReplayState,
         mut visit: impl FnMut(DepthUpdate, &Depth, bool, bool) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let start = other.map_or(self.start, |p| p.start.min(self.start));
         let end = other.map_or(self.end, |p| p.end.max(self.end));
 
+        let (first, resume_at) = (state.chunk, state.update);
         let mut frames = chunks
-            .filter(|c| c.updates.last().unwrap().time >= start)
-            .flat_map(|c| c.updates.iter().enumerate().map(move |(i, u)| (c, i, *u)))
-            .take_while(|(_, _, u)| u.time <= end)
+            .enumerate()
+            .skip(first)
+            .filter(|(_, c)| c.updates.last().unwrap().time >= start)
+            .flat_map(|(index, c)| {
+                let from = if index == first { resume_at } else { 0 };
+                c.updates
+                    .iter()
+                    .enumerate()
+                    .skip(from)
+                    .map(move |(i, u)| (index, c, i, *u))
+            })
+            .take_while(|(_, _, _, u)| u.time <= end)
             .peekable();
 
-        let mut depth = Depth::default();
-        let mut offset = ChangeOffsets::default();
         let mut broken = false;
-
-        while let Some((c, i, mut u)) = frames.next() {
+        while let Some((index, c, i, mut u)) = frames.next() {
             if i == 0 {
-                depth = Depth::default();
-                offset = ChangeOffsets::default();
+                state.depth = Depth::default();
+                state.offset = ChangeOffsets::default();
             }
             if u.time < start {
                 continue;
             }
 
-            let next = frames.peek().map(|(_, _, n)| n.time);
+            let next = frames.peek().map(|(_, _, _, n)| n.time);
             let final_in = |p: Self| {
                 u.time >= p.start
                     && u.time <= p.end
@@ -603,12 +645,17 @@ impl DepthProjection {
                 continue;
             }
 
-            c.apply(&mut depth, offset, u.end, self.step, bounds);
-            offset = u.end;
+            let offset = state.offset;
+            c.apply(&mut state.depth, offset, u.end, self.step, bounds);
+            state.offset = u.end;
             if primary {
                 u.discontinuity = std::mem::take(&mut broken);
             }
-            visit(u, &depth, primary, secondary)?;
+            if visit(u, &state.depth, primary, secondary).is_break() {
+                state.chunk = index;
+                state.update = i + 1;
+                return ControlFlow::Break(());
+            }
         }
 
         ControlFlow::Continue(())

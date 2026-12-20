@@ -44,7 +44,7 @@ impl canvas::Program<Message> for IndicatorCanvas<'_> {
         let palette = theme.extended_palette();
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let latest_time = UnixMs::new(
-            (self.time.latest_bucket.max(0) as u64).saturating_mul(self.time.interval_ms),
+            (self.time.reference_bucket.max(0) as u64).saturating_mul(self.time.interval_ms),
         );
         let readout_time = self.cursor_time.unwrap_or(latest_time);
         let values =

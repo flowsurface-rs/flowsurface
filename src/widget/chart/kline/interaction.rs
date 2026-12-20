@@ -123,6 +123,7 @@ pub(super) enum DragAction {
         initial_viewport: PanelYValueRange,
     },
     XAxisScale {
+        anchor_x: f32,
         initial_world: HorizontalWorld,
         initial_right_unit: f32,
     },
@@ -197,22 +198,6 @@ pub enum SceneActivity {
     Idle,
     Pan,
     Drag,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HorizontalWheelZoomMode {
-    LiveEdge,
-    Cursor,
-}
-
-impl HorizontalWheelZoomMode {
-    pub(super) fn from_modifiers(modifiers: keyboard::Modifiers) -> Self {
-        if modifiers.intersects(keyboard::Modifiers::COMMAND) {
-            Self::Cursor
-        } else {
-            Self::LiveEdge
-        }
-    }
 }
 
 pub(super) struct LayerEffects<E> {

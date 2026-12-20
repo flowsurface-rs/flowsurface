@@ -1,8 +1,7 @@
 use crate::widget::chart::heatmap::scene::depth_grid::HeatmapPalette;
 use crate::widget::chart::heatmap::scene::pipeline::circle::CircleInstance;
 use crate::widget::chart::heatmap::scene::pipeline::rectangle::RectInstance;
-use crate::widget::chart::heatmap::scene::pipeline::{DrawItem, DrawLayer, DrawOp};
-use crate::widget::chart::heatmap::view::ViewWindow;
+use crate::widget::chart::heatmap::view::{PriceBins, VOLUME_PROFILE_WIDTH_FRACTION, ViewWindow};
 
 use data::chart::heatmap::{Config, HeatmapTrades, ProfileKind};
 use exchange::SizeUnit;
@@ -15,68 +14,9 @@ pub struct OverlayBuild {
     pub circles: Vec<CircleInstance>,
     pub rects: Vec<RectInstance>,
 
-    // Ranges into `rects` for typed layering.
     pub rect_depth_profile: std::ops::Range<u32>,
     pub rect_volume: std::ops::Range<u32>,
     pub rect_volume_profile: std::ops::Range<u32>,
-}
-
-impl OverlayBuild {
-    fn count(r: &std::ops::Range<u32>) -> u32 {
-        r.end.saturating_sub(r.start)
-    }
-
-    pub fn draw_list(&self) -> Vec<DrawItem> {
-        let mut out = Vec::new();
-
-        // Background
-        out.push(DrawItem::new(DrawLayer::HEATMAP, DrawOp::Heatmap));
-
-        // Behind circles
-        if Self::count(&self.rect_depth_profile) > 0 {
-            out.push(DrawItem::new(
-                DrawLayer::DEPTH_PROFILE,
-                DrawOp::Rects {
-                    start: self.rect_depth_profile.start,
-                    count: Self::count(&self.rect_depth_profile),
-                },
-            ));
-        }
-
-        // Circles
-        if !self.circles.is_empty() {
-            out.push(DrawItem::new(
-                DrawLayer::CIRCLES,
-                DrawOp::Circles {
-                    start: 0,
-                    count: self.circles.len() as u32,
-                },
-            ));
-        }
-
-        // Foreground overlays
-        if Self::count(&self.rect_volume) > 0 {
-            out.push(DrawItem::new(
-                DrawLayer::VOLUME,
-                DrawOp::Rects {
-                    start: self.rect_volume.start,
-                    count: Self::count(&self.rect_volume),
-                },
-            ));
-        }
-
-        if Self::count(&self.rect_volume_profile) > 0 {
-            out.push(DrawItem::new(
-                DrawLayer::VOLUME_PROFILE,
-                DrawOp::Rects {
-                    start: self.rect_volume_profile.start,
-                    count: Self::count(&self.rect_volume_profile),
-                },
-            ));
-        }
-
-        out
-    }
 }
 
 #[derive(Default)]
@@ -117,12 +57,11 @@ impl InstanceBuilder {
         self.volume_strip_scale_max_qty = None;
         self.volume_profile_scale_max_qty = None;
 
+        let bins = PriceBins::new(w, base_price, step, y_anchor);
         let circles = self.build_circles(
             w,
             trades,
-            base_price,
-            step,
-            y_anchor,
+            bins,
             scroll_ref_bucket,
             palette,
             config,
@@ -131,32 +70,19 @@ impl InstanceBuilder {
 
         let mut rects: Vec<RectInstance> = Vec::new();
 
-        let prof_start = rects.len() as u32;
-        self.build_depth_profile_rects(
-            w,
-            latest_depth,
-            base_price,
-            step,
-            y_anchor,
-            palette,
-            &mut rects,
-        );
+        self.build_depth_profile_rects(w, latest_depth, bins, palette, &mut rects);
         let prof_end = rects.len() as u32;
 
-        let vol_start = rects.len() as u32;
         if show_volume_strip {
             self.build_volume_strip_rects(w, trades, scroll_ref_bucket, palette, &mut rects);
         }
         let vol_end = rects.len() as u32;
 
-        let tp_start = rects.len() as u32;
         if let Some(kind) = profile_kind {
             self.build_volume_profile_rects(
                 w,
                 trades,
-                base_price,
-                step,
-                y_anchor,
+                bins,
                 latest_time,
                 kind,
                 palette,
@@ -168,9 +94,9 @@ impl InstanceBuilder {
         OverlayBuild {
             circles,
             rects,
-            rect_depth_profile: prof_start..prof_end,
-            rect_volume: vol_start..vol_end,
-            rect_volume_profile: tp_start..tp_end,
+            rect_depth_profile: 0..prof_end,
+            rect_volume: prof_end..vol_end,
+            rect_volume_profile: vol_end..tp_end,
         }
     }
 
@@ -178,21 +104,14 @@ impl InstanceBuilder {
         &mut self,
         w: &ViewWindow,
         trades: &HeatmapTrades,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
+        bins: PriceBins,
         latest_time: u64,
         profile_kind: &ProfileKind,
         palette: &HeatmapPalette,
         rects: &mut Vec<RectInstance>,
     ) {
-        if w.volume_profile_max_width <= 0.0 {
-            return;
-        }
-
-        let min_rel_y_bin = w.y_bin_for_price_texture_aligned(w.lowest, base_price, step, y_anchor);
-        let max_rel_y_bin =
-            w.y_bin_for_price_texture_aligned(w.highest, base_price, step, y_anchor);
+        let min_rel_y_bin = bins.index(w.lowest);
+        let max_rel_y_bin = bins.index(w.highest);
         if max_rel_y_bin < min_rel_y_bin {
             return;
         }
@@ -227,8 +146,7 @@ impl InstanceBuilder {
             .range(UnixMs::new(earliest_profile_time)..=UnixMs::new(latest_profile_time))
         {
             for t in dp.grouped_trades.iter() {
-                let rel_y_bin =
-                    w.y_bin_for_price_texture_aligned(t.price, base_price, step, y_anchor);
+                let rel_y_bin = bins.index(t.price);
                 let idx = rel_y_bin - min_rel_y_bin;
                 if idx < 0 || idx >= len as i64 {
                     continue;
@@ -255,45 +173,28 @@ impl InstanceBuilder {
 
         for i in 0..len {
             let rel_y_bin = min_rel_y_bin + i as i64;
-            let y_world = w.y_center_for_bin(rel_y_bin);
+            let y_px = bins.center(rel_y_bin);
 
             let buy_qty = self.volume_profile_bid_acc[i];
             let sell_qty = self.volume_profile_ask_acc[i];
-            let total = buy_qty + sell_qty;
+            let sell_w = sell_qty.to_f32_lossy() / max_total_f32 * VOLUME_PROFILE_WIDTH_FRACTION;
+            let buy_w = buy_qty.to_f32_lossy() / max_total_f32 * VOLUME_PROFILE_WIDTH_FRACTION;
 
-            if total.is_zero() {
-                continue;
-            }
-
-            let buy_qty_f32 = buy_qty.to_f32_lossy();
-            let sell_qty_f32 = sell_qty.to_f32_lossy();
-            let total_f32 = total.to_f32_lossy();
-
-            let total_w = (total_f32 / max_total_f32) * w.volume_profile_max_width;
-            if total_w <= 0.0 {
-                continue;
-            }
-            let buy_w = total_w * (buy_qty_f32 / total_f32);
-            let sell_w = total_w * (sell_qty_f32 / total_f32);
-
-            let mut x = w.left_edge_world;
-
-            if !sell_qty.is_zero() && sell_w > 0.0 {
+            if sell_w > 0.0 {
                 rects.push(RectInstance::volume_profile_split_bar(
-                    y_world,
+                    y_px,
                     sell_w,
-                    x,
+                    0.0,
                     w,
                     palette.sell_rgb,
                 ));
-                x += sell_w;
             }
 
-            if !buy_qty.is_zero() && buy_w > 0.0 {
+            if buy_w > 0.0 {
                 rects.push(RectInstance::volume_profile_split_bar(
-                    y_world,
+                    y_px,
                     buy_w,
-                    x,
+                    sell_w,
                     w,
                     palette.buy_rgb,
                 ));
@@ -305,9 +206,7 @@ impl InstanceBuilder {
         &self,
         w: &ViewWindow,
         trades: &HeatmapTrades,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
+        bins: PriceBins,
         ref_bucket: i64,
         palette: &HeatmapPalette,
         config: &Config,
@@ -317,7 +216,7 @@ impl InstanceBuilder {
         let mut max_qty = Qty::ZERO;
         let size_in_quote_ccy = exchange::unit::qty::volume_size_unit() == SizeUnit::Quote;
         let trade_size_filter = config.trade_size_filter.max(0.0);
-        let fallback_radius_px = (0.5 * w.row_h * w.cam_scale).max(CircleInstance::R_MIN_PX);
+        let fallback_radius_px = (0.5 * w.row_h).max(CircleInstance::R_MIN_PX);
 
         for (bucket_time, dp) in trades
             .datapoints
@@ -352,10 +251,7 @@ impl InstanceBuilder {
                 trade,
                 bucket,
                 ref_bucket,
-                base_price,
-                step,
-                y_anchor,
-                w,
+                bins.center(bins.index(trade.price)),
                 palette,
                 max_qty,
                 config.trade_size_scale,
@@ -370,9 +266,7 @@ impl InstanceBuilder {
         &mut self,
         w: &ViewWindow,
         latest_depth: impl IntoIterator<Item = (Price, Qty, bool)>,
-        base_price: Price,
-        step: PriceStep,
-        y_anchor: Option<Price>,
+        bins: PriceBins,
         palette: &HeatmapPalette,
         rects: &mut Vec<RectInstance>,
     ) {
@@ -380,9 +274,8 @@ impl InstanceBuilder {
             return;
         }
 
-        let min_rel_y_bin = w.y_bin_for_price_texture_aligned(w.lowest, base_price, step, y_anchor);
-        let max_rel_y_bin =
-            w.y_bin_for_price_texture_aligned(w.highest, base_price, step, y_anchor);
+        let min_rel_y_bin = bins.index(w.lowest);
+        let max_rel_y_bin = bins.index(w.highest);
         if max_rel_y_bin < min_rel_y_bin {
             return;
         }
@@ -401,7 +294,7 @@ impl InstanceBuilder {
                 continue;
             }
 
-            let rel_y_bin = w.y_bin_for_price_texture_aligned(price, base_price, step, y_anchor);
+            let rel_y_bin = bins.index(price);
             let idx = rel_y_bin - min_rel_y_bin;
             if idx < 0 || idx >= len as i64 {
                 continue;
@@ -426,7 +319,7 @@ impl InstanceBuilder {
 
         for i in 0..len {
             let rel_y_bin = min_rel_y_bin + i as i64;
-            let y = w.y_center_for_bin(rel_y_bin);
+            let y = bins.center(rel_y_bin);
 
             for (is_bid, qty) in [
                 (true, self.depth_profile_bid_acc[i]),
@@ -452,8 +345,7 @@ impl InstanceBuilder {
         if w.volume_area_max_height <= 0.0 {
             return;
         }
-        let cols_per_x_bin =
-            super::scene::pipeline::rectangle::bar_buckets(w.cam_scale * w.column_width_world);
+        let cols_per_x_bin = super::scene::pipeline::rectangle::bar_buckets(w.column_width_px);
 
         let start_bucket = (w.earliest / w.aggr_time) as i64;
         let latest_bucket = (w.latest_vis / w.aggr_time) as i64;

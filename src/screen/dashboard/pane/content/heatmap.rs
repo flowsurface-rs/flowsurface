@@ -4,13 +4,17 @@ use crate::widget::chart::heatmap::{
     self as heatmap_widget, DEFAULT_Y_AXIS_GUTTER, HeatmapShaderWidget, InstanceBuilder,
     scene::{
         Scene,
+        ZoomAxis::{Horizontal, Vertical},
         depth_grid::{GridRing, HeatmapPalette},
     },
     ui::{
-        CanvasCaches, CanvasInvalidation, axisx::AxisXLabelCanvas, axisy::AxisYLabelCanvas,
+        CanvasCaches, CanvasInvalidation,
+        Motion::{self, Axis, Both},
+        axisx::AxisXLabelCanvas,
+        axisy::AxisYLabelCanvas,
         overlay::OverlayCanvas,
     },
-    view::{self, ViewConfig, ViewInputs, ViewWindow},
+    view::{self, ViewInputs, ViewWindow},
 };
 
 use super::super::BackgroundJob;
@@ -33,17 +37,8 @@ use exchange::{TickerInfo, UnixMs};
 
 use std::time::Instant;
 
-// Volume strip
-const STRIP_HEIGHT_FRAC: f32 = 0.10;
-
 // Debounce heavy CPU rebuilds (notably `rebuild_from_historical`) during interaction
 const REBUILD_DEBOUNCE_MS: u64 = 250;
-
-// Volume profile width as % of viewport width
-const VOLUME_PROFILE_WIDTH_PCT: f32 = 0.10;
-
-// Depth profile width in pixels fixed
-const DEPTH_PROFILE_WIDTH_PX: f32 = 160.0;
 
 pub type Message = heatmap_widget::Message;
 
@@ -118,6 +113,7 @@ pub struct HeatmapShader {
     depth_grid: GridRing,
     depth_norm: view::DepthNormCache,
     data_gen: u64,
+    last_overlay_frame: Option<(u64, ViewWindow)>,
     qty_scale: f32,
     rebuild_policy: view::RebuildPolicy,
     indicators: HeatmapIndicators,
@@ -180,9 +176,19 @@ impl HeatmapShader {
             depth_grid: GridRing::default(),
             depth_norm: view::DepthNormCache::new(),
             data_gen: 1,
+            last_overlay_frame: None,
             rebuild_policy: view::RebuildPolicy::Idle,
             anchor: view::Anchor::default(),
             config: config.unwrap_or_default(),
+        }
+    }
+
+    fn finish_navigation(&mut self, motion: Motion) {
+        self.canvas_invalidation.mark_motion(motion);
+        let resumed = motion != Axis(Vertical) && self.try_resume_if_x0_visible();
+        self.try_rebuild_instances();
+        if !resumed {
+            self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
         }
     }
 
@@ -202,134 +208,41 @@ impl HeatmapShader {
 
                 self.rebuild_policy = self.rebuild_policy.promote_to_immediate();
             }
-            Message::DragZoomAxisXKeepAnchor {
-                factor,
-                anchor_screen_x,
-                viewport_w,
-            } => {
-                self.scene.zoom_column_world_keep_screen_anchor(
-                    factor,
-                    anchor_screen_x,
-                    viewport_w,
-                );
-                self.canvas_invalidation.mark_axis_x_motion();
-
-                let resumed = self.try_resume_if_x0_visible();
-                self.try_rebuild_instances();
-                if !resumed {
-                    self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                }
-            }
             Message::PanDeltaPx(delta_px) => {
-                let cam_scale = self.scene.camera.scale();
-
-                let dx_world = delta_px.x / cam_scale;
-                let dy_world = delta_px.y / cam_scale;
-
-                self.scene.camera.offset[0] -= dx_world;
-                self.scene.camera.offset[1] -= dy_world;
-                self.canvas_invalidation.mark_axes_motion();
-
-                let resumed = self.try_resume_if_x0_visible();
-                self.try_rebuild_instances();
-                if !resumed {
-                    self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                }
-            }
-            Message::ZoomAt { factor, cursor } => {
-                let Some(size) = self.viewport_size_px() else {
-                    return;
+                self.scene.camera.offset_px[0] -= delta_px.x;
+                self.scene.camera.offset_px[1] -= delta_px.y;
+                let motion = match (delta_px.x != 0., delta_px.y != 0.) {
+                    (true, true) => Both,
+                    (true, false) => Axis(Horizontal),
+                    (false, true) => Axis(Vertical),
+                    (false, false) => return,
                 };
-
-                let current_scale = self.scene.camera.scale();
-                let desired_scale = current_scale * factor;
-
-                let Some((min_scale, max_scale)) = self.scene.cell.camera_scale_bounds_for_pixels()
-                else {
-                    return;
-                };
-
-                let target_scale = desired_scale.clamp(min_scale, max_scale);
-
-                self.scene.camera.zoom_at_cursor_to_scale(
-                    target_scale,
-                    cursor.x,
-                    cursor.y,
-                    size.width,
-                    size.height,
-                );
-                self.canvas_invalidation.mark_axes_motion();
-
-                let resumed = self.try_resume_if_x0_visible();
-                self.try_rebuild_instances();
-                self.force_rebuild_if_ybin_changed();
-
-                if !resumed {
-                    self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                }
+                self.finish_navigation(motion);
             }
-            Message::ScrolledAxisY {
-                factor,
-                cursor_y,
-                viewport_h,
+            Message::Zoom {
+                axis,
+                target,
+                anchor,
             } => {
-                self.scene.zoom_row_h_at(factor, cursor_y, viewport_h);
-                self.canvas_invalidation.mark_axis_y_motion();
-
-                self.try_rebuild_instances();
-                self.force_rebuild_if_ybin_changed();
-
-                self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-            }
-            Message::ScrolledAxisX {
-                factor,
-                cursor_x,
-                viewport_w,
-            } => {
-                self.scene
-                    .zoom_column_world_at(factor, cursor_x, viewport_w);
-                self.canvas_invalidation.mark_axis_x_motion();
-
-                let resumed = self.try_resume_if_x0_visible();
-                self.try_rebuild_instances();
-                if !resumed {
-                    self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
+                if let Some(size) = self.viewport_size_px()
+                    && self.scene.zoom_at(axis, target, anchor, size)
+                {
+                    self.finish_navigation(Axis(axis));
                 }
             }
-            Message::AxisYDoubleClicked => {
-                self.scene.camera.offset[1] = 0.0;
-                self.canvas_invalidation.mark_axis_y_motion();
-
-                self.try_rebuild_instances();
-                self.force_rebuild_if_ybin_changed();
-
-                self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-            }
-            Message::AxisXDoubleClicked => {
-                if let Some(size) = self.viewport_size_px() {
-                    self.scene.camera.reset_to_live_edge(size.width, false);
-                    self.scene.set_default_column_width();
-                    self.canvas_invalidation.mark_axis_x_motion();
-
-                    let resumed = self.try_resume_if_x0_visible();
-                    self.try_rebuild_instances();
-                    if !resumed {
-                        self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                    }
+            Message::ResetAxis(axis) => {
+                match axis {
+                    Horizontal if self.viewport.is_none() => return,
+                    Horizontal => self.scene.camera.reset_to_live_edge(false),
+                    Vertical => self.scene.camera.offset_px[1] = 0.0,
                 }
+                self.scene.cell.reset(axis);
+                self.finish_navigation(Axis(axis));
             }
             Message::PauseBtnClicked => {
-                if let Some(size) = self.viewport_size_px() {
-                    self.scene.camera.reset_to_live_edge(size.width, true);
-                    self.canvas_invalidation.mark_axes_motion();
-
-                    let resumed = self.try_resume_if_x0_visible();
-
-                    self.try_rebuild_instances();
-
-                    if !resumed {
-                        self.rebuild_policy = self.rebuild_policy.mark_input(Instant::now());
-                    }
+                if self.viewport.is_some() {
+                    self.scene.camera.reset_to_live_edge(true);
+                    self.finish_navigation(Both);
                 }
             }
             Message::CursorMoved(pos) => {
@@ -358,19 +271,10 @@ impl HeatmapShader {
         let is_paused = self.anchor.is_paused();
 
         let time = self.time_view();
-        let render_base_price = self.anchor.effective_base_price(self.base_price);
 
-        let overlay_geometry = self.viewport.and_then(|vp| {
-            view::OverlayGeometry::compute(
-                &self.scene.camera,
-                vp.size(),
-                view::OverlayGeometryConfig {
-                    depth_profile_col_width_px: DEPTH_PROFILE_WIDTH_PX,
-                    volume_strip_height_pct: STRIP_HEIGHT_FRAC,
-                    volume_profile_width_pct: VOLUME_PROFILE_WIDTH_PCT,
-                },
-            )
-        });
+        let overlay_geometry = self
+            .viewport
+            .and_then(|vp| view::OverlayGeometry::compute(&self.scene.camera, vp.size()));
 
         let x_axis = AxisXLabelCanvas {
             linked_time: None,
@@ -379,18 +283,18 @@ impl HeatmapShader {
             timezone,
             plot_bounds: self.viewport,
             is_paused,
-            is_x0_visible: self
-                .viewport
-                .map(|vp| self.scene.profile_start_visible_x0(vp.size())),
         };
         let y_axis = self.y_axis();
 
         let overlay = OverlayCanvas {
             scene: &self.scene,
             depth_grid: &self.depth_grid,
-            base_price: render_base_price,
-            step: self.step,
-            scroll_ref_bucket,
+            // Tooltip sampling uses the same relative bucket origin as the depth texture.
+            time: view::TimeView {
+                reference_bucket: scroll_ref_bucket,
+                origin: self.scene.params.origin_x(),
+                ..time
+            },
             qty_scale: self.qty_scale,
             tooltip_cache: &self.canvas_caches.overlay,
             scale_labels_cache: &self.canvas_caches.scale_labels,
@@ -438,7 +342,7 @@ impl HeatmapShader {
         let pos = self.cursor_pos?;
         let plot = self.viewport?;
         let price = (pos.y < plot.height)
-            .then(|| self.y_axis().price_at_y(pos.y, plot))
+            .then(|| self.price_view()?.price_at_y(pos.y, plot.height))
             .flatten();
 
         Some(LinkedCrosshair {
@@ -452,11 +356,18 @@ impl HeatmapShader {
         let interval_ms = self.trades.interval.to_milliseconds();
         view::TimeView {
             camera: &self.scene.camera,
-            latest_bucket: (self.anchor.render_latest_time() / interval_ms) as i64,
+            reference_bucket: (self.anchor.render_latest_time() / interval_ms) as i64,
             interval_ms,
-            column_world: self.scene.cell.width_world(),
-            phase: self.anchor.x_phase_bucket(),
+            column_px: self.scene.cell.width_px(),
+            origin: self.anchor.x_phase_bucket(),
         }
+    }
+
+    fn price_view(&self) -> Option<view::PriceView<'_>> {
+        Some(self.scene.price_view(
+            self.anchor.effective_base_price(self.base_price)?,
+            self.step,
+        ))
     }
 
     fn y_axis(&self) -> AxisYLabelCanvas<'_> {
@@ -465,10 +376,7 @@ impl HeatmapShader {
             cache: &self.canvas_caches.y_axis,
             plot_bounds: self.viewport,
             is_paused: self.anchor.is_paused(),
-            camera: &self.scene.camera,
-            base_price: self.anchor.effective_base_price(self.base_price),
-            step: self.step,
-            row_h: self.scene.cell.height_world(),
+            prices: self.price_view(),
             label_precision: self.ticker_info.min_ticksize,
         }
     }
@@ -476,8 +384,11 @@ impl HeatmapShader {
     pub fn update_theme(&mut self, theme: &iced_core::Theme) {
         let palette = HeatmapPalette::from_theme(theme);
         self.palette = Some(palette);
+        self.last_overlay_frame = None;
 
-        self.scene.sync_palette(self.palette.as_ref());
+        self.scene
+            .params
+            .set_palette_rgb(palette.bid_rgb, palette.ask_rgb);
         self.canvas_invalidation.mark_all();
     }
 
@@ -560,33 +471,9 @@ impl HeatmapShader {
         let old_base = self.anchor.effective_base_price(self.base_price);
         let old_ms = self.trades.interval.to_milliseconds();
         let new_ms = interval.to_milliseconds();
-        self.scene.camera.offset[0] *= old_ms as f32 / new_ms as f32;
-        self.scene.camera.offset[1] *= self.step.units as f32 / step.units as f32;
-        match &mut self.anchor {
-            view::Anchor::Live {
-                scroll_ref_bucket,
-                render_latest_time,
-                x_phase_bucket,
-            }
-            | view::Anchor::Paused {
-                scroll_ref_bucket,
-                render_latest_time,
-                x_phase_bucket,
-                ..
-            } => {
-                let time = render_latest_time
-                    .saturating_add((*x_phase_bucket * old_ms as f32).round() as u64);
-                *render_latest_time = time / new_ms * new_ms;
-                *scroll_ref_bucket = (time / new_ms) as i64;
-                *x_phase_bucket = (time % new_ms) as f32 / new_ms as f32;
-            }
-        }
-        if let view::Anchor::Paused {
-            frozen_base_price, ..
-        } = &mut self.anchor
-        {
-            *frozen_base_price = frozen_base_price.map(|price| price.round_to_step(step));
-        }
+        self.scene.camera.offset_px[0] *= old_ms as f32 / new_ms as f32;
+        self.scene.camera.offset_px[1] *= self.step.units as f32 / step.units as f32;
+        self.anchor.change_basis(old_ms, new_ms, step);
         self.reconstruction.request();
         self.basis = basis;
         self.step = step;
@@ -599,8 +486,9 @@ impl HeatmapShader {
         if let (Some(old), Some(new)) =
             (old_base, self.anchor.effective_base_price(self.base_price))
         {
-            self.scene.camera.offset[1] += (new.units - old.units) as f32 / self.step.units as f32
-                * self.scene.cell.height_world();
+            self.scene.camera.offset_px[1] += (new.units - old.units) as f32
+                / self.step.units as f32
+                * self.scene.cell.height_px();
         }
 
         self.canvas_invalidation.apply(&self.canvas_caches);
@@ -772,7 +660,7 @@ impl HeatmapShader {
         let prev_effective_base = self.anchor.effective_base_price(self.base_price);
 
         let paused = self.anchor.is_paused();
-        let is_interacting = matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. });
+        let is_interacting = self.rebuild_policy.is_interacting();
 
         let aggr_interval = self.trades.interval;
         let aggr_time = aggr_interval.to_milliseconds();
@@ -782,8 +670,7 @@ impl HeatmapShader {
         if let Some((bid, ask)) = update.best_bid.zip(update.best_ask) {
             let mid = (bid + ask) / 2;
             let mid_rounded = mid.round_to_step(self.step);
-            self.anchor
-                .apply_mid_price(mid_rounded, &mut self.base_price);
+            self.base_price = Some(mid_rounded);
         }
 
         self.anchor
@@ -1056,13 +943,6 @@ impl HeatmapShader {
         let latest_time = self.latest_time?.as_u64();
         let base_price = self.anchor.effective_base_price(self.base_price)?;
 
-        let cfg = ViewConfig {
-            depth_profile_col_width_px: DEPTH_PROFILE_WIDTH_PX,
-            volume_strip_height_pct: STRIP_HEIGHT_FRAC,
-            volume_profile_width_pct: VOLUME_PROFILE_WIDTH_PCT,
-            max_steps_per_y_bin: i64::from(self.depth_grid.tex_h()),
-        };
-
         let latest_render = self.anchor.effective_render_latest_time(latest_time);
         let latest_data_for_view = if self.anchor.is_paused() && latest_render > 0 {
             latest_render
@@ -1077,9 +957,10 @@ impl HeatmapShader {
             base_price,
             step: self.step,
             cell: self.scene.cell,
+            max_steps_per_y_bin: i64::from(self.depth_grid.tex_h()),
         };
 
-        ViewWindow::compute(cfg, &self.scene.camera, viewport_size, input)
+        ViewWindow::compute(&self.scene.camera, viewport_size, input)
     }
 
     /// Rebuild only CPU overlay instances (profile/volume/trades). This is intended to be
@@ -1101,20 +982,14 @@ impl HeatmapShader {
             None => return,
         };
 
-        // Keep trade-profile fade params synchronized with the same window used for
-        // instance building so overlay labels anchor to current geometry immediately.
-        self.scene.params.set_trade_fade(w);
+        self.scene
+            .params
+            .set_profile_fade(self.indicators.config().volume_profile.is_some());
 
         // If we are interacting (debounced), keep overlays on the *same* y-binning
         let mut effective_window = *w;
-        if matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. }) {
-            let heatmap_steps_per_y_bin: i64 = self.scene.params.steps_per_y_bin();
-
-            if effective_window.steps_per_y_bin != heatmap_steps_per_y_bin {
-                effective_window.steps_per_y_bin = heatmap_steps_per_y_bin;
-                effective_window.y_bin_h_world =
-                    effective_window.row_h * (heatmap_steps_per_y_bin as f32);
-            }
+        if self.rebuild_policy.is_interacting() {
+            effective_window.steps_per_y_bin = self.scene.params.steps_per_y_bin();
         }
 
         let latest_depth =
@@ -1139,11 +1014,8 @@ impl HeatmapShader {
                 .is_enabled(HeatmapIndicator::Volume),
         );
 
-        let draw_list = built.draw_list();
-
-        self.scene.set_circles(built.circles);
-        self.scene.set_rectangles(built.rects);
-        self.scene.set_draw_list(draw_list);
+        self.scene.set_overlays(built);
+        self.last_overlay_frame = Some((self.data_gen, *w));
         self.canvas_invalidation.mark_overlay_scale_labels();
     }
 
@@ -1201,7 +1073,7 @@ impl HeatmapShader {
             self.data_gen = self.data_gen.wrapping_add(1);
         }
 
-        self.scene.sync_heatmap_texture(
+        self.scene.params.sync_heatmap_texture(
             &self.depth_grid,
             base_price,
             self.step,
@@ -1215,25 +1087,6 @@ impl HeatmapShader {
             .sync_heatmap_upload_from_grid(&mut self.depth_grid, need_full_rebuild);
 
         self.rebuild_instances(&w);
-    }
-
-    /// If the y-binning (steps_per_y_bin) would change, we must rebuild the heatmap texture.
-    fn force_rebuild_if_ybin_changed(&mut self) {
-        if matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. }) {
-            return;
-        }
-
-        let Some(viewport_size) = self.viewport_size_px() else {
-            return;
-        };
-        let Some(w) = self.compute_view_window(viewport_size) else {
-            return;
-        };
-
-        let cur_steps_per_y_bin: i64 = self.scene.params.steps_per_y_bin();
-        if w.steps_per_y_bin != cur_steps_per_y_bin {
-            self.rebuild_policy = self.rebuild_policy.promote_to_immediate();
-        }
     }
 
     fn viewport_size_px(&self) -> Option<iced::Size<f32>> {
@@ -1259,7 +1112,9 @@ impl HeatmapShader {
         let Some(recenter_target) = self.scene.price_at_center(base_price, self.step) else {
             return;
         };
-        self.scene.params.set_trade_fade(w);
+        self.scene
+            .params
+            .set_profile_fade(self.indicators.config().volume_profile.is_some());
         if !self.resume.is_idle() {
             if !self.advance_resume(history, w, recenter_target) {
                 return;
@@ -1286,7 +1141,7 @@ impl HeatmapShader {
         };
 
         self.scene.params.set_origin_x(origin_x);
-        self.scene.sync_heatmap_texture(
+        self.scene.params.sync_heatmap_texture(
             &self.depth_grid,
             base_price,
             self.step,
@@ -1296,20 +1151,22 @@ impl HeatmapShader {
             scroll_ref_bucket,
         );
 
-        let (do_overlays, do_full, next_policy) =
-            self.rebuild_policy.decide(now_i, REBUILD_DEBOUNCE_MS);
-
-        if do_overlays {
-            self.rebuild_instances(w);
-        }
-        if do_full {
+        if self
+            .rebuild_policy
+            .full_rebuild_due(now_i, REBUILD_DEBOUNCE_MS)
+        {
             self.rebuild_all(*w, history, recenter_target);
+            self.rebuild_policy = view::RebuildPolicy::Idle;
+        } else if self.rebuild_policy.is_interacting()
+            && self.last_overlay_frame != Some((self.data_gen, *w))
+        {
+            // Input and trade updates build immediately. Frames only need to catch up
+            // with depth changes or a moving time window during the debounce.
+            self.rebuild_instances(w);
         }
 
         self.scene
             .sync_heatmap_upload_from_grid(&mut self.depth_grid, false);
-
-        self.rebuild_policy = next_policy;
 
         self.update_depth_norm_and_params(*w, now_i, history);
     }
@@ -1321,7 +1178,7 @@ impl HeatmapShader {
         history: DepthHistoryView<'_>,
     ) {
         let latest_incl = w.latest_vis.saturating_add(w.aggr_time);
-        let is_interacting = matches!(self.rebuild_policy, view::RebuildPolicy::Debounced { .. });
+        let is_interacting = self.rebuild_policy.is_interacting();
 
         let norm_gen = if is_interacting || self.anchor.is_paused() {
             self.data_gen
@@ -1360,15 +1217,12 @@ impl HeatmapShader {
             return false;
         }
 
-        let resumed = self.anchor.resume_to_live();
-        if resumed {
-            let (frame_time, _) = self.clock.time_at(Instant::now());
-            self.anchor
-                .snap_live_timing(frame_time, self.trades.interval.to_milliseconds());
-            self.auto_update_anchor(view::FollowStateChange::ResumedToLive);
-        }
-
-        resumed
+        let (frame_time, _) = self.clock.time_at(Instant::now());
+        let change = self
+            .anchor
+            .resume_to_live(frame_time, self.trades.interval.to_milliseconds());
+        self.auto_update_anchor(change);
+        change == view::FollowStateChange::ResumedToLive
     }
 
     fn update_live_ring_and_scene(&mut self, depth: &Depth, rounded_t: u64, is_interacting: bool) {
@@ -1421,7 +1275,7 @@ impl HeatmapShader {
         if state_change == view::FollowStateChange::ResumedToLive
             && !self.reconstruction.is_active()
         {
-            self.scene.set_draw_list(Vec::new());
+            self.scene.hide();
             self.resume = resume::Resume::Requested;
         } else if !self.resume.is_idle() {
             self.resume = Default::default();

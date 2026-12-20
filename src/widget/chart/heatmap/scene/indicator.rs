@@ -1,5 +1,6 @@
 use super::{
     camera::CameraUniform,
+    pipeline::InstanceBuffer,
     pipeline::rectangle::{self, RECT_INDICES, RECT_VERTICES, RectInstance, RectXLayout},
     uniform::{GpuUniforms, ParamsUniform},
 };
@@ -139,18 +140,16 @@ impl Panel {
         let tick = ticker.min_ticksize;
         let scale = kind.value_scale(indicators.config(), ticker);
 
-        let pixels_per_bucket = time.column_world * time.camera.scale();
+        let pixels_per_bucket = time.column_px;
         let min_group_pixels = 3.0;
         let buckets = (min_group_pixels
             / (pixels_per_bucket * pixel_ratio.value()).max(f32::EPSILON))
         .ceil()
         .clamp(1.0, rectangle::MAX_BAR_BUCKETS as f32) as u64;
 
-        let first =
-            time.time_at_x(0.0, bounds.width).as_u64() / time.interval_ms / buckets * buckets;
-        let last = time.time_at_x(bounds.width, bounds.width).as_u64() / time.interval_ms / buckets
-            * buckets;
-        let latest = time.latest_bucket.max(0) as u64;
+        let first = time.bucket_at_x(0.0, bounds.width) / buckets * buckets;
+        let last = time.bucket_at_x(bounds.width, bounds.width) / buckets * buckets;
+        let latest = time.reference_bucket.max(0) as u64;
 
         let colors =
             crate::widget::chart::heatmap::panel_colors(kind, theme).map(iced::Color::into_linear);
@@ -251,19 +250,22 @@ impl Panel {
             f64::from(bounds.height) * f64::from(pixel_ratio.value()),
         );
         let normalization_max = prepared.max.unwrap_or(1.0);
+        let pixels_per_unit;
         if let Some(range) = range {
-            camera.a[1] = (f64::from(bounds.height) * normalization_max / range.span()) as f32;
-            camera.a[3] = -(range.min_value() * 0.5 / normalization_max
-                + range.max_value() * 0.5 / normalization_max) as f32;
+            pixels_per_unit = (f64::from(bounds.height) * normalization_max / range.span()) as f32;
+            camera.center_px[1] = -(range.min_value() * 0.5 / normalization_max
+                + range.max_value() * 0.5 / normalization_max)
+                as f32;
         } else {
-            camera.a[1] = bounds.height.max(f32::EPSILON);
-            camera.a[3] = -0.5;
+            pixels_per_unit = bounds.height.max(f32::EPSILON);
+            camera.center_px[1] = -0.5;
         }
 
         let mut params = ParamsUniform::default();
-        params.set_cell_world(time.column_world, 1.0);
+        camera.center_px[1] *= pixels_per_unit;
+        params.set_cell_px(time.column_px, pixels_per_unit);
         params.set_palette_rgba(colors[0], colors[1]);
-        params.set_origin_x((latest as i64 - first as i64) as f32 + time.phase);
+        params.set_origin_x((latest as i64 - first as i64) as f32 + time.origin);
 
         (
             Primitive {
@@ -291,9 +293,7 @@ pub struct Primitive {
 
 struct PanelGpu {
     lifetime: Weak<()>,
-    instances: wgpu::Buffer,
-    capacity: usize,
-    generation: Option<u64>,
+    instances: InstanceBuffer<RectInstance>,
     uniforms: GpuUniforms,
 }
 
@@ -346,17 +346,14 @@ impl shader::Primitive for Primitive {
         _: &shader::Viewport,
     ) {
         let mut camera = self.camera;
-        camera.b[3] = bounds.x;
+        camera.origin_x = bounds.x;
 
         let gpu = pipeline.panels.entry(self.id).or_insert_with(|| {
             let uniforms = GpuUniforms::new(device, &pipeline.layout, camera, self.params);
 
-            let capacity = self.instances.len().max(1).next_power_of_two();
             PanelGpu {
                 lifetime: Arc::downgrade(&self.lifetime),
-                instances: instance_buffer(device, capacity),
-                capacity,
-                generation: None,
+                instances: InstanceBuffer::new(device, self.instances.len()),
                 uniforms,
             }
         });
@@ -364,18 +361,8 @@ impl shader::Primitive for Primitive {
         gpu.uniforms.update_camera(queue, &camera);
         gpu.uniforms.update_params(queue, &self.params);
 
-        if gpu.generation != Some(self.generation) {
-            if self.instances.len() > gpu.capacity {
-                gpu.capacity = self.instances.len().next_power_of_two();
-                gpu.instances = instance_buffer(device, gpu.capacity);
-            }
-
-            if !self.instances.is_empty() {
-                queue.write_buffer(&gpu.instances, 0, bytemuck::cast_slice(&self.instances));
-            }
-
-            gpu.generation = Some(self.generation);
-        }
+        gpu.instances
+            .upload(device, queue, &self.instances, self.generation);
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -388,7 +375,7 @@ impl shader::Primitive for Primitive {
         pass.set_pipeline(&pipeline.pipeline);
         pass.set_bind_group(0, &gpu.uniforms.bind_group, &[]);
         pass.set_vertex_buffer(0, pipeline.vertices.slice(..));
-        pass.set_vertex_buffer(1, gpu.instances.slice(..));
+        pass.set_vertex_buffer(1, gpu.instances.buffer.slice(..));
         pass.set_index_buffer(pipeline.indices.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(
             0..RECT_INDICES.len() as u32,
@@ -397,13 +384,4 @@ impl shader::Primitive for Primitive {
         );
         true
     }
-}
-
-fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("indicator bars"),
-        size: (capacity * std::mem::size_of::<RectInstance>()) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
 }

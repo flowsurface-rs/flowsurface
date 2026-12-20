@@ -12,9 +12,10 @@ pub const MAX_BAR_BUCKETS: i64 = 4096;
 #[repr(u32)]
 #[derive(Clone, Copy)]
 pub enum RectXLayout {
-    Absolute = 0,
+    VolumeProfile = 0,
     VolumeBar = 1,
     IndicatorPair = 2,
+    DepthProfile = 3,
     PixelBar = 4,
 }
 
@@ -38,26 +39,23 @@ impl RectInstance {
 
     const VOLUME_PROFILE_ALPHA: f32 = 1.0;
 
-    fn extent_and_subpx_alpha(raw_world: f32, cam_scale: f32) -> (f32, f32) {
-        let raw_world = raw_world.max(0.0);
-        if raw_world <= 0.0 {
+    fn extent_and_subpx_alpha(raw_px: f32) -> (f32, f32) {
+        let raw_px = raw_px.max(0.0);
+        if raw_px <= 0.0 {
             return (0.0, 0.0);
         }
 
-        let sx = cam_scale.max(1e-6);
-        let raw_px = raw_world * sx;
-
         if raw_px >= MIN_BAR_PX {
-            return (raw_world, 1.0);
+            return (raw_px, 1.0);
         }
 
-        let draw_world = MIN_BAR_PX / sx;
+        let draw_px = MIN_BAR_PX;
         let subpx_alpha = (raw_px / MIN_BAR_PX).clamp(0.0, 1.0);
-        (draw_world, subpx_alpha)
+        (draw_px, subpx_alpha)
     }
 
     pub fn depth_profile_bar(
-        y_world: f32,
+        y_px: f32,
         qty: Qty,
         max_qty: Qty,
         is_bid: bool,
@@ -65,9 +63,9 @@ impl RectInstance {
         palette: &HeatmapPalette,
     ) -> Self {
         let t = (qty.to_f64() / max_qty.to_scale_or_one()).clamp(0.0, 1.0) as f32;
-        let raw_w_world = t * w.depth_profile_max_width;
-        let (w_world, subpx_alpha) = Self::extent_and_subpx_alpha(raw_w_world, w.cam_scale);
-        let center_x = 0.5 * w_world;
+        let raw_w_px = t * w.depth_profile_max_width;
+        let (w_px, subpx_alpha) = Self::extent_and_subpx_alpha(raw_w_px);
+        let center_x = 0.5 * w_px;
 
         let rgb = if is_bid {
             palette.bid_rgb
@@ -76,12 +74,12 @@ impl RectInstance {
         };
 
         Self {
-            position: [center_x, y_world],
-            size: [w_world, w.y_bin_h_world],
+            position: [center_x, y_px],
+            size: [w_px, w.bin_height()],
             color: [rgb[0], rgb[1], rgb[2], Self::DEPTH_PROFILE_ALPHA],
             x0_bin: 0,
             x1_bin_excl: 0,
-            x_layout: RectXLayout::Absolute as u32,
+            x_layout: RectXLayout::DepthProfile as u32,
             fade_mode: 0,
             subpx_alpha,
         }
@@ -126,31 +124,22 @@ impl RectInstance {
     }
 
     pub fn volume_profile_split_bar(
-        y_world: f32,
-        width_world: f32,
-        left_edge_world: f32,
+        y_px: f32,
+        width_fraction: f32,
+        left_fraction: f32,
         w: &ViewWindow,
         rgb: [f32; 3],
     ) -> Self {
-        let raw_width_world = width_world.max(0.0);
-        let (width_world, subpx_alpha) = Self::extent_and_subpx_alpha(raw_width_world, w.cam_scale);
-        let center_x = left_edge_world + 0.5 * width_world;
-
         Self {
-            position: [center_x, y_world],
-            size: [width_world, w.y_bin_h_world],
+            position: [left_fraction, y_px],
+            size: [width_fraction, w.bin_height()],
             color: [rgb[0], rgb[1], rgb[2], Self::VOLUME_PROFILE_ALPHA],
             x0_bin: 0,
             x1_bin_excl: 0,
-            x_layout: RectXLayout::Absolute as u32,
+            x_layout: RectXLayout::VolumeProfile as u32,
             fade_mode: 1,
-            subpx_alpha,
+            subpx_alpha: 1.0,
         }
-    }
-
-    #[inline]
-    pub fn y_center_for_bin(y_bin: i64, w: &ViewWindow) -> f32 {
-        -((y_bin as f32 + 0.5) * w.y_bin_h_world)
     }
 }
 

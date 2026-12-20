@@ -5,7 +5,7 @@ mod trades;
 
 pub use depth::{
     DepthChanges, DepthCursor, DepthHistorySnapshot, DepthHistoryView, DepthProjection,
-    DepthRetention, DepthSubscription, DepthUpdate,
+    DepthReplay, DepthRetention, DepthSubscription, DepthUpdate,
 };
 pub use klines::{CandleChange, Candles};
 pub(crate) use tick_cursor::TickSessionCursor;
