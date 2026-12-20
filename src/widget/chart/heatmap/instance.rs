@@ -216,7 +216,6 @@ impl InstanceBuilder {
         let mut max_qty = Qty::ZERO;
         let size_in_quote_ccy = exchange::unit::qty::volume_size_unit() == SizeUnit::Quote;
         let trade_size_filter = config.trade_size_filter.max(0.0);
-        let fallback_radius_px = (0.5 * w.row_h).max(CircleInstance::R_MIN_PX);
 
         for (bucket_time, dp) in trades
             .datapoints
@@ -254,8 +253,7 @@ impl InstanceBuilder {
                 bins.center(bins.index(trade.price)),
                 palette,
                 max_qty,
-                config.trade_size_scale,
-                fallback_radius_px,
+                config.trade_bubbles,
             ));
         }
 

@@ -17,11 +17,52 @@ pub fn history_cutoff(latest: UnixMs, interval: Timeframe) -> UnixMs {
         .saturating_sub(u64::from(HEATMAP_HISTORY_BUCKETS) * interval.to_milliseconds())
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub enum TradeBubbleMode {
+    Fixed,
+    ByVolume,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TradeBubbleConfig {
+    pub mode: TradeBubbleMode,
+    #[serde(deserialize_with = "TradeBubbleConfig::load_diameter_px")]
+    pub diameter_px: u8,
+    #[serde(deserialize_with = "TradeBubbleConfig::load_scale_pct")]
+    pub scale_pct: u16,
+}
+
+impl TradeBubbleConfig {
+    pub const DIAMETER: std::ops::RangeInclusive<u8> = 3..=24;
+    pub const SCALE: std::ops::RangeInclusive<u16> = 10..=200;
+
+    fn load_diameter_px<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        let (min, max) = Self::DIAMETER.into_inner();
+        Ok(i64::deserialize(d)?.clamp(min.into(), max.into()) as u8)
+    }
+
+    fn load_scale_pct<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+        let (min, max) = Self::SCALE.into_inner();
+        Ok(i64::deserialize(d)?.clamp(min.into(), max.into()) as u16)
+    }
+}
+
+impl Default for TradeBubbleConfig {
+    fn default() -> Self {
+        Self {
+            mode: TradeBubbleMode::ByVolume,
+            diameter_px: 6,
+            scale_pct: 100,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Config {
     pub trade_size_filter: f32,
     pub order_size_filter: f32,
-    pub trade_size_scale: Option<i32>,
+    #[serde(default)]
+    pub trade_bubbles: TradeBubbleConfig,
     pub coalescing: Option<CoalesceKind>,
 }
 
@@ -30,7 +71,7 @@ impl Default for Config {
         Config {
             trade_size_filter: 0.0,
             order_size_filter: 0.0,
-            trade_size_scale: Some(100),
+            trade_bubbles: TradeBubbleConfig::default(),
             coalescing: Some(CoalesceKind::Average(0.15)),
         }
     }
