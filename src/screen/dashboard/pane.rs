@@ -2,7 +2,7 @@ mod content;
 pub mod settings;
 mod state;
 
-use crate::connector::fetcher::FetchSpec;
+use crate::connector::fetcher::FetchDemand;
 use std::ops::ControlFlow;
 use std::sync::{
     Arc,
@@ -10,9 +10,10 @@ use std::sync::{
 };
 use tokio::sync::oneshot;
 
-pub use content::kline::KlineChart;
+pub use content::kline::{DrawingLibrary, DrawingToolState, KlineChart};
 pub use content::{Content, heatmap::HeatmapContent};
-pub use state::{Effect, Message, State};
+pub(super) use state::{ChartDataUpdate, Event};
+pub use state::{Effect, Message, State, TickMode};
 
 pub enum Action {
     Chart(ChartAction),
@@ -21,13 +22,14 @@ pub enum Action {
 }
 
 pub enum ChartAction {
-    RequestFetch(Vec<FetchSpec>),
+    RequestFetch(Vec<FetchDemand>),
     RequestPalette,
 }
 
 enum Phase<Work, Output> {
     Prepared(Work),
     Running(oneshot::Receiver<Result<Option<Output>, Failure>>),
+    Completed(Output),
 }
 
 struct BackgroundJob<Snapshot, Work, Output> {
@@ -53,22 +55,13 @@ impl<Snapshot, Work, Output> BackgroundJob<Snapshot, Work, Output> {
         self.pending.as_ref().map(|pending| &pending.snapshot)
     }
 
-    fn snapshot_mut(&mut self) -> Option<&mut Snapshot> {
-        self.pending
-            .as_mut()
-            .filter(|pending| pending.cancelled.check().is_continue())
-            .map(|pending| &mut pending.snapshot)
-    }
-
     fn cancel(&mut self) {
         if let Some(pending) = &self.pending {
             pending.cancelled.0.store(true, Ordering::Relaxed);
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| matches!(pending.phase, Phase::Prepared(_)))
-        {
+        if self.pending.as_ref().is_some_and(|pending| {
+            matches!(pending.phase, Phase::Prepared(_) | Phase::Completed(_))
+        }) {
             self.pending = None;
         }
     }
@@ -121,30 +114,76 @@ impl<Snapshot, Work, Output> BackgroundJob<Snapshot, Work, Output> {
         })
     }
 
-    fn poll(&mut self, job_id: u64) -> Option<Completed<Snapshot, Output>> {
-        let pending = self.pending.as_mut()?;
+    /// Retain a completed result for `poll` and report whether it is ready for `job_id`.
+    fn settle(&mut self, job_id: u64) -> bool {
+        let Some(pending) = self.pending.as_mut() else {
+            return false;
+        };
         if pending.job_id != job_id {
-            return None;
+            return false;
+        }
+        if matches!(pending.phase, Phase::Completed(_)) {
+            return true;
         }
         let Phase::Running(receiver) = &mut pending.phase else {
-            return None;
+            return false;
         };
         let result = match receiver.try_recv() {
             Ok(result) => result,
-            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Empty) => return false,
             Err(oneshot::error::TryRecvError::Closed) => Err(Failure::WorkerDropped),
         };
 
-        let pending = self.pending.take().expect("background job exists");
+        let mut pending = self.pending.take().expect("background job exists");
         match result {
-            Ok(Some(output)) if pending.cancelled.check().is_continue() => Some(Completed {
-                job_id: pending.job_id,
-                snapshot: pending.snapshot,
-                output,
-            }),
-            Ok(_) => None,
+            Ok(Some(output)) if pending.cancelled.check().is_continue() => {
+                pending.phase = Phase::Completed(output);
+                self.pending = Some(pending);
+                true
+            }
+            Ok(_) => false,
             Err(failure) => {
                 log::error!("background job {job_id} failed: {failure}");
+                false
+            }
+        }
+    }
+
+    /// The snapshot of a completed job whose output is retained for
+    /// `poll`. Callers can validate against it without consuming the
+    /// result or doing work for a job that has not finished.
+    fn completed_snapshot(&mut self, job_id: u64) -> Option<&Snapshot> {
+        self.settle(job_id).then(|| {
+            let pending = self.pending.as_ref()?;
+            (pending.job_id == job_id && matches!(pending.phase, Phase::Completed(_)))
+                .then_some(&pending.snapshot)
+        })?
+    }
+
+    fn poll(&mut self, job_id: u64) -> Option<Completed<Snapshot, Output>> {
+        if !self.settle(job_id) {
+            return None;
+        }
+        let pending = self.pending.take()?;
+        let Pending {
+            job_id: pending_job_id,
+            snapshot,
+            cancelled,
+            phase,
+        } = pending;
+        match phase {
+            Phase::Completed(output) => Some(Completed {
+                job_id: pending_job_id,
+                snapshot,
+                output,
+            }),
+            phase => {
+                self.pending = Some(Pending {
+                    job_id: pending_job_id,
+                    snapshot,
+                    cancelled,
+                    phase,
+                });
                 None
             }
         }

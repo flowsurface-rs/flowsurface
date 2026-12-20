@@ -1,4 +1,5 @@
 use super::series::KlineSeries;
+
 use crate::chart::Basis;
 pub use crate::chart::axis::{
     PanelYValueRange, PanelYViewportLimits, ZOOM_SENSITIVITY, autoscale_span_limits,
@@ -201,8 +202,7 @@ impl XAxis {
             Basis::Time(timeframe) => {
                 let anchor = series
                     .iter()
-                    .filter_map(KlineSeries::latest_point)
-                    .map(|point| point.kline.time)
+                    .filter_map(|series| series.latest_time())
                     .max()?;
                 Some(Self::Time { timeframe, anchor })
             }
@@ -220,13 +220,13 @@ impl XAxis {
             Self::Time { .. } => series
                 .iter()
                 .filter_map(|series| {
-                    let first = series.first_point()?.kline.time;
-                    let last = series.latest_point()?.kline.time;
+                    let first = series.first_time()?;
+                    let last = series.latest_time()?;
                     Some((self.unit_from_time(first), self.unit_from_time(last)))
                 })
                 .reduce(|(min, max), (first, last)| (min.min(first), max.max(last))),
             Self::Tick { .. } => {
-                let point_count = series.iter().map(KlineSeries::point_count).max()?;
+                let point_count = series.iter().map(|series| series.point_count()).max()?;
                 let last = self.unit_from_tick(TickIndex::ZERO);
                 let first =
                     self.unit_from_tick(TickIndex::from_u64(point_count.saturating_sub(1) as u64));

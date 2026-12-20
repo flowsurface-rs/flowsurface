@@ -1,6 +1,5 @@
 pub(super) mod domain;
 pub(super) mod viewport;
-use super::KlineWidgetEvent;
 use super::chrome::{ChromeClick, StudiesLegend};
 use super::chrome::{
     CornerControlHit, CornerControlKind, FootprintLegendHit, FootprintLegendIconKind,
@@ -17,6 +16,8 @@ use super::layout::KlinePanelKind;
 use super::layout::PanelLayoutTree;
 use super::studies::LayerHit;
 use super::{KlineSeries, YUnit};
+use super::{KlineWidgetEvent, SceneKey};
+
 use data::chart::kline::viewport::YUnitRange;
 use data::{UserTimezone, chart::Basis};
 
@@ -39,6 +40,7 @@ pub(super) struct CursorInfo {
     pub(super) y_indicator_unit: Option<YUnit>,
     pub(super) x_plot: f32,
     pub(super) y_plot: f32,
+    pub(super) x_visible: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -317,11 +319,17 @@ pub(super) struct SceneInteraction {
     pub(super) target: CursorTarget,
     pub(super) controls_visible_for_panel: Option<usize>,
     pub(super) cursor: Option<CursorInfo>,
+    pub(super) linked: bool,
 }
 
 impl SceneInteraction {
+    pub(super) fn lines_visible(&self) -> bool {
+        self.cursor.is_some() && (self.target.readouts_visible() || self.linked)
+    }
+
     pub(super) fn readouts_visible(&self) -> bool {
         self.target.readouts_visible()
+            || (self.linked && self.cursor.is_some_and(|cursor| cursor.x_visible))
     }
 }
 
@@ -372,33 +380,33 @@ pub(super) struct SceneCache {
 
 #[derive(Debug)]
 pub(super) struct SceneCacheEntry {
-    version: u64,
+    version: SceneKey,
     pub(super) base: SceneBase,
     pub(super) y_axis_labels: super::axes::AxisInputs,
 }
 
 impl SceneCacheEntry {
-    fn matches(&self, version: u64, layout: &PanelLayoutTree) -> bool {
-        self.version == version && self.base.layout == *layout
+    fn matches(&self, version: &SceneKey, layout: &PanelLayoutTree) -> bool {
+        self.version == *version && self.base.layout == *layout
     }
 }
 
 impl SceneCache {
-    pub(super) fn get(&self, version: u64) -> Option<&SceneCacheEntry> {
+    pub(super) fn get(&self, version: &SceneKey) -> Option<&SceneCacheEntry> {
         let entry = self.entry.as_ref()?;
-        (entry.version == version).then_some(entry)
+        (entry.version == *version).then_some(entry)
     }
 
     pub(super) fn get_or_build(
         &mut self,
-        version: u64,
+        version: SceneKey,
         layout: PanelLayoutTree,
         build: impl FnOnce(PanelLayoutTree) -> Option<(SceneBase, super::axes::AxisInputs)>,
     ) -> Option<&SceneCacheEntry> {
         let cache_hit = self
             .entry
             .as_ref()
-            .is_some_and(|entry| entry.matches(version, &layout));
+            .is_some_and(|entry| entry.matches(&version, &layout));
 
         if !cache_hit {
             self.entry = build(layout).map(|(base, y_axis_labels)| SceneCacheEntry {

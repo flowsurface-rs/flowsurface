@@ -7,7 +7,6 @@ use crate::widget::chart::heatmap::view;
 
 use data::util::abbr_large_numbers;
 use exchange::unit::Qty;
-use exchange::unit::{Price, PriceStep};
 
 use iced::widget::canvas::Path;
 use iced::{Alignment, Point, Rectangle, Renderer, Theme, mouse, widget::canvas};
@@ -26,20 +25,6 @@ const TOOLTIP_COL_OFFSETS: [i64; 4] = [-2, -1, 0, 1];
 const HIGHLIGHT_CROSSHAIR_GAP_PX: f32 = 1.0;
 const HIGHLIGHT_BORDER_WIDTH_PX: f32 = 1.0;
 const HIGHLIGHT_BORDER_ALPHA: f32 = 0.95;
-
-const PAUSED_CTRL_TEXT: &str = "Paused";
-const PAUSED_CTRL_ICON_GAP_PX: f32 = 6.0;
-const PAUSED_CTRL_LABEL_TEXT_SIZE: f32 = style::text_size::SMALL;
-const PAUSED_CTRL_BG_PAD_X: f32 = 6.0;
-
-#[derive(Debug, Default)]
-pub enum Interaction {
-    #[default]
-    Hovering,
-    Panning {
-        last_position: iced::Point,
-    },
-}
 
 #[derive(Debug, Clone, Copy)]
 struct TooltipLayout {
@@ -135,15 +120,14 @@ impl TooltipLayout {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct OverlayCanvas<'a> {
     pub tooltip_cache: &'a iced::widget::canvas::Cache,
     pub scale_labels_cache: &'a iced::widget::canvas::Cache,
 
     pub scene: &'a Scene,
     pub depth_grid: &'a GridRing,
-    pub base_price: Option<Price>,
-    pub step: PriceStep,
-    pub scroll_ref_bucket: i64,
+    pub time: view::TimeView<'a>,
     pub qty_scale: f32,
 
     pub geometry: Option<view::OverlayGeometry>,
@@ -156,42 +140,14 @@ pub struct OverlayCanvas<'a> {
     pub volume_profile_max_qty: Option<Qty>,
 
     pub is_paused: bool,
+    pub linked_cursor: Option<iced::Point>,
 }
 
 impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
-    type State = Interaction;
-
-    fn update(
-        &self,
-        interaction: &mut Interaction,
-        event: &iced::Event,
-        bounds: Rectangle,
-        cursor: iced_core::mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        match event {
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if let Some(cursor_in_abs) = cursor.position_over(bounds) {
-                    if self.is_paused && self.paused_control_contains(bounds, cursor_in_abs) {
-                        return Some(canvas::Action::publish(Message::PauseBtnClicked));
-                    }
-
-                    *interaction = Interaction::Panning {
-                        last_position: cursor_in_abs,
-                    };
-                }
-                None
-            }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                *interaction = Interaction::Hovering;
-                None
-            }
-            _ => None,
-        }
-    }
-
+    type State = bool;
     fn draw(
         &self,
-        interaction: &Interaction,
+        panning: &bool,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -210,208 +166,146 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                     self.draw_paused_control(frame, theme, bounds, cursor);
                 }
 
-                let strip_h_px = self
-                    .geometry
-                    .map(|g| (g.volume_strip_height_world * self.scene.camera.scale()).max(0.0))
-                    .unwrap_or(0.0)
-                    .clamp(0.0, bounds.height);
-                let strip_top_y = (bounds.height - strip_h_px).clamp(0.0, bounds.height);
-
-                // Volume strip denom label:
-                // HUD-anchored to the overlay bounds (top-right of the whole overlay).
+                let Some(geometry) = self.geometry else {
+                    return;
+                };
+                let width = bounds.width;
+                let pad = OVERLAY_LABEL_PAD_PX;
+                let mut label =
+                    |qty: Qty, position: Point, horizontal: Alignment, vertical: Alignment| {
+                        frame.fill_text(canvas::Text {
+                            content: abbr_large_numbers(f64::from(qty)),
+                            position,
+                            size: iced::Pixels(OVERLAY_SCALE_LABEL_TEXT_SIZE),
+                            color: palette.background.base.text.scale_alpha(0.85),
+                            font: style::AZERET_MONO,
+                            align_x: horizontal.into(),
+                            align_y: vertical.into(),
+                            ..canvas::Text::default()
+                        });
+                    };
+                let strip = geometry.volume_strip_height_px.clamp(0.0, bounds.height);
                 if let Some(qty) = self.volume_strip_max_qty
-                    && strip_h_px >= 16.0
+                    && strip >= 16.0
                 {
-                    let x_pos = bounds.width - OVERLAY_LABEL_PAD_PX;
-
-                    frame.fill_text(canvas::Text {
-                        content: abbr_large_numbers(f64::from(qty)),
-                        position: Point::new(x_pos, strip_top_y),
-                        size: iced::Pixels(OVERLAY_SCALE_LABEL_TEXT_SIZE),
-                        color: palette.background.base.text.scale_alpha(0.85),
-                        font: style::AZERET_MONO,
-                        align_x: Alignment::End.into(),
-                        align_y: Alignment::Center.into(),
-                        ..canvas::Text::default()
-                    });
+                    label(
+                        qty,
+                        Point::new(width - pad, bounds.height - strip),
+                        Alignment::End,
+                        Alignment::Center,
+                    );
                 }
-
-                // Depth profile denom label:
-                // anchored to the *world-space end* of the profile scale (x = profile_max_w_world).
-                if let Some(qty) = self.depth_profile_max_qty {
-                    let vw_px = bounds.width;
-
-                    let profile_max_w_world = self
-                        .geometry
-                        .map(|g| g.depth_profile_max_width_world)
-                        .unwrap_or(0.0);
-
-                    if profile_max_w_world > 0.0 {
-                        // Profile ends at world x = profile_max_w_world (since it starts at x=0)
-                        let profile_end_px_x = self
-                            .scene
-                            .camera
-                            .world_to_screen_x(profile_max_w_world, vw_px);
-
-                        // Only draw if visible.
-                        if (0.0..=vw_px).contains(&profile_end_px_x) {
-                            let tx = profile_end_px_x;
-                            let ty = OVERLAY_LABEL_PAD_PX;
-
-                            frame.fill_text(canvas::Text {
-                                content: abbr_large_numbers(f64::from(qty)),
-                                position: Point::new(tx, ty),
-                                size: iced::Pixels(OVERLAY_SCALE_LABEL_TEXT_SIZE),
-                                color: palette.background.base.text.scale_alpha(0.85),
-                                font: style::AZERET_MONO,
-                                align_x: Alignment::End.into(),
-                                align_y: Alignment::Start.into(),
-                                ..canvas::Text::default()
-                            });
-                        }
+                if let Some(qty) = self.depth_profile_max_qty
+                    && geometry.depth_profile_max_width_px > 0.0
+                {
+                    let x = self
+                        .scene
+                        .camera
+                        .chart_to_screen_x(geometry.depth_profile_max_width_px, width);
+                    if (0.0..=width).contains(&x) {
+                        label(qty, Point::new(x, pad), Alignment::End, Alignment::Start);
                     }
                 }
-
-                // Trade profile denom label:
-                // anchored to the *world-space end* of the volume-profile zone.
                 if let Some(qty) = self.volume_profile_max_qty {
-                    let vw_px = bounds.width;
-
-                    let left_edge_world = self.geometry.map(|g| g.left_edge_world);
-                    let volume_profile_max_w_world =
-                        self.geometry.map(|g| g.volume_profile_max_width_world);
-
-                    if let (Some(left_edge_world), Some(volume_profile_max_w_world)) =
-                        (left_edge_world, volume_profile_max_w_world)
-                        && left_edge_world.is_finite()
-                        && volume_profile_max_w_world.is_finite()
-                        && volume_profile_max_w_world > 0.0
-                    {
-                        let volume_profile_end_world_x =
-                            left_edge_world + volume_profile_max_w_world;
-
-                        let end_px_x = self
-                            .scene
-                            .camera
-                            .world_to_screen_x(volume_profile_end_world_x, vw_px);
-
-                        if end_px_x.is_finite() && (0.0..=vw_px).contains(&end_px_x) {
-                            let tx = (end_px_x - OVERLAY_LABEL_PAD_PX).clamp(0.0, vw_px);
-                            let ty = OVERLAY_LABEL_PAD_PX;
-
-                            frame.fill_text(canvas::Text {
-                                content: abbr_large_numbers(f64::from(qty)),
-                                position: Point::new(tx, ty),
-                                size: iced::Pixels(OVERLAY_SCALE_LABEL_TEXT_SIZE),
-                                color: palette.background.base.text.scale_alpha(0.85),
-                                font: style::AZERET_MONO,
-                                align_x: Alignment::Start.into(),
-                                align_y: Alignment::Start.into(),
-                                ..canvas::Text::default()
-                            });
-                        }
-                    }
+                    let x = width * view::VOLUME_PROFILE_WIDTH_FRACTION;
+                    label(
+                        qty,
+                        Point::new((x - pad).max(0.0), pad),
+                        Alignment::Start,
+                        Alignment::Start,
+                    );
                 }
             });
 
-        let Some(pos) = cursor.position_over(bounds) else {
+        let (local_x, local_y) = if let Some(pos) = cursor.position_over(bounds) {
+            if self.is_paused && ui::paused_control_rect(bounds).contains(pos) {
+                return vec![scale_labels];
+            }
+            (pos.x - bounds.x, pos.y - bounds.y)
+        } else if let Some(pos) = self.linked_cursor {
+            (pos.x, pos.y)
+        } else {
             return vec![scale_labels];
         };
 
-        if self.is_paused && self.paused_control_contains(bounds, pos) {
-            return vec![scale_labels];
-        }
-
         let tooltip = self.tooltip_cache.draw(renderer, bounds.size(), |frame| {
-            let cell_width = self.scene.cell.width_world();
-            let cell_height = self.scene.cell.height_world();
+            let cell_height = self.scene.cell.height_px();
 
-            let tex_w = self.depth_grid.tex_w() as i64;
-            let tex_h = self.depth_grid.tex_h() as i64;
-
-            if tex_w <= 0 || tex_h <= 0 {
+            if self.depth_grid.tex_w() == 0
+                || self.depth_grid.tex_h() == 0
+                || !self.time.origin.is_finite()
+            {
                 return;
             }
 
-            let origin0 = self.scene.params.origin_x();
-            if !origin0.is_finite() || cell_width <= 0.0 || cell_height <= 0.0 {
-                return;
-            }
-
-            let local_x = pos.x - bounds.x;
-            let local_y = pos.y - bounds.y;
-
-            let [world_x, world_y] =
+            let [chart_x, chart_y] =
                 self.scene
                     .camera
-                    .screen_to_world(local_x, local_y, bounds.width, bounds.height);
+                    .screen_to_chart(local_x, local_y, bounds.size());
 
-            let x_bin_rel_f = (world_x / cell_width) + origin0;
-            if !x_bin_rel_f.is_finite() {
+            if !chart_x.is_finite() {
                 return;
             }
-
-            let x_bin_rel = x_bin_rel_f.round();
-            let snapped_world_x = (x_bin_rel - origin0) * cell_width;
+            let base_bucket_abs = self.time.bucket_at_chart_x(chart_x);
+            let snapped_chart_x = self.time.chart_x(base_bucket_abs);
 
             let steps_per_y_bin = self.scene.params.steps_per_y_bin();
             let base_rel_y_bin = {
-                let steps_at_y = super::step_floor_from_world_y(world_y, cell_height);
+                let steps_at_y = super::step_floor_from_chart_y(chart_y, cell_height);
                 steps_at_y / steps_per_y_bin.max(1)
             };
 
-            let snapped_world_y =
-                super::world_y_for_y_bin_center(base_rel_y_bin, steps_per_y_bin, cell_height);
+            let bin_height = cell_height * steps_per_y_bin as f32;
+            let snapped_chart_y = view::bin_center(base_rel_y_bin, bin_height);
 
             let snap_px_x = self
                 .scene
                 .camera
-                .world_to_screen_x(snapped_world_x, bounds.width);
-            let snap_px_y =
-                self.scene
-                    .camera
-                    .world_to_screen_y(snapped_world_y, bounds.width, bounds.height);
+                .chart_to_screen_x(snapped_chart_x, bounds.width);
+            let snap_px_y = self
+                .scene
+                .camera
+                .chart_to_screen_y(snapped_chart_y, bounds.height);
 
             let x = (snap_px_x.round() + 0.5).clamp(0.0, bounds.width);
             let y = (snap_px_y.round() + 0.5).clamp(0.0, bounds.height);
 
-            if let Interaction::Panning { .. } = interaction {
-                self.draw_full_crosshair(frame, theme, bounds, x, y);
+            if *panning {
+                self.draw_crosshair(frame, theme, bounds, x, y, None);
                 return;
             }
 
-            let base_bucket_abs = self
-                .scroll_ref_bucket
-                .saturating_add(x_bin_rel_f.round() as i64);
-
             let y_start_bin = self.scene.params.heatmap_start_bin();
 
-            let any_nonzero = self.tooltip_neighborhood_has_data(
-                tex_w,
-                tex_h,
-                base_rel_y_bin,
-                base_bucket_abs,
-                y_start_bin,
-            );
+            let window = self.scene.params.depth_window(self.time.reference_bucket);
+            let cells = TOOLTIP_ROW_OFFSETS.map(|dy| {
+                let row = base_rel_y_bin
+                    .saturating_add(dy)
+                    .saturating_sub(y_start_bin);
+                TOOLTIP_COL_OFFSETS.map(|dx| {
+                    let bucket = base_bucket_abs.saturating_add(dx);
+                    if self.time.chart_x(bucket) > 0.0 {
+                        return None;
+                    }
+                    self.depth_grid.quantities_at(bucket, row, &window)
+                })
+            });
 
-            if !any_nonzero {
-                self.draw_full_crosshair(frame, theme, bounds, x, y);
+            if cells.iter().flatten().all(Option::is_none) {
+                self.draw_crosshair(frame, theme, bounds, x, y, None);
                 return;
             }
 
             if let Some(neighborhood_rect) = self.tooltip_neighborhood_rect_px(
                 bounds,
-                origin0,
-                cell_width,
-                cell_height,
-                steps_per_y_bin,
+                bin_height,
                 base_rel_y_bin,
                 base_bucket_abs,
             ) {
-                self.draw_crosshair_around_rect(frame, theme, bounds, x, y, neighborhood_rect);
+                self.draw_crosshair(frame, theme, bounds, x, y, Some(neighborhood_rect));
                 self.draw_neighborhood_outline(frame, theme, neighborhood_rect);
             } else {
-                self.draw_full_crosshair(frame, theme, bounds, x, y);
+                self.draw_crosshair(frame, theme, bounds, x, y, None);
             }
 
             let palette = theme.extended_palette();
@@ -424,35 +318,11 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
             frame.fill_rectangle(layout.rect.position(), layout.rect.size(), bg);
 
-            for (row_idx, &dy) in TOOLTIP_ROW_OFFSETS.iter().enumerate() {
-                let rel_y_bin = base_rel_y_bin.saturating_add(dy);
-                let y_tex = rel_y_bin.saturating_sub(y_start_bin);
-                if y_tex < 0 || y_tex >= tex_h {
-                    continue;
-                }
-
-                for (col_idx, &dx) in TOOLTIP_COL_OFFSETS.iter().enumerate() {
-                    let bucket = base_bucket_abs.saturating_add(dx);
-                    let x_ring = self.depth_grid.ring_x_for_bucket(bucket) as i64;
-                    if x_ring < 0 || x_ring >= tex_w {
+            for (row_idx, row) in cells.into_iter().enumerate() {
+                for (col_idx, pair) in row.into_iter().enumerate() {
+                    let Some((bid_u32, ask_u32)) = pair else {
                         continue;
-                    }
-
-                    let idx = (y_tex as usize) * (tex_w as usize) + (x_ring as usize);
-                    if idx >= self.depth_grid.bids_len() || idx >= self.depth_grid.asks_len() {
-                        continue;
-                    }
-
-                    let (bid_u32, ask_u32) =
-                        match (self.depth_grid.get_bid(idx), self.depth_grid.get_ask(idx)) {
-                            (Some(b), Some(a)) => (b, a),
-                            _ => continue,
-                        };
-
-                    if bid_u32 == 0 && ask_u32 == 0 {
-                        continue;
-                    }
-
+                    };
                     let (is_bid, qty_u32) = if bid_u32 >= ask_u32 {
                         (true, bid_u32)
                     } else {
@@ -485,16 +355,16 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
     fn mouse_interaction(
         &self,
-        interaction: &Interaction,
+        panning: &bool,
         bounds: iced::Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
         if let Some(pos) = cursor.position_over(bounds) {
-            if self.is_paused && self.paused_control_contains(bounds, pos) {
+            if self.is_paused && ui::paused_control_rect(bounds).contains(pos) {
                 return mouse::Interaction::Pointer;
             }
 
-            if let Interaction::Panning { .. } = interaction {
+            if *panning {
                 mouse::Interaction::Grabbing
             } else {
                 mouse::Interaction::Crosshair
@@ -506,19 +376,12 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 }
 
 impl<'a> OverlayCanvas<'a> {
-    fn paused_control_contains(&self, bounds: Rectangle, point_abs: Point) -> bool {
-        ui::paused_control_rect(bounds).contains(point_abs)
-    }
-
     fn paused_control_local_rect(&self, bounds: Rectangle) -> Rectangle {
-        let control_abs = ui::paused_control_rect(bounds);
-
-        Rectangle {
-            x: control_abs.x - bounds.x,
-            y: control_abs.y - bounds.y,
-            width: control_abs.width,
-            height: control_abs.height,
-        }
+        ui::paused_control_rect(Rectangle {
+            x: 0.0,
+            y: 0.0,
+            ..bounds
+        })
     }
 
     fn draw_paused_control(
@@ -533,16 +396,13 @@ impl<'a> OverlayCanvas<'a> {
 
         let icon_size = ui::pause_icon_size(bounds);
         let icon_rect = Rectangle {
-            x: control_rect.x + control_rect.width - PAUSED_CTRL_BG_PAD_X - icon_size,
+            x: control_rect.x + control_rect.width - ui::PAUSED_CTRL_BG_PAD_X - icon_size,
             y: control_rect.y + ((control_rect.height - icon_size) * 0.5),
             width: icon_size,
             height: icon_size,
         };
 
-        let hovered = cursor
-            .position_over(bounds)
-            .map(|p| self.paused_control_contains(bounds, p))
-            .unwrap_or(false);
+        let hovered = ui::paused_control_hovered(self.is_paused, Some(bounds), cursor);
 
         let alpha = if hovered { 0.72 } else { 0.50 };
         let bg_alpha = if hovered { 0.66 } else { 0.54 };
@@ -573,12 +433,12 @@ impl<'a> OverlayCanvas<'a> {
         frame.fill(&b.build(), palette.primary.strong.color.scale_alpha(alpha));
 
         frame.fill_text(canvas::Text {
-            content: PAUSED_CTRL_TEXT.to_owned(),
+            content: ui::PAUSED_CTRL_TEXT.to_owned(),
             position: Point::new(
-                icon_rect.x - PAUSED_CTRL_ICON_GAP_PX,
+                icon_rect.x - ui::PAUSED_CTRL_ICON_GAP_PX,
                 control_rect.y + (control_rect.height * 0.5),
             ),
-            size: iced::Pixels(PAUSED_CTRL_LABEL_TEXT_SIZE),
+            size: iced::Pixels(ui::PAUSED_CTRL_LABEL_TEXT_SIZE),
             color: palette.background.base.text.scale_alpha(0.82),
             font: style::AZERET_MONO,
             align_x: Alignment::End.into(),
@@ -587,82 +447,39 @@ impl<'a> OverlayCanvas<'a> {
         });
     }
 
-    fn draw_full_crosshair(
+    fn draw_crosshair(
         &self,
         frame: &mut canvas::Frame,
         theme: &Theme,
         bounds: Rectangle,
         x: f32,
         y: f32,
+        exclude: Option<Rectangle>,
     ) {
         let stroke = style::chart_crosshair(theme);
-
-        frame.stroke(
-            &Path::line(Point::new(x, 0.0), Point::new(x, bounds.height)),
-            stroke,
-        );
-        frame.stroke(
-            &Path::line(Point::new(0.0, y), Point::new(bounds.width, y)),
-            stroke,
-        );
-    }
-
-    fn draw_crosshair_around_rect(
-        &self,
-        frame: &mut canvas::Frame,
-        theme: &Theme,
-        bounds: Rectangle,
-        x: f32,
-        y: f32,
-        rect: Rectangle,
-    ) {
-        let stroke = style::chart_crosshair(theme);
-
-        let cut_left = (rect.x - HIGHLIGHT_CROSSHAIR_GAP_PX).clamp(0.0, bounds.width);
-        let cut_right = (rect.x + rect.width + HIGHLIGHT_CROSSHAIR_GAP_PX).clamp(0.0, bounds.width);
-        let cut_top = (rect.y - HIGHLIGHT_CROSSHAIR_GAP_PX).clamp(0.0, bounds.height);
-        let cut_bottom =
-            (rect.y + rect.height + HIGHLIGHT_CROSSHAIR_GAP_PX).clamp(0.0, bounds.height);
-
-        if (cut_left..=cut_right).contains(&x) {
-            if cut_top > 0.0 {
-                frame.stroke(
-                    &Path::line(Point::new(x, 0.0), Point::new(x, cut_top)),
-                    stroke,
-                );
-            }
-            if cut_bottom < bounds.height {
-                frame.stroke(
-                    &Path::line(Point::new(x, cut_bottom), Point::new(x, bounds.height)),
-                    stroke,
-                );
-            }
-        } else {
-            frame.stroke(
-                &Path::line(Point::new(x, 0.0), Point::new(x, bounds.height)),
-                stroke,
-            );
-        }
-
-        if (cut_top..=cut_bottom).contains(&y) {
-            if cut_left > 0.0 {
-                frame.stroke(
-                    &Path::line(Point::new(0.0, y), Point::new(cut_left, y)),
-                    stroke,
-                );
-            }
-            if cut_right < bounds.width {
-                frame.stroke(
-                    &Path::line(Point::new(cut_right, y), Point::new(bounds.width, y)),
-                    stroke,
-                );
-            }
-        } else {
-            frame.stroke(
-                &Path::line(Point::new(0.0, y), Point::new(bounds.width, y)),
-                stroke,
-            );
-        }
+        let mut line =
+            |length: f32, point: fn(f32, f32) -> Point, fixed: f32, gap: Option<(f32, f32)>| {
+                let mut segment = |start, end| {
+                    if end > start {
+                        frame.stroke(&Path::line(point(fixed, start), point(fixed, end)), stroke);
+                    }
+                };
+                if let Some((start, end)) = gap {
+                    segment(0.0, start);
+                    segment(end, length);
+                } else {
+                    segment(0.0, length);
+                }
+            };
+        let gap = HIGHLIGHT_CROSSHAIR_GAP_PX;
+        let vertical = exclude
+            .filter(|r| (r.x - gap..=r.x + r.width + gap).contains(&x))
+            .map(|r| (r.y - gap, r.y + r.height + gap));
+        let horizontal = exclude
+            .filter(|r| (r.y - gap..=r.y + r.height + gap).contains(&y))
+            .map(|r| (r.x - gap, r.x + r.width + gap));
+        line(bounds.height, Point::new, x, vertical);
+        line(bounds.width, |y, x| Point::new(x, y), y, horizontal);
     }
 
     fn draw_neighborhood_outline(&self, frame: &mut canvas::Frame, theme: &Theme, rect: Rectangle) {
@@ -698,48 +515,10 @@ impl<'a> OverlayCanvas<'a> {
         );
     }
 
-    fn tooltip_neighborhood_has_data(
-        &self,
-        tex_w: i64,
-        tex_h: i64,
-        base_rel_y_bin: i64,
-        base_bucket_abs: i64,
-        y_start_bin: i64,
-    ) -> bool {
-        for &dy in &TOOLTIP_ROW_OFFSETS {
-            let rel_y_bin = base_rel_y_bin.saturating_add(dy);
-            let y_tex = rel_y_bin.saturating_sub(y_start_bin);
-            if y_tex < 0 || y_tex >= tex_h {
-                continue;
-            }
-
-            for &dx in &TOOLTIP_COL_OFFSETS {
-                let bucket = base_bucket_abs.saturating_add(dx);
-                let x_ring = self.depth_grid.ring_x_for_bucket(bucket) as i64;
-                if x_ring < 0 || x_ring >= tex_w {
-                    continue;
-                }
-
-                let idx = (y_tex as usize) * (tex_w as usize) + (x_ring as usize);
-
-                if let Some((bid, ask)) = self.depth_grid.get_pair(idx)
-                    && (bid != 0 || ask != 0)
-                {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
     fn tooltip_neighborhood_rect_px(
         &self,
         bounds: Rectangle,
-        origin0: f32,
-        cell_width: f32,
-        cell_height: f32,
-        steps_per_y_bin: i64,
+        y_bin_h_px: f32,
         base_rel_y_bin: i64,
         base_bucket_abs: i64,
     ) -> Option<Rectangle> {
@@ -751,29 +530,24 @@ impl<'a> OverlayCanvas<'a> {
         let left_bucket = base_bucket_abs.saturating_add(min_col);
         let right_bucket_excl = base_bucket_abs.saturating_add(max_col.saturating_add(1));
 
-        let left_world_x = (((left_bucket - self.scroll_ref_bucket) as f32) - origin0) * cell_width;
-        let right_world_x =
-            (((right_bucket_excl - self.scroll_ref_bucket) as f32) - origin0) * cell_width;
+        let window = self.scene.params.depth_window(self.time.reference_bucket);
+        let left_chart_x = self.time.chart_x(left_bucket.max(*window.start()));
+        let right_chart_x = self.time.chart_x(right_bucket_excl).min(0.0);
 
         let min_rel_y_bin = base_rel_y_bin.saturating_add(min_row);
         let max_rel_y_bin = base_rel_y_bin.saturating_add(max_row);
-        let y_bin_h_world = (steps_per_y_bin.max(1) as f32) * cell_height;
 
-        let top_world_y = -((max_rel_y_bin as f32 + 1.0) * y_bin_h_world);
-        let bottom_world_y = -((min_rel_y_bin as f32) * y_bin_h_world);
+        let top_chart_y = -((max_rel_y_bin as f32 + 1.0) * y_bin_h_px);
+        let bottom_chart_y = -((min_rel_y_bin as f32) * y_bin_h_px);
 
-        let [x0_px, y0_px] = self.scene.camera.world_to_screen(
-            left_world_x,
-            top_world_y,
-            bounds.width,
-            bounds.height,
-        );
-        let [x1_px, y1_px] = self.scene.camera.world_to_screen(
-            right_world_x,
-            bottom_world_y,
-            bounds.width,
-            bounds.height,
-        );
+        let [x0_px, y0_px] =
+            self.scene
+                .camera
+                .chart_to_screen(left_chart_x, top_chart_y, bounds.size());
+        let [x1_px, y1_px] =
+            self.scene
+                .camera
+                .chart_to_screen(right_chart_x, bottom_chart_y, bounds.size());
 
         if !x0_px.is_finite() || !y0_px.is_finite() || !x1_px.is_finite() || !y1_px.is_finite() {
             return None;

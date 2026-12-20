@@ -1,6 +1,6 @@
 use super::poc::{NPoc, PointOfControl};
 use exchange::{
-    Trade, UnixMs,
+    Trade,
     unit::price::{Price, PriceStep},
     unit::qty::Qty,
 };
@@ -12,8 +12,6 @@ use serde::{Deserialize, Serialize};
 pub struct GroupedTrades {
     pub buy_qty: Qty,
     pub sell_qty: Qty,
-    pub first_time: UnixMs,
-    pub last_time: UnixMs,
     pub buy_count: usize,
     pub sell_count: usize,
 }
@@ -31,8 +29,6 @@ impl GroupedTrades {
             } else {
                 Qty::default()
             },
-            first_time: trade.time,
-            last_time: trade.time,
             buy_count: if trade.is_sell { 0 } else { 1 },
             sell_count: if trade.is_sell { 1 } else { 0 },
         }
@@ -46,8 +42,6 @@ impl GroupedTrades {
             self.buy_qty += trade.qty;
             self.buy_count += 1;
         }
-        self.first_time = self.first_time.min(trade.time);
-        self.last_time = self.last_time.max(trade.time);
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -55,8 +49,6 @@ impl GroupedTrades {
         self.sell_qty += other.sell_qty;
         self.buy_count += other.buy_count;
         self.sell_count += other.sell_count;
-        self.first_time = self.first_time.min(other.first_time);
-        self.last_time = self.last_time.max(other.last_time);
     }
 
     pub fn total_qty(&self) -> Qty {
@@ -102,14 +94,6 @@ impl KlineTrades {
             exact_trades: FxHashMap::default(),
             poc: None,
         }
-    }
-
-    pub fn first_trade_t(&self) -> Option<UnixMs> {
-        self.trades.values().map(|group| group.first_time).min()
-    }
-
-    pub fn last_trade_t(&self) -> Option<UnixMs> {
-        self.trades.values().map(|group| group.last_time).max()
     }
 
     pub fn trade_summary(&self) -> Option<TradeSummary> {

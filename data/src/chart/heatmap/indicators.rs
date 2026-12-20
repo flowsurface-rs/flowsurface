@@ -1,7 +1,8 @@
-use super::{HistoricalDepth, ProfileKind};
+use super::ProfileKind;
 use crate::chart::value::{
     PanelValueLabelMode, PanelValueLabelPolicy, PanelValuePrecision, PanelValueScale,
 };
+use crate::store::DepthHistorySnapshot;
 use enum_map::{Enum, EnumMap};
 use exchange::{
     TickerInfo, Timeframe, UnixMs,
@@ -440,26 +441,42 @@ impl HeatmapReplay {
 
     pub fn run(
         self,
-        history: &HistoricalDepth,
-        start: UnixMs,
-        control: impl FnMut() -> ControlFlow<()>,
+        history: &DepthHistorySnapshot,
+        mut control: impl FnMut() -> ControlFlow<()>,
     ) -> ControlFlow<(), DepthReplayResult> {
         let mut samples = BTreeMap::new();
-        history.replay_depth_interruptible(
-            start,
-            |time, depth| {
-                let sample = Sample::from_depth(
-                    HeatmapPanel::Depth,
-                    depth,
-                    time,
-                    history.tick_size,
-                    self.distance,
-                    DepthSource::Reconstructed,
-                );
-                samples.insert(time.floor_to(history.aggr_time), sample);
-            },
-            control,
-        )?;
+        let p = history.projection;
+        let mut previous: Option<UnixMs> = None;
+        history.project(|update, depth| {
+            control()?;
+            let time = update.time;
+            let bucket = time.floor_to(p.interval);
+            if update.discontinuity
+                && let Some(prev) = previous
+            {
+                let gap = prev.saturating_add(p.interval.to_milliseconds());
+                if gap < bucket {
+                    samples.insert(
+                        gap,
+                        Sample {
+                            timestamp: gap,
+                            value: None,
+                        },
+                    );
+                }
+            }
+            previous = Some(bucket);
+            let sample = Sample::from_depth(
+                HeatmapPanel::Depth,
+                depth,
+                time,
+                p.step,
+                self.distance,
+                DepthSource::Reconstructed,
+            );
+            samples.insert(time.floor_to(p.interval), sample);
+            ControlFlow::Continue(())
+        })?;
 
         if let Some(time) = self.depth_timestamp
             && let Some(mut latest) = samples.last_entry()
@@ -499,6 +516,45 @@ impl HeatmapIndicators {
         &self.config
     }
 
+    pub fn replay_request(&self) -> Option<HeatmapReplay> {
+        self.config.depth.then_some(HeatmapReplay {
+            distance: self.config.distance,
+            depth_timestamp: None,
+        })
+    }
+    pub fn observe_spread(&mut self, u: crate::store::DepthUpdate, interval: Timeframe) {
+        if HeatmapIndicator::Spread
+            .unsupported_reason(self.venue)
+            .is_some()
+        {
+            return;
+        }
+        let value = u
+            .best_bid
+            .zip(u.best_ask)
+            .filter(|(b, a)| b.units > 0 && a >= b)
+            .map(|(bid, ask)| IndicatorValue::Spread { bid, ask });
+        self.samples[HeatmapPanel::Spread].insert(
+            u.time.floor_to(interval),
+            Sample {
+                timestamp: u.time,
+                value,
+            },
+        );
+        self.revision = self.revision.wrapping_add(1);
+    }
+    pub fn break_coverage(&mut self, time: UnixMs) {
+        for samples in self.samples.values_mut() {
+            samples.insert(
+                time,
+                Sample {
+                    timestamp: time,
+                    value: None,
+                },
+            );
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
     pub fn enabled_panels(&self) -> impl Iterator<Item = HeatmapPanel> + '_ {
         self.config.enabled_panels(self.venue)
     }

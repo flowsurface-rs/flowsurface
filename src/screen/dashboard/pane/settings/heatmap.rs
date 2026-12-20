@@ -8,7 +8,9 @@ use data::chart::heatmap;
 use data::chart::heatmap::indicators::{
     DepthDistance, HeatmapIndicator, HeatmapIndicatorConfig, SpreadUnit,
 };
-use data::chart::heatmap::{CLEANUP_THRESHOLD, ProfileKind};
+use data::chart::heatmap::{
+    HEATMAP_HISTORY_BUCKETS, ProfileKind, TradeBubbleConfig, TradeBubbleMode,
+};
 use data::layout::pane::VisualConfig;
 use data::util::{format_duration_ms, format_with_commas};
 use exchange::adapter::Venue;
@@ -63,45 +65,63 @@ pub fn heatmap_shader_cfg_view<'a>(
         )
     };
 
-    let circle_scaling_slider = cfg.trade_size_scale.map(|radius_scale| {
-        classic_slider_row(
-            Some(crate::widget::text::body("Circle radius scaling")),
-            10..=200,
-            radius_scale,
-            move |value| Message::VisualConfigChanged {
-                config: VisualConfig::Heatmap(heatmap::Config {
-                    trade_size_scale: Some(value),
-                    ..cfg
-                }),
-                sync_all: false,
-            },
-            |value| format!("{}%", value),
-            Some(10),
-        )
-    });
-
     let size_filters = column![trade_size_slider, order_size_slider].spacing(8);
 
     let trade_viz_column = {
-        let dyn_checkbox = checkbox(cfg.trade_size_scale.is_some())
-            .label("Dynamic circle radius")
-            .on_toggle(move |value| Message::VisualConfigChanged {
-                config: VisualConfig::Heatmap(heatmap::Config {
-                    trade_size_scale: if value { Some(100) } else { None },
-                    ..cfg
-                }),
-                sync_all: false,
-            });
-
-        let checkbox_row = row![dyn_checkbox]
-            .height(36)
-            .align_y(iced::Alignment::Center)
-            .padding([0, 8]);
-        let mut col = column![checkbox_row];
-        if let Some(slider) = circle_scaling_slider {
-            col = col.push(container(slider).padding(8));
-        }
-        container(col)
+        let bubbles = cfg.trade_bubbles;
+        let change = move |trade_bubbles| Message::VisualConfigChanged {
+            config: VisualConfig::Heatmap(heatmap::Config {
+                trade_bubbles,
+                ..cfg
+            }),
+            sync_all: false,
+        };
+        let select_mode = move |mode| change(TradeBubbleConfig { mode, ..bubbles });
+        let modes = row![
+            radio(
+                "Fixed",
+                TradeBubbleMode::Fixed,
+                Some(bubbles.mode),
+                select_mode
+            ),
+            radio(
+                "By volume",
+                TradeBubbleMode::ByVolume,
+                Some(bubbles.mode),
+                select_mode
+            ),
+        ]
+        .spacing(16);
+        let slider = match bubbles.mode {
+            TradeBubbleMode::Fixed => classic_slider_row(
+                Some(crate::widget::text::body("Bubble size")),
+                TradeBubbleConfig::DIAMETER,
+                bubbles.diameter_px,
+                move |diameter_px| {
+                    change(TradeBubbleConfig {
+                        diameter_px,
+                        ..bubbles
+                    })
+                },
+                |value| format!("{value} px"),
+                Some(1),
+            ),
+            TradeBubbleMode::ByVolume => classic_slider_row(
+                Some(crate::widget::text::body("Bubble scale")),
+                TradeBubbleConfig::SCALE,
+                bubbles.scale_pct,
+                move |scale_pct| {
+                    change(TradeBubbleConfig {
+                        scale_pct,
+                        ..bubbles
+                    })
+                },
+                |value| format!("{value}%"),
+                Some(10),
+            ),
+        };
+        container(column![modes, slider].spacing(8))
+            .padding(8)
             .width(Length::Fill)
             .style(style::inspector_control)
     };
@@ -221,7 +241,7 @@ pub fn heatmap_shader_cfg_view<'a>(
 
     let mut content = InspectorContent::new(vec![
         InspectorSection::titled("Size filter", size_filters).with_modal_container(),
-        InspectorSection::titled("Trade visualization", trade_viz_column).with_modal_container(),
+        InspectorSection::titled("Trade bubbles", trade_viz_column).with_modal_container(),
         InspectorSection::titled("Indicators", indicator_controls).with_modal_container(),
     ]);
     content.set_footer(row![
@@ -244,7 +264,7 @@ fn volume_profile_controls<'a>(
 
     let fixed_window = match kind {
         ProfileKind::FixedWindow(_) => kind,
-        ProfileKind::VisibleRange => ProfileKind::FixedWindow(CLEANUP_THRESHOLD / 5),
+        ProfileKind::VisibleRange => ProfileKind::FixedWindow(960),
     };
     let fixed_window_label = match kind {
         ProfileKind::FixedWindow(count) => format!(
@@ -269,11 +289,11 @@ fn volume_profile_controls<'a>(
     if let ProfileKind::FixedWindow(count) = kind {
         controls = controls.push(classic_slider_row(
             Some(text("Window")),
-            (CLEANUP_THRESHOLD / 20) as f32..=CLEANUP_THRESHOLD as f32,
-            count as f32,
+            240..=HEATMAP_HISTORY_BUCKETS,
+            count as u32,
             move |count| on_change(ProfileKind::FixedWindow(count as usize)),
-            |value| format!("{} datapoints", *value as usize),
-            Some(40.0),
+            |value| format!("{value} datapoints"),
+            Some(8),
         ));
     }
 

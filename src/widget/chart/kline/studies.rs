@@ -180,7 +180,7 @@ impl<'a> StudyObjects<'a> {
     ) -> Option<LayerHit> {
         self.objects
             .iter()
-            .filter_map(|object| object.hit_test(context, states.get(&object.key())))
+            .filter_map(|object| object.hit_test(context.clone(), states.get(&object.key())))
             .max_by_key(|hit| hit.priority)
     }
 
@@ -203,7 +203,7 @@ impl<'a> StudyObjects<'a> {
     ) -> Vec<LayerEffects<StudyObjectEvent>> {
         self.objects
             .iter()
-            .map(|object| object.pointer(input, context, states.get_mut(&object.key())))
+            .map(|object| object.pointer(input, context.clone(), states.get_mut(&object.key())))
             .collect()
     }
 
@@ -220,7 +220,7 @@ impl<'a> StudyObjects<'a> {
         for object in &self.objects {
             object.paint(
                 phase,
-                context,
+                context.clone(),
                 states.get(&object.key()),
                 frame,
                 palette,
@@ -242,7 +242,7 @@ impl<'a> StudyObjects<'a> {
             if let StudyObject::Tpo(object) = object
                 && let Some(StudyObjectState::Tpo(state)) = states.get(&object.key())
             {
-                object.prepare_controls(context, state, controls, palette, pixels);
+                object.prepare_controls(context.clone(), state, controls, palette, pixels);
             }
         }
     }

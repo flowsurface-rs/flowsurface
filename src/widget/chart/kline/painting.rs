@@ -57,7 +57,7 @@ pub(super) struct PresentationEnvironment {
 #[derive(Default)]
 pub(super) struct RenderScheduler {
     pending: RenderRequest,
-    admitted_revision: Option<u64>,
+    admitted_revision: Option<super::SceneKey>,
     last_data_admission: Option<Instant>,
     environment: Option<PresentationEnvironment>,
 }
@@ -71,16 +71,32 @@ impl RenderScheduler {
         self.environment.as_ref()
     }
 
-    pub(super) fn data_deadline(&self, revision: u64, now: Instant) -> Option<Instant> {
-        (self.admitted_revision != Some(revision)).then(|| {
-            self.last_data_admission
-                .map_or(now, |last| last + MIN_FULL_CACHE_REFRESH_INTERVAL)
+    fn availability_changed(&self, revision: &super::SceneKey) -> bool {
+        self.admitted_revision
+            .as_ref()
+            .is_some_and(|admitted| !admitted.availability_matches(revision))
+    }
+
+    pub(super) fn data_deadline(
+        &self,
+        revision: &super::SceneKey,
+        now: Instant,
+    ) -> Option<Instant> {
+        (self.admitted_revision.as_ref() != Some(revision)).then(|| {
+            // Withdrawal and restoration prepare on the next redraw;
+            // other data changes keep the ordinary cadence.
+            if self.availability_changed(revision) {
+                now
+            } else {
+                self.last_data_admission
+                    .map_or(now, |last| last + MIN_FULL_CACHE_REFRESH_INTERVAL)
+            }
         })
     }
 
     pub(super) fn admit(
         &mut self,
-        revision: u64,
+        revision: super::SceneKey,
         now: Instant,
         bounds: Rectangle,
         layout: &PanelLayoutTree,
@@ -88,7 +104,7 @@ impl RenderScheduler {
         theme_generation: u64,
     ) -> RenderRequest {
         let data_due = self
-            .data_deadline(revision, now)
+            .data_deadline(&revision, now)
             .is_some_and(|deadline| now >= deadline);
         let environment_changed = self.environment.as_ref().is_none_or(|environment| {
             environment.bounds != bounds
@@ -102,7 +118,7 @@ impl RenderScheduler {
             RenderRequest::None
         });
         if request == RenderRequest::All {
-            if self.admitted_revision != Some(revision) {
+            if self.admitted_revision.as_ref() != Some(&revision) {
                 self.last_data_admission = Some(now);
             }
             self.admitted_revision = Some(revision);

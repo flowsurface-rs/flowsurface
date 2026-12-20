@@ -41,9 +41,43 @@ use data::chart::kline::{
     CandlestickConfig, DEFAULT_HORIZONTAL_SPACING_PX, FootprintConfig, KlineStudyId,
     LegendVisibility,
 };
-use data::chart::kline::{HorizontalWorld, IndicatorHost, IndicatorInstanceStore};
+use data::chart::kline::{HorizontalWorld, IndicatorInstanceStore, KlineData};
+
+/// Equality-compared key of the prepared scene: render and study revisions
+/// plus the dependencies of the views the scene consumes. A change in any
+/// field rebuilds the scene, so withdrawn output cannot be restored from
+/// cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FootprintAvailability {
+    #[default]
+    Hidden,
+    Pending,
+    Ready,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SceneKey {
+    pub render_revision: u64,
+    pub runtime_revision: u64,
+    pub output_generation: u64,
+    pub studies: Vec<(KlineStudyId, bool)>,
+    pub footprint: FootprintAvailability,
+}
+
+impl SceneKey {
+    /// Whether both keys publish the same derived-output availability:
+    /// indicator output generation, study readiness, and footprint state.
+    /// A mismatch forces immediate preparation and withdraws cached
+    /// prepared layers until the new frame is ready.
+    pub fn availability_matches(&self, other: &SceneKey) -> bool {
+        self.output_generation == other.output_generation
+            && self.studies == other.studies
+            && self.footprint == other.footprint
+    }
+}
 pub use data::chart::kline::{YUnit, YUnitRange};
 
+use super::{CrosshairLink, LinkedCrosshair};
 use drawing::{
     DrawingMeasure, DrawingPointerInput, DrawingSnapshot, DrawingTool, DrawingView,
     KlineWidgetDrawingEvent, WidgetDrawingState,
@@ -128,9 +162,9 @@ struct MarqueeGesture {
     current: Point,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct GutterCacheKey {
-    version: u64,
+    version: SceneKey,
     width: f32,
     height: f32,
     panel_count: usize,
@@ -150,6 +184,11 @@ struct State {
     drawing: WidgetDrawingState,
     y_axis_gutter_width: f32,
     gutter_cache_key: Option<GutterCacheKey>,
+    prepared_key: Option<SceneKey>,
+    published_crosshair: Option<LinkedCrosshair>,
+    pending_crosshair: Option<Option<LinkedCrosshair>>,
+    last_linked_cursor: Option<LinkedCrosshair>,
+    last_horizontal_world: HorizontalWorld,
 }
 
 impl Default for State {
@@ -167,7 +206,12 @@ impl Default for State {
             drawing: WidgetDrawingState::default(),
             y_axis_gutter_width: Y_AXIS_GUTTER,
             gutter_cache_key: None,
+            prepared_key: None,
             scene_cache: SceneCache::default(),
+            published_crosshair: None,
+            pending_crosshair: None,
+            last_linked_cursor: None,
+            last_horizontal_world: HorizontalWorld::new(DEFAULT_HORIZONTAL_SPACING_PX, 0.0),
         }
     }
 }
@@ -183,6 +227,13 @@ impl State {
             start: motion.origin,
             current: motion.current,
         })
+    }
+
+    fn queue_crosshair<M>(&mut self, link: Option<LinkedCrosshair>, shell: &mut Shell<'_, M>) {
+        self.pending_crosshair = (self.published_crosshair != link).then_some(link);
+        if self.pending_crosshair.is_some() {
+            shell.request_redraw();
+        }
     }
 }
 
@@ -241,6 +292,7 @@ pub enum KlineWidgetEvent {
     IndicatorRemove(PanelValueId),
     XAxisDoubleClick,
     DeletePressed,
+    CrosshairMoved(Option<LinkedCrosshair>),
 }
 
 impl From<KlineWidgetDrawingEvent> for KlineWidgetEvent {
@@ -250,8 +302,7 @@ impl From<KlineWidgetDrawingEvent> for KlineWidgetEvent {
 }
 
 pub struct KlineWidget<'a> {
-    series: &'a [KlineSeries],
-    indicator_host: &'a IndicatorHost,
+    input: &'a KlineData,
     composition: &'a ChartComposition,
     indicator_instances: &'a IndicatorInstanceStore,
     drawing_snapshot: DrawingSnapshot<'a>,
@@ -270,25 +321,30 @@ pub struct KlineWidget<'a> {
     primary_scale_inverted: bool,
     indicator_y_ranges: &'a [(PanelId, YUnitRange)],
     indicator_presentation: IndicatorPresentationContext,
+    resolved_indicators: Arc<rustc_hash::FxHashSet<PanelValueId>>,
     timezone: UserTimezone,
-    version: u64,
+    version: SceneKey,
+    crosshair_link: CrosshairLink,
     theme: &'a ThemeState,
     should_capture_escape: bool,
 }
 
 impl<'a> KlineWidget<'a> {
     pub fn new(
-        series: &'a [KlineSeries],
-        indicator_host: &'a IndicatorHost,
+        input: &'a KlineData,
         basis: Basis,
         composition: &'a ChartComposition,
         indicator_instances: &'a IndicatorInstanceStore,
         indicator_presentation: IndicatorPresentationContext,
         theme: &'a ThemeState,
     ) -> Self {
+        let resolved_indicators = presentation::resolve_indicator_ids(
+            input.indicator_host(),
+            &composition.selected_indicators(),
+            &indicator_presentation,
+        );
         Self {
-            series,
-            indicator_host,
+            input,
             composition,
             indicator_instances,
             drawing_snapshot: DrawingSnapshot::new(
@@ -314,8 +370,10 @@ impl<'a> KlineWidget<'a> {
             primary_scale_inverted: false,
             indicator_y_ranges: &[],
             indicator_presentation,
+            resolved_indicators,
             timezone: UserTimezone::Utc,
-            version: 0,
+            version: SceneKey::default(),
+            crosshair_link: CrosshairLink::Disabled,
             theme,
             should_capture_escape: false,
         }
@@ -349,6 +407,24 @@ impl<'a> KlineWidget<'a> {
     pub fn with_trade_data_enabled(mut self, enabled: bool) -> Self {
         self.trade_data_enabled = enabled;
         self
+    }
+
+    fn series(&self) -> &'a [KlineSeries] {
+        self.input.series()
+    }
+
+    fn footprint_availability(&self) -> FootprintAvailability {
+        if !self.footprint.visible || !self.trade_data_enabled {
+            FootprintAvailability::Hidden
+        } else if self
+            .input
+            .base_series()
+            .is_some_and(KlineSeries::has_snapshot)
+        {
+            FootprintAvailability::Ready
+        } else {
+            FootprintAvailability::Pending
+        }
     }
 
     pub fn with_coordinate_state(
@@ -399,8 +475,14 @@ impl<'a> KlineWidget<'a> {
         self.indicators().indicator_is_unavailable(value_id)
     }
 
-    pub fn with_version(mut self, rev: u64) -> Self {
-        self.version = rev;
+    pub fn with_version(mut self, mut version: SceneKey) -> Self {
+        version.footprint = self.footprint_availability();
+        self.version = version;
+        self
+    }
+
+    pub fn with_crosshair_link(mut self, link: CrosshairLink) -> Self {
+        self.crosshair_link = link;
         self
     }
 
@@ -414,7 +496,7 @@ impl<'a> KlineWidget<'a> {
             coordinates: self.coordinates(),
             indicators: self.indicators(),
             footprints: footprint::FootprintRenderer {
-                series: self.series,
+                series: self.series(),
                 candlestick: &self.candlestick,
                 footprint: &self.footprint,
             },
@@ -443,18 +525,19 @@ impl<'a> KlineWidget<'a> {
     }
 
     fn indicators(&self) -> presentation::IndicatorView<'_> {
-        presentation::IndicatorView {
-            series: self.series,
-            composition: self.composition,
-            host: self.indicator_host,
-            instances: self.indicator_instances,
-            presentation: &self.indicator_presentation,
-        }
+        presentation::IndicatorView::new(
+            self.series(),
+            self.composition,
+            self.input.indicator_host(),
+            self.indicator_instances,
+            &self.indicator_presentation,
+            self.resolved_indicators.clone(),
+        )
     }
 
     fn coordinates(&self) -> ChartCoordinates<'_> {
         ChartCoordinates {
-            series: self.series,
+            series: self.series(),
             composition: self.composition,
             basis: self.basis,
             timezone: self.timezone,
@@ -508,6 +591,27 @@ impl<'a> KlineWidget<'a> {
         utc_ms: u64,
     ) {
         if request == RenderRequest::None {
+            let prepared_matches = state
+                .prepared_key
+                .as_ref()
+                .is_some_and(|key| key.availability_matches(&self.version));
+            if !prepared_matches {
+                // Output was withdrawn or restored since this frame was
+                // prepared. Clear derived layers now; the scheduler
+                // forces a full preparation on the next redraw.
+                let root_origin = bounds.position();
+                for (_, cache) in &mut state.layers {
+                    cache.prepare(ResolvedLayer {
+                        root_origin,
+                        placement: LayerPlacement::Widget(bounds.size()),
+                        pixel_ratio: self.pixel_ratio,
+                        inputs: PaintInputs::default(),
+                    });
+                }
+                state.study_chrome = None;
+                state.legends = None;
+                state.prepared_key = None;
+            }
             state.axis_badges = state
                 .axis_badge_inputs
                 .as_ref()
@@ -531,6 +635,9 @@ impl<'a> KlineWidget<'a> {
             state.panel_controls = None;
             state.study_chrome = None;
             state.legends = None;
+            if request == RenderRequest::All {
+                state.prepared_key = Some(self.version.clone());
+            }
             return;
         };
         let palette = self.theme.current().extended_palette();
@@ -625,7 +732,7 @@ impl<'a> KlineWidget<'a> {
                     scene,
                     state
                         .scene_cache
-                        .get(self.version)
+                        .get(&self.version)
                         .map(|entry| &entry.y_axis_labels),
                     palette,
                 ),
@@ -675,6 +782,9 @@ impl<'a> KlineWidget<'a> {
                 pixel_ratio: self.pixel_ratio,
                 inputs,
             });
+        }
+        if request == RenderRequest::All {
+            state.prepared_key = Some(self.version.clone());
         }
     }
 
@@ -904,11 +1014,11 @@ impl<'a> KlineWidget<'a> {
             .map(|scene| self.layer_context(scene, position, state.interaction.modifiers()));
 
         if selection == SelectionDisposition::Clear
-            && let Some(context) = layer_context
+            && let Some(context) = &layer_context
         {
             capture |= self.apply_drawing_pointer(
                 DrawingPointerInput::SelectionCleared,
-                context,
+                context.clone(),
                 state,
                 shell,
             );
@@ -918,7 +1028,7 @@ impl<'a> KlineWidget<'a> {
             action,
             click: interaction::ClickOutcome::Confirmed,
         } = outcome
-            && let Some(context) = layer_context
+            && let Some(context) = &layer_context
             && position.is_some_and(|point| {
                 matches!(
                     context.scene.layout.hit_test(point),
@@ -930,7 +1040,7 @@ impl<'a> KlineWidget<'a> {
                 LayerPointerInput::PlotClicked {
                     target: action.layer_key(),
                 },
-                context,
+                context.clone(),
                 state,
                 shell,
             );
@@ -941,13 +1051,13 @@ impl<'a> KlineWidget<'a> {
                 action: PressAction::Layer { key, .. },
                 click,
             } => {
-                if let Some(context) = layer_context {
+                if let Some(context) = &layer_context {
                     capture |= self.apply_study_object_pointer(
                         key,
                         LayerPointerInput::Clicked {
                             confirmed: click == interaction::ClickOutcome::Confirmed,
                         },
-                        context,
+                        context.clone(),
                         state,
                         shell,
                     );
@@ -957,11 +1067,11 @@ impl<'a> KlineWidget<'a> {
                 action: DragAction::Layer { key, .. },
                 ..
             } => {
-                if let Some(context) = layer_context {
+                if let Some(context) = &layer_context {
                     capture |= self.apply_study_object_pointer(
                         key,
                         LayerPointerInput::DragReleased,
-                        context,
+                        context.clone(),
                         state,
                         shell,
                     );
@@ -971,10 +1081,10 @@ impl<'a> KlineWidget<'a> {
                 action: DragAction::Drawing { .. },
                 ..
             } => {
-                if let Some(context) = layer_context {
+                if let Some(context) = &layer_context {
                     capture |= self.apply_drawing_pointer(
                         DrawingPointerInput::DragReleased,
-                        context,
+                        context.clone(),
                         state,
                         shell,
                     );
@@ -1092,10 +1202,56 @@ impl<'a> KlineWidget<'a> {
     }
 
     fn build_bar_units(&self, axis: XAxis, min: i64, max: i64) -> Vec<BarUnitWindow> {
-        self.series
+        self.series()
             .iter()
             .map(|series| series.bar_unit_window(axis, min, max))
             .collect()
+    }
+
+    fn linked_cursor_info(&self, scene: &Scene, link: LinkedCrosshair) -> Option<CursorInfo> {
+        let x_unit = scene.x_unit_for_time(link.time)?;
+        let x_plot = scene.map_x_plot(x_unit);
+        let plot_width = scene.x_axis_plot_width().max(1.0);
+        let x_visible = (0.0..=plot_width).contains(&x_plot);
+
+        let primary_panel = scene.primary.panel_index;
+        let primary_plot = scene.primary_plot();
+        let y = self
+            .base_ticker_info()
+            .is_some_and(|info| info.ticker == link.ticker)
+            .then_some(link.price)
+            .flatten()
+            .and_then(|price| {
+                let price = price.to_f32_lossy();
+                let y_plot = scene.map_primary_plot_with_anchor_f32(price, scene.primary.anchor);
+                if !y_plot.is_finite()
+                    || y_plot < primary_plot.y
+                    || y_plot > primary_plot.y + primary_plot.height
+                {
+                    return None;
+                }
+                let value_scale = self.panel_value_scale(primary_panel);
+                Some((value_scale.value_to_unit_f32(price), y_plot))
+            });
+
+        let (y_primary_unit, y_plot) = match y {
+            Some((unit, y_plot)) => (Some(unit), y_plot),
+            None => (None, primary_plot.y),
+        };
+
+        if !x_visible && y_primary_unit.is_none() {
+            return None;
+        }
+
+        Some(CursorInfo {
+            x_unit,
+            panel_index: primary_panel,
+            y_primary_unit,
+            y_indicator_unit: None,
+            x_plot: x_plot.clamp(0.0, plot_width),
+            y_plot,
+            x_visible,
+        })
     }
 
     fn apply_cursor_interaction(
@@ -1321,6 +1477,7 @@ impl<'a> KlineWidget<'a> {
             y_indicator_unit,
             x_plot: snapped_x_plot,
             y_plot: snapped_y_plot,
+            x_visible: true,
         });
     }
 
@@ -1337,7 +1494,7 @@ impl<'a> KlineWidget<'a> {
 
         state
             .scene_cache
-            .get_or_build(self.version, panel_layout, |panel_layout| {
+            .get_or_build(self.version.clone(), panel_layout, |panel_layout| {
                 let base = self.compute_scene_base(panel_layout)?;
                 let scene = self.build_scene_from_base(
                     &base,
@@ -1358,7 +1515,7 @@ impl<'a> KlineWidget<'a> {
         cursor: mouse::Cursor,
     ) -> Option<Scene> {
         let root_bounds = layout.bounds();
-        let entry = state.scene_cache.get(self.version)?;
+        let entry = state.scene_cache.get(&self.version)?;
         let activity = state
             .interaction
             .drag_action()
@@ -1396,8 +1553,8 @@ impl<'a> KlineWidget<'a> {
         let horizontal_world = self.horizontal_world;
         let autoscale_plot_width = (x_axis_plot_width + self.autoscale_plot_width_offset).max(1.0);
 
-        let x_axis = XAxis::for_series(self.basis, self.series)?;
-        let data_bounds = x_axis.data_bounds(self.series)?;
+        let x_axis = XAxis::for_series(self.basis, self.series())?;
+        let data_bounds = x_axis.data_bounds(self.series())?;
         let data_max_x = data_bounds.1;
         let output_offset = self.indicator_instances.max_positive_output_offset();
         let (min_x_unit, max_x_unit, right_x_unit) = x_axis.visible_window(
@@ -1421,7 +1578,7 @@ impl<'a> KlineWidget<'a> {
         let fractional_x_offset = right_x_unit - max_x_unit as f32;
         let domains = scene::domain::WindowDomains {
             windows: data::chart::kline::series::KlineWindows {
-                series: self.series,
+                series: self.series(),
                 windows: bar_units.as_ref(),
                 axis: x_axis,
             },
@@ -1500,7 +1657,7 @@ impl<'a> KlineWidget<'a> {
             let fallback_bar_units = self.build_bar_units(x_axis, source_min, source_max);
             let fallback_domains = scene::domain::WindowDomains {
                 windows: data::chart::kline::series::KlineWindows {
-                    series: self.series,
+                    series: self.series(),
                     windows: &fallback_bar_units,
                     axis: x_axis,
                 },
@@ -1560,13 +1717,18 @@ impl<'a> KlineWidget<'a> {
         let hovering_plot = cursor_root_local
             .map(|local| matches!(base.layout.hit_test(local), LayoutHitZone::PanelPlot(_)))
             .unwrap_or(false);
-        let show_legend_values = self.legend_visibility.legend_values_always_visible()
+        let mut show_legend_values = self.legend_visibility.legend_values_always_visible()
             || (activity == SceneActivity::Idle && hovering_plot);
         let show_legends = self.legend_visibility.legend_always_visible() || hovering_plot;
-        let keep_ticker_names = self.series.len() > 1;
+        let keep_ticker_names = self.series().len() > 1;
 
         let mut scene = Scene::from_base(base);
         self.viewports().apply_panel_viewports(&mut scene);
+        let linked = self
+            .crosshair_link
+            .cursor()
+            .and_then(|link| self.linked_cursor_info(&scene, link));
+        show_legend_values = show_legend_values || linked.is_some_and(|cursor| cursor.x_visible);
         scene.chrome.ticker_legend = if show_legends || keep_ticker_names {
             self.legend_view().build_ticker_legend_layout(
                 &base.layout,
@@ -1621,6 +1783,10 @@ impl<'a> KlineWidget<'a> {
             activity,
             layers,
         );
+        if scene.interaction.cursor.is_none() {
+            scene.interaction.cursor = linked;
+            scene.interaction.linked = linked.is_some();
+        }
         Some(scene)
     }
 
@@ -1727,7 +1893,10 @@ where
     }
 
     fn state(&self) -> tree::State {
-        let mut state = State::default();
+        let mut state = State {
+            last_horizontal_world: self.horizontal_world,
+            ..State::default()
+        };
         self.study_objects
             .reconcile_states(&mut state.study_objects);
         tree::State::new(state)
@@ -1735,6 +1904,19 @@ where
 
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<State>();
+        let linked_cursor = self.crosshair_link.cursor();
+        if state.last_linked_cursor != linked_cursor {
+            state.last_linked_cursor = linked_cursor;
+            state.scheduler.request(RenderRequest::Interaction);
+        }
+        if !self.crosshair_link.is_enabled() {
+            state.published_crosshair = None;
+            state.pending_crosshair = None;
+        }
+        if state.last_horizontal_world != self.horizontal_world {
+            state.last_horizontal_world = self.horizontal_world;
+            state.scheduler.request(RenderRequest::All);
+        }
         let active_key = state
             .interaction
             .press_action()
@@ -1826,7 +2008,7 @@ where
 
         let layout_size = limits.max();
         let gutter_cache_key = GutterCacheKey {
-            version: self.version,
+            version: self.version.clone(),
             width: layout_size.width,
             height: layout_size.height,
             panel_count,
@@ -1843,14 +2025,18 @@ where
                             .indicators()
                             .indicator_panel_value_id(panel_index)
                             .is_some_and(|value_id| {
-                                self.indicator_presentation.is_loading(value_id)
+                                !self
+                                    .input
+                                    .base_series()
+                                    .is_some_and(KlineSeries::has_snapshot)
+                                    || self.indicator_presentation.is_loading(value_id)
                             })
                 });
 
         let y_axis_gutter = if preserve_y_axis_gutter && state.gutter_cache_key.is_some() {
             state.gutter_cache_key = Some(gutter_cache_key);
             state.y_axis_gutter_width
-        } else if state.gutter_cache_key == Some(gutter_cache_key) {
+        } else if state.gutter_cache_key.as_ref() == Some(&gutter_cache_key) {
             state.y_axis_gutter_width
         } else {
             let mut gutter = state.y_axis_gutter_width;
@@ -1965,6 +2151,12 @@ where
                 )));
             }
             Event::Mouse(mouse_event) => {
+                if matches!(mouse_event, mouse::Event::CursorLeft)
+                    && self.crosshair_link.is_enabled()
+                {
+                    state.queue_crosshair(None, shell);
+                }
+
                 if matches!(mouse_event, mouse::Event::WheelScrolled { .. })
                     && matches!(
                         state.interaction.drag_action(),
@@ -2006,6 +2198,11 @@ where
                         return;
                     }
                 } else {
+                    if self.crosshair_link.is_enabled()
+                        && matches!(mouse_event, mouse::Event::CursorMoved { .. })
+                    {
+                        state.queue_crosshair(None, shell);
+                    }
                     state.scheduler.request(RenderRequest::Interaction);
                     return;
                 };
@@ -2040,7 +2237,7 @@ where
 
                 let Some(layout_tree) = state
                     .scene_cache
-                    .get(self.version)
+                    .get(&self.version)
                     .map(|entry| entry.base.layout.clone())
                     .or_else(|| PanelLayoutTree::from_layout(layout, &self.composition.panels))
                 else {
@@ -2228,6 +2425,29 @@ where
                         }
                     }
                     mouse::Event::CursorMoved { .. } => {
+                        if self.crosshair_link.is_enabled() {
+                            let link = scene.as_ref().and_then(|scene| {
+                                if scene.interaction.linked {
+                                    return None;
+                                }
+                                let cursor = scene.interaction.cursor?;
+                                let time = scene.time_for_x_unit(cursor.x_unit)?;
+                                let ticker = self.base_ticker_info()?.ticker;
+                                let price = cursor.y_primary_unit.map(|unit| {
+                                    exchange::unit::Price::from_f32(
+                                        self.panel_value_scale(cursor.panel_index)
+                                            .unit_to_value_f32(unit),
+                                    )
+                                });
+                                Some(LinkedCrosshair {
+                                    time,
+                                    ticker,
+                                    price,
+                                })
+                            });
+                            state.queue_crosshair(link, shell);
+                        }
+
                         if let Some(DrawingMeasure::Pending(measure_state)) =
                             self.drawing_snapshot.measure
                             && let Some(scene) = scene.as_ref()
@@ -2330,17 +2550,27 @@ where
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
+                let link = state
+                    .pending_crosshair
+                    .take()
+                    .unwrap_or(state.published_crosshair)
+                    .filter(|_| cursor.is_over(layout.bounds()));
+                if state.published_crosshair != link {
+                    state.published_crosshair = link;
+                    shell.publish(M::from(KlineWidgetEvent::CrosshairMoved(link)));
+                }
+
                 let layout_tree = state
                     .scene_cache
-                    .get(self.version)
+                    .get(&self.version)
                     .map(|entry| entry.base.layout.clone())
                     .or_else(|| PanelLayoutTree::from_layout(layout, &self.composition.panels));
                 if let Some(panel_layout) = layout_tree.as_ref()
-                    && (state.scene_cache.get(self.version).is_some()
+                    && (state.scene_cache.get(&self.version).is_some()
                         || state.scheduler.presentation().is_some())
                 {
                     let request = state.scheduler.admit(
-                        self.version,
+                        self.version.clone(),
                         *now,
                         layout.bounds(),
                         panel_layout,
@@ -2365,7 +2595,7 @@ where
                         request,
                         utc_ms,
                     );
-                    if let Some(deadline) = state.scheduler.data_deadline(self.version, *now) {
+                    if let Some(deadline) = state.scheduler.data_deadline(&self.version, *now) {
                         shell.request_redraw_at(deadline);
                     }
                 }
@@ -2391,6 +2621,13 @@ where
         _viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<State>();
+        // Prepared layers belong to the availability they were built
+        // under. After a withdrawal or restoration, skip cached derived
+        // output until the next full preparation.
+        let prepared_matches = state
+            .prepared_key
+            .as_ref()
+            .is_some_and(|key| key.availability_matches(&self.version));
 
         use advanced::Renderer as _;
         use advanced::graphics::geometry::Renderer as _;
@@ -2403,12 +2640,12 @@ where
                     }
                 }
                 PaintStep::StudyChrome => {
-                    if let Some(controls) = &state.study_chrome {
+                    if prepared_matches && let Some(controls) = &state.study_chrome {
                         controls.draw(renderer);
                     }
                 }
                 PaintStep::Legends => {
-                    if let Some(legends) = &state.legends {
+                    if prepared_matches && let Some(legends) = &state.legends {
                         legends.draw(renderer);
                     }
                 }
@@ -2503,6 +2740,9 @@ where
                     }
                 }
                 PaintStep::Canvas(layer_kind) => {
+                    if !prepared_matches && layer_kind != CanvasLayer::SavedDrawings {
+                        continue;
+                    }
                     let cache = &state.layers[layer_kind];
                     let Some(layer) = cache.resolved() else {
                         continue;

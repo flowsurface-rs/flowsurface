@@ -1,4 +1,3 @@
-use crate::connector::client::DataSources;
 use crate::layout::{Layout, LayoutId, SharedChartResources};
 use crate::screen::dashboard::{self, Dashboard};
 use crate::style::icon_text;
@@ -78,10 +77,11 @@ impl LayoutManager {
         layouts: Vec<Layout>,
         active_layout: Option<LayoutId>,
         chart_presets: Vec<data::chart::kline::ChartPreset>,
+        drawings: dashboard::pane::DrawingLibrary,
     ) -> Self {
         let mut manager = Self {
             layouts,
-            chart_resources: SharedChartResources::from_config(chart_presets),
+            chart_resources: SharedChartResources::from_config(chart_presets, drawings),
             active_layout_id: active_layout.map(|l| l.unique),
             edit_mode: Editing::None,
         };
@@ -158,20 +158,58 @@ impl LayoutManager {
         self.get_mut(id).map(|e| &mut e.dashboard)
     }
 
+    pub fn active_dashboard(&self) -> Option<&Dashboard> {
+        let active_id = self.active_layout_id()?.unique;
+        self.get(active_id).map(|e| &e.dashboard)
+    }
+
+    pub fn active_dashboard_mut(&mut self) -> Option<&mut Dashboard> {
+        let active_id = self.active_layout_id()?.unique;
+        self.mut_dashboard(active_id)
+    }
+
     pub fn update_dashboard(
         &mut self,
         message: dashboard::Message,
         main_window: &crate::window::Window,
         layout_id: &Uuid,
-        data_sources: &DataSources,
+        ticker_store: &data::TickerStore,
     ) -> Option<(iced::Task<dashboard::Message>, Option<dashboard::Event>)> {
+        let crosshair_only = matches!(
+            message,
+            dashboard::Message::Pane(_, dashboard::pane::Message::CrosshairMoved(..))
+        );
+        if crosshair_only && self.active_layout_id.as_ref() != Some(layout_id) {
+            return None;
+        }
+
         let layout_index = self
             .layouts
             .iter()
             .position(|layout| layout.id.unique == *layout_id)?;
         let dashboard = &mut self.layouts[layout_index].dashboard;
 
-        Some(dashboard.update(message, main_window, data_sources, &self.chart_resources))
+        let (presets, drawings) = self.chart_resources.dashboard_resources();
+        let result = dashboard.update(message, main_window, ticker_store, presets, drawings);
+        if crosshair_only {
+            return None;
+        }
+
+        dashboard.sync_drawings(main_window.id, drawings);
+        Some(result)
+    }
+
+    pub fn sync_drawings(&mut self, main: window::Id) {
+        if let Some(active) = self.active_layout_id
+            && let Some(layout) = self
+                .layouts
+                .iter_mut()
+                .find(|layout| layout.id.unique == active)
+        {
+            layout
+                .dashboard
+                .sync_drawings(main, &mut self.chart_resources.drawings);
+        }
     }
 
     pub fn update_chart_resources(
@@ -216,7 +254,11 @@ impl LayoutManager {
         self.layouts
             .iter_mut()
             .filter(|layout| layout.id.unique != active_layout_id)
-            .for_each(|layout| layout.dashboard.park_for_inactive_layout(main_window));
+            .for_each(|layout| {
+                layout
+                    .dashboard
+                    .park_for_inactive_layout(main_window, &mut self.chart_resources.drawings)
+            });
     }
 
     pub fn set_active_layout(&mut self, layout_id: Uuid) -> Result<&mut Layout, String> {

@@ -1,20 +1,78 @@
 use data::chart::kline::{
-    KlineStudy, StudyDataSource, TPO_TRADE_COVERAGE_TIMEFRAME, TpoAnchor, TpoBoundaryEdits,
-    TpoCalculationError, TpoProfile, TpoProfileSettings, TpoProfileStatus, TradeTpoCache,
-    build_tpo_profile_with_source_timeframe, build_tpo_profiles_with_source_timeframe,
+    KlineData, KlineStudy, StudyDataSource, TPO_TRADE_COVERAGE_TIMEFRAME, TpoAnchor,
+    TpoBoundaryEdits, TpoCalculationError, TpoProfile, TpoProfileSettings, TpoProfileStatus,
+    TradeTpoCache, build_tpo_profile_with_source_timeframe,
+    build_tpo_profiles_with_source_timeframe,
 };
+use data::store::{TradeAnchor, TradeRevision};
 use exchange::unit::price::PriceStep;
 use exchange::{Kline, Timeframe, Trade, UnixMs};
 use std::collections::BTreeSet;
 
-use super::{ProfileTradeUpdate, TpoEditCommand};
+use super::TpoEditCommand;
 
 #[derive(Clone, PartialEq, Eq)]
-struct TpoBuildKey {
-    source: StudyDataSource,
-    source_timeframe: Timeframe,
-    settings: TpoProfileSettings,
-    edits: TpoBoundaryEdits,
+pub(super) enum TpoSourceIdentity {
+    Kline(Option<(u64, u64)>),
+    Trades {
+        revision: Option<TradeRevision>,
+        session: Option<(u64, TradeAnchor)>,
+    },
+}
+
+impl TpoSourceIdentity {
+    pub(super) fn from_trades(data: &KlineData) -> Self {
+        let series = data.base_series();
+        Self::Trades {
+            revision: series.and_then(|s| s.trade_revision()),
+            session: series.and_then(|s| Some((s.tick_data_revision()?, s.tick_session_anchor()?))),
+        }
+    }
+}
+
+fn build_compatible(previous: &TpoBuildKey, next: &TpoBuildKey) -> bool {
+    previous.ticker == next.ticker
+        && previous.source == next.source
+        && previous.source_timeframe == next.source_timeframe
+        && previous.retained == next.retained
+        && previous.settings == next.settings
+        && previous.edits == next.edits
+}
+
+fn identity_forces_full(previous: &TpoSourceIdentity, next: &TpoSourceIdentity) -> bool {
+    match (previous, next) {
+        (TpoSourceIdentity::Kline(Some(a)), TpoSourceIdentity::Kline(Some(b))) => a.0 != b.0,
+        (
+            TpoSourceIdentity::Trades {
+                revision: Some(a),
+                session: None,
+            },
+            TpoSourceIdentity::Trades {
+                revision: Some(b),
+                session: None,
+            },
+        ) => !a.is_same_generation(*b),
+        (
+            TpoSourceIdentity::Trades {
+                session: Some(a), ..
+            },
+            TpoSourceIdentity::Trades {
+                session: Some(b), ..
+            },
+        ) => a != b,
+        _ => true,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TpoBuildKey {
+    pub(super) ticker: exchange::TickerInfo,
+    pub(super) source: StudyDataSource,
+    pub(super) source_timeframe: Timeframe,
+    pub(super) settings: TpoProfileSettings,
+    pub(super) edits: TpoBoundaryEdits,
+    pub(super) retained: Option<(UnixMs, UnixMs)>,
+    pub(super) identity: TpoSourceIdentity,
 }
 
 #[derive(Default, Clone)]
@@ -44,11 +102,11 @@ pub(super) struct TpoState {
     rebuild_state: TpoRebuildState,
     last_rebuild_source: Option<UnixMs>,
     trade_cache: Option<TradeTpoCache>,
-    trade_cache_sequence_id: Option<uuid::Uuid>,
 }
 
 impl TpoState {
     pub fn invalidate(&mut self) {
+        self.build_key = None;
         self.rebuild_state = TpoRebuildState::Full;
         self.last_rebuild_source = None;
     }
@@ -61,7 +119,6 @@ impl TpoState {
         self.rebuild_state = TpoRebuildState::Clean;
         self.last_rebuild_source = None;
         self.trade_cache = None;
-        self.trade_cache_sequence_id = None;
         changed
     }
 
@@ -72,6 +129,9 @@ impl TpoState {
         price_step: PriceStep,
         source_timeframe: Timeframe,
         now: UnixMs,
+        ticker: exchange::TickerInfo,
+        retained: Option<(UnixMs, UnixMs)>,
+        identity: TpoSourceIdentity,
     ) -> bool {
         let Some(KlineStudy::TpoProfile {
             source: StudyDataSource::Kline,
@@ -85,7 +145,6 @@ impl TpoState {
         };
 
         self.trade_cache = None;
-        self.trade_cache_sequence_id = None;
         let settings = TpoProfileSettings {
             anchor,
             letter_period,
@@ -93,10 +152,13 @@ impl TpoState {
             value_area_percent,
         };
         let key = TpoBuildKey {
+            ticker,
             source: StudyDataSource::Kline,
             source_timeframe,
             settings,
             edits: self.edits.clone(),
+            retained,
+            identity,
         };
         self.prepare_rebuild(&key, now);
         let Some(rebuild_state) = self.take_rebuild_state() else {
@@ -138,10 +200,9 @@ impl TpoState {
 
     pub(super) fn rebuild_trades(
         &mut self,
+        store: &data::TickerStore,
         study: Option<KlineStudy>,
-        trades: &[Trade],
-        trade_sequence_id: Option<uuid::Uuid>,
-        price_step: PriceStep,
+        data: &KlineData,
         now: UnixMs,
         coverage: impl Fn(UnixMs, UnixMs) -> TpoProfileStatus,
     ) -> bool {
@@ -156,6 +217,15 @@ impl TpoState {
             return self.clear_source();
         };
 
+        let ticker = data.base_ticker();
+        let Some(series) = data.base_series() else {
+            return false;
+        };
+        let revision = series.trade_revision();
+        if revision.is_some_and(|applied| applied != store.trade_revision(ticker)) {
+            return false;
+        }
+        let price_step = data.tick_size();
         let settings = TpoProfileSettings {
             anchor,
             letter_period,
@@ -163,32 +233,44 @@ impl TpoState {
             value_area_percent,
         };
         let key = TpoBuildKey {
+            ticker,
             source: StudyDataSource::Trades,
             source_timeframe: TPO_TRADE_COVERAGE_TIMEFRAME,
             settings,
             edits: self.edits.clone(),
+            retained: None,
+            identity: TpoSourceIdentity::from_trades(data),
         };
         self.prepare_rebuild(&key, now);
-        if self.trade_cache_sequence_id != trade_sequence_id
-            || self
-                .trade_cache
-                .as_ref()
-                .is_some_and(|cache| !cache.matches_source(settings, &self.edits))
+        if self
+            .trade_cache
+            .as_ref()
+            .is_some_and(|cache| !cache.matches_source(settings, &self.edits))
         {
             self.trade_cache = None;
         }
-        self.trade_cache_sequence_id = trade_sequence_id;
-        let cache_synced = self
-            .trade_cache
-            .as_mut()
-            .is_some_and(|cache| cache.sync(trades));
-        if !cache_synced {
-            let cache = match TradeTpoCache::new(trades, settings, self.edits.clone()) {
+        if self.trade_cache.is_none() {
+            let mut cache = match TradeTpoCache::empty(settings, self.edits.clone()) {
                 Ok(cache) => cache,
                 Err(error) => return self.apply_result(key, Err(error), now),
             };
+            if revision.is_some() {
+                let from = series.tick_session_anchor().unwrap_or_default();
+                for slice in store.trade_slices_from(ticker, from) {
+                    cache.append(slice);
+                }
+            }
             self.trade_cache = Some(cache);
             self.rebuild_state = TpoRebuildState::Full;
+        } else if let Some(TpoSourceIdentity::Trades {
+            revision: previous, ..
+        }) = self.build_key.as_ref().map(|key| &key.identity)
+            && previous.and_then(TradeRevision::tail) != revision.and_then(TradeRevision::tail)
+        {
+            let from = previous.and_then(TradeRevision::tail).unwrap_or_default();
+            for rows in store.trade_slices_from(ticker, from) {
+                self.append_trades(rows);
+            }
         }
 
         let Some(rebuild_state) = self.take_rebuild_state() else {
@@ -215,13 +297,18 @@ impl TpoState {
         self.apply_result(key, result, now)
     }
 
-    fn prepare_rebuild(&mut self, key: &TpoBuildKey, now: UnixMs) -> bool {
+    fn prepare_rebuild(&mut self, key: &TpoBuildKey, now: UnixMs) {
         self.mark_active_profile_dirty(now, key.source_timeframe);
-        let changed = self.build_key.as_ref() != Some(key);
-        if changed {
+        let previous = self.build_key.as_ref();
+        let source_changed = previous.is_none_or(|old| {
+            old.ticker != key.ticker || identity_forces_full(&old.identity, &key.identity)
+        });
+        if source_changed {
+            self.trade_cache = None;
+        }
+        if source_changed || previous.is_some_and(|old| !build_compatible(old, key)) {
             self.rebuild_state = TpoRebuildState::Full;
         }
-        changed
     }
 
     fn take_rebuild_state(&mut self) -> Option<TpoRebuildState> {
@@ -343,51 +430,23 @@ impl TpoState {
         Some(Ok(TpoBuildResult::Dirty(replacements)))
     }
 
-    fn uses_source(&self, source: StudyDataSource, source_timeframe: Timeframe) -> bool {
-        self.build_key
-            .as_ref()
-            .is_some_and(|key| key.source == source && key.source_timeframe == source_timeframe)
-    }
-
-    pub(super) fn mark_kline_bars_dirty(&mut self, timeframe: Timeframe, bars: &[UnixMs]) {
-        if self.uses_source(StudyDataSource::Kline, timeframe) {
-            self.mark_times_dirty(bars.iter().copied());
-        }
-    }
-
-    pub(super) fn apply_trade_update(&mut self, update: ProfileTradeUpdate<'_>) {
-        match update {
-            ProfileTradeUpdate::Live(trades) => self.mark_live_trades_dirty(trades),
-            ProfileTradeUpdate::Historical {
-                trades,
-                batches_done,
-            } => self.mark_historical_trades_dirty(trades, batches_done),
-        }
-    }
-
-    fn mark_live_trades_dirty(&mut self, trades: &[Trade]) {
-        if self.uses_source(StudyDataSource::Trades, TPO_TRADE_COVERAGE_TIMEFRAME) {
-            self.mark_times_dirty(trades.iter().map(|trade| trade.time));
-        }
-    }
-
-    fn mark_historical_trades_dirty(&mut self, trades: &[Trade], is_batches_done: bool) {
-        if !self.uses_source(StudyDataSource::Trades, TPO_TRADE_COVERAGE_TIMEFRAME) {
-            return;
-        }
-        self.mark_times_dirty(trades.iter().map(|trade| trade.time));
-        if is_batches_done {
-            let incomplete = self
-                .profiles
-                .iter()
-                .filter(|profile| {
-                    profile.status == data::chart::kline::TpoProfileStatus::Incomplete
-                })
-                .map(|profile| profile.start)
-                .collect::<Vec<_>>();
-            for start in incomplete {
-                self.mark_profile_dirty(start);
+    pub(super) fn update_kline_tail(&mut self, bars: &[Kline], version: (u64, u64)) {
+        if bars.is_empty() {
+            // A tail outside the retained window leaves the completed profiles intact.
+            if let Some(key) = &mut self.build_key
+                && matches!(key.identity, TpoSourceIdentity::Kline(_))
+            {
+                key.identity = TpoSourceIdentity::Kline(Some(version));
             }
+        } else {
+            self.mark_times_dirty(bars.iter().map(|bar| bar.time));
+        }
+    }
+
+    fn append_trades(&mut self, trades: &[Trade]) {
+        if let Some(cache) = &mut self.trade_cache {
+            cache.append(trades);
+            self.mark_times_dirty(trades.iter().map(|trade| trade.time));
         }
     }
 
@@ -454,6 +513,14 @@ impl TpoState {
 
     pub fn profiles(&self) -> &[TpoProfile] {
         &self.profiles
+    }
+
+    pub(super) fn publishable_for(&self, key: &TpoBuildKey) -> bool {
+        self.error.is_none()
+            && self.build_key.as_ref().is_some_and(|completed| {
+                build_compatible(completed, key)
+                    && !identity_forces_full(&completed.identity, &key.identity)
+            })
     }
 
     pub fn edits(&self) -> &TpoBoundaryEdits {

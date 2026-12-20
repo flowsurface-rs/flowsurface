@@ -14,7 +14,6 @@ mod version;
 mod widget;
 mod window;
 
-use connector::client::DataSources;
 use data::chart::kline::indicators::manifest;
 use data::{layout::WindowSpec, sidebar};
 use deferred::Deferred;
@@ -42,7 +41,7 @@ use iced::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::time::Instant;
 
 fn main() {
     logger::install_panic_hook();
@@ -92,7 +91,8 @@ struct Flowsurface {
     layout_manager: LayoutManager,
     theme_editor: ThemeEditor,
     network_editor: NetworkEditor,
-    data_sources: Arc<DataSources>,
+    market: connector::market::MarketData,
+    api_http: reqwest::Client,
     audio_stream: AudioStream,
     settings: modal::settings::Settings,
     theme: ThemeState,
@@ -104,13 +104,14 @@ struct Flowsurface {
 #[derive(Debug, Clone)]
 enum Message {
     Sidebar(screen::sidebar::Message),
-    MarketWsEvent(exchange::Event),
+    FetchEvent(connector::fetcher::FetchEvent),
     Dashboard {
         /// If `None`, the active layout is used for the event.
         layout_id: Option<uuid::Uuid>,
         event: dashboard::Message,
     },
-    Tick(std::time::Instant),
+    MarketWsEvent(exchange::Event),
+    Tick(Instant),
     WindowEvent(window::Event),
     ExitRequested(HashMap<window::Id, WindowSpec>),
     SaveStateRequested(HashMap<window::Id, WindowSpec>),
@@ -143,13 +144,14 @@ impl Flowsurface {
             window::open(config)
         };
 
-        let data_sources = Arc::new(DataSources::new(&saved_state.network));
+        let market = connector::market::MarketData::new(&saved_state.network);
+        let api_http = connector::api_http_client(&saved_state.network);
 
         let (sidebar, launch_sidebar) = screen::sidebar::Sidebar::new(
             &saved_state.sidebar,
             saved_state.cache_market_metadata,
-            data_sources.exchange.clone(),
-            data_sources.api_http.clone(),
+            market.exchange().clone(),
+            api_http.clone(),
         );
 
         let (audio_stream, audio_init_err) = AudioStream::new(saved_state.audio_cfg);
@@ -169,7 +171,8 @@ impl Flowsurface {
             window_scale_factors: window::WindowScaleFactors::new(main_window_id),
             audio_stream,
             sidebar,
-            data_sources,
+            market,
+            api_http,
             settings,
             theme: ThemeState::new(saved_state.theme),
             notifications: Notifications::new(),
@@ -232,54 +235,41 @@ impl Flowsurface {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::FetchEvent(event) => {
+                if let Some(error) = self.market.on_fetch_event(event) {
+                    self.notifications.push(Toast::error(error));
+                }
+                return Task::none();
+            }
             Message::MarketWsEvent(event) => {
-                let main_window_id = self.main_window.id;
-                if self.layout_manager.active_layout_id().is_none() {
-                    return Task::none();
-                }
-                let dashboard = self.active_dashboard_mut();
-
-                match event {
-                    exchange::Event::Connected(_streams) => {}
-                    exchange::Event::Disconnected(_streams, reason) => {
-                        log::info!("a stream disconnected from WS: {reason:?}");
+                self.market.ingest(event, |stream, buffer| {
+                    if let Some(msg) = self.audio_stream.try_play_sound(stream, buffer) {
+                        self.notifications.push(Toast::error(msg));
                     }
-                    exchange::Event::DepthReceived(stream, update_t, depth) => {
-                        let task =
-                            dashboard.ingest_live_depth(&stream, update_t, depth, main_window_id);
-                        return self.map_dashboard_task(task, None);
-                    }
-                    exchange::Event::TradesReceived(stream, update_t, buffer) => {
-                        let task = dashboard.ingest_live_trades(
-                            &stream,
-                            &buffer,
-                            update_t,
-                            main_window_id,
-                        );
-
-                        if let Some(msg) = self.audio_stream.try_play_sound(&stream, &buffer) {
-                            self.notifications.push(Toast::error(msg));
-                        }
-
-                        return self.map_dashboard_task(task, None);
-                    }
-                    exchange::Event::KlineReceived(stream, kline) => {
-                        let task = dashboard.ingest_live_kline(&stream, &kline, main_window_id);
-                        return self.map_dashboard_task(task, None);
-                    }
-                }
+                });
             }
             Message::Tick(now) => {
                 let main_window_id = self.main_window.id;
-                let data_sources = Arc::clone(&self.data_sources);
-                if self.layout_manager.active_layout_id().is_none() {
-                    return Task::none();
+                let (task, streams_changed) =
+                    self.layout_manager.active_dashboard_mut().map_or_else(
+                        || (Task::none(), false),
+                        |dashboard| {
+                            dashboard.tick(
+                                now,
+                                self.market.store(),
+                                self.market.fetcher(),
+                                main_window_id,
+                            )
+                        },
+                    );
+
+                self.layout_manager.sync_drawings(main_window_id);
+                if streams_changed {
+                    self.refresh_store_policy();
                 }
 
-                let task = self
-                    .active_dashboard_mut()
-                    .tick(now, &data_sources, main_window_id);
-                return self.map_dashboard_task(task, None);
+                let store_task = self.maintain_store(now);
+                return Task::batch([store_task, self.map_dashboard_task(task, None)]);
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
             Message::WindowScaleFactorUpdated {
@@ -302,6 +292,7 @@ impl Flowsurface {
                     self.sidebar.set_menu(None);
                 } else {
                     if self.active_dashboard_mut().go_back(main_window) {
+                        self.layout_manager.sync_drawings(main_window);
                         return Task::none();
                     } else if self.active_dashboard().focus.is_some() {
                         self.active_dashboard_mut().clear_focus();
@@ -323,11 +314,18 @@ impl Flowsurface {
                 let active_layout_id = active_layout.unique;
                 let layout_id = id.unwrap_or(active_layout_id);
 
+                if let dashboard::Message::DispatchFetches(demands) = msg {
+                    if layout_id != active_layout_id {
+                        return Task::none();
+                    }
+                    return self.market.dispatch(demands).map(Message::FetchEvent);
+                }
+
                 let Some((main_task, event)) = self.layout_manager.update_dashboard(
                     msg,
                     &main_window,
                     &layout_id,
-                    &self.data_sources,
+                    self.market.store(),
                 ) else {
                     return Task::none();
                 };
@@ -433,6 +431,7 @@ impl Flowsurface {
                     None => Task::none(),
                 };
 
+                self.refresh_store_policy();
                 return self
                     .map_dashboard_task(main_task, Some(layout_id))
                     .chain(additional_task);
@@ -508,6 +507,7 @@ impl Flowsurface {
                                 configuration(ser_dashboard.pane.clone()),
                                 popout_windows,
                                 ser_dashboard.chart_settings,
+                                ser_dashboard.link_groups,
                             );
 
                             manager.insert_layout(new_layout.clone(), dashboard);
@@ -635,28 +635,27 @@ impl Flowsurface {
                     Some(screen::sidebar::Action::MenuChanged(_)) => {}
                     Some(screen::sidebar::Action::TickerSelected(ticker_info, content)) => {
                         let main_window_id = self.main_window.id;
-                        let data_sources = Arc::clone(&self.data_sources);
-                        if self.layout_manager.active_layout_id().is_none() {
+                        let Some(dashboard) = self.layout_manager.active_dashboard_mut() else {
                             return task.map(Message::Sidebar);
-                        }
-
-                        let dashboard_task = {
-                            if let Some(kind) = content {
-                                self.active_dashboard_mut().init_focused_pane(
-                                    &data_sources,
-                                    main_window_id,
-                                    ticker_info,
-                                    kind,
-                                )
-                            } else {
-                                self.active_dashboard_mut().switch_tickers_in_group(
-                                    &data_sources,
-                                    main_window_id,
-                                    ticker_info,
-                                )
-                            }
                         };
 
+                        let dashboard_task = if let Some(kind) = content {
+                            dashboard.init_focused_pane(
+                                self.market.store(),
+                                main_window_id,
+                                ticker_info,
+                                kind,
+                            )
+                        } else {
+                            dashboard.switch_tickers_in_group(
+                                self.market.store(),
+                                main_window_id,
+                                ticker_info,
+                            )
+                        };
+
+                        self.layout_manager.sync_drawings(main_window_id);
+                        self.refresh_store_policy();
                         return self.map_dashboard_task(dashboard_task, None);
                     }
                     Some(screen::sidebar::Action::ErrorOccurred(err)) => {
@@ -702,6 +701,7 @@ impl Flowsurface {
                     pixel_ratio,
                     &self.theme,
                     self.layout_manager.chart_resources(),
+                    self.market.fetcher(),
                 )
                 .map(move |msg| Message::Dashboard {
                     layout_id: None,
@@ -753,6 +753,7 @@ impl Flowsurface {
                         pixel_ratio,
                         &self.theme,
                         self.layout_manager.chart_resources(),
+                        self.market.fetcher(),
                     )
                     .map(move |msg| Message::Dashboard {
                         layout_id: None,
@@ -797,7 +798,7 @@ impl Flowsurface {
 
         let exchange_streams = self
             .active_dashboard()
-            .market_subscriptions(&self.data_sources.exchange)
+            .market_subscriptions(self.market.exchange())
             .map(Message::MarketWsEvent);
 
         let tick = iced::window::frames().map(Message::Tick);
@@ -822,30 +823,20 @@ impl Flowsurface {
     }
 
     fn active_dashboard(&self) -> &Dashboard {
-        let active_layout = self
-            .layout_manager
-            .active_layout_id()
-            .expect("No active layout");
         self.layout_manager
-            .get(active_layout.unique)
-            .map(|layout| &layout.dashboard)
+            .active_dashboard()
             .expect("No active dashboard")
     }
 
     fn active_dashboard_mut(&mut self) -> &mut Dashboard {
-        let active_layout = self
-            .layout_manager
-            .active_layout_id()
-            .expect("No active layout");
         self.layout_manager
-            .get_mut(active_layout.unique)
-            .map(|layout| &mut layout.dashboard)
+            .active_dashboard_mut()
             .expect("No active dashboard")
     }
 
     fn update_shared_chart_resources(&mut self, message: manifest::Message) -> Task<Message> {
         self.layout_manager
-            .update_chart_resources(message, &self.data_sources.api_http)
+            .update_chart_resources(message, &self.api_http)
             .map(Message::SharedChartResources)
     }
 
@@ -905,8 +896,11 @@ impl Flowsurface {
 
                 if window_id != main_window {
                     self.window_scale_factors.remove(window_id);
-                    self.active_dashboard_mut().popout.remove(&window_id);
-                    return window::close(window_id);
+                    let dashboard = self.active_dashboard_mut();
+                    dashboard.popout.remove(&window_id);
+                    let refresh = dashboard.refresh_streams(main_window);
+                    self.refresh_store_policy();
+                    return window::close(window_id).chain(self.map_dashboard_task(refresh, None));
                 }
 
                 let dashboard = self.active_dashboard_mut();
@@ -923,6 +917,30 @@ impl Flowsurface {
         }
     }
 
+    fn maintain_store(&mut self, now: Instant) -> Task<Message> {
+        let main_window = self.main_window.id;
+        let layout_manager = &self.layout_manager;
+        self.market
+            .maintain_if_due(now, |store| {
+                layout_manager
+                    .active_dashboard()
+                    .map_or_else(Default::default, |dashboard| {
+                        dashboard.maintenance_demands(store, main_window)
+                    })
+            })
+            .map(Message::FetchEvent)
+    }
+
+    fn refresh_store_policy(&mut self) {
+        let main_window = self.main_window.id;
+        let policy = self
+            .layout_manager
+            .active_dashboard()
+            .map(|dashboard| dashboard.market_policy(main_window))
+            .unwrap_or_default();
+        self.market.apply_policy(policy);
+    }
+
     fn load_layout(&mut self, layout_uid: uuid::Uuid, main_window: window::Id) -> Task<Message> {
         if let Err(err) = self.layout_manager.set_active_layout(layout_uid) {
             log::error!("Failed to set active layout: {}", err);
@@ -936,6 +954,8 @@ impl Flowsurface {
             .layout_manager
             .get_mut(layout_uid)
             .map(|layout| layout.dashboard.load_layout(main_window));
+        self.layout_manager.sync_drawings(main_window);
+        self.refresh_store_policy();
 
         task.map(|task| self.map_dashboard_task(task, Some(layout_uid)))
             .unwrap_or_else(|| {
@@ -1177,6 +1197,7 @@ impl Flowsurface {
         }
 
         let layouts = data::Layouts {
+            shared_drawings: self.layout_manager.chart_resources().drawings.saved(),
             chart_presets: self.layout_manager.presets().entries().to_vec(),
             layouts: ser_layouts,
             active_layout: self

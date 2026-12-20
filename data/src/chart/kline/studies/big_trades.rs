@@ -103,19 +103,12 @@ pub(crate) struct BigTradesCache {
 }
 
 impl BigTradesCache {
-    pub(crate) fn new(
-        threshold: u64,
-        trades: &[Trade],
-        ticker_info: &TickerInfo,
-        basis: Basis,
-    ) -> Self {
-        let mut cache = Self {
+    pub(crate) fn new_empty(threshold: u64) -> Self {
+        Self {
             threshold,
             entries: Vec::new(),
             consumed: 0,
-        };
-        cache.fold(trades, ticker_info, basis);
-        cache
+        }
     }
 
     pub(crate) fn threshold(&self) -> u64 {
@@ -134,28 +127,24 @@ impl BigTradesCache {
         &self.entries[start..end]
     }
 
-    pub(crate) fn fold(&mut self, trades: &[Trade], ticker_info: &TickerInfo, basis: Basis) {
-        let start = self.consumed.min(trades.len());
+    pub(crate) fn append(&mut self, trades: &[Trade], ticker_info: &TickerInfo, basis: Basis) {
+        let start = self.consumed;
         let previous_len = self.entries.len();
         let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
         let market_type = ticker_info.market_type();
         let threshold = self.threshold as f64;
-        self.entries.extend(
-            trades[start..]
-                .iter()
-                .enumerate()
-                .filter_map(|(offset, trade)| {
-                    let notional =
-                        market_type.qty_in_quote_value(trade.qty, trade.price, size_in_quote_ccy);
-                    (notional >= threshold).then_some(BigTradeEntry {
-                        index: start + offset,
-                        time: trade.time,
-                        price: trade.price,
-                        notional,
-                        is_sell: trade.is_sell,
-                    })
-                }),
-        );
+        self.entries
+            .extend(trades.iter().enumerate().filter_map(|(offset, trade)| {
+                let notional =
+                    market_type.qty_in_quote_value(trade.qty, trade.price, size_in_quote_ccy);
+                (notional >= threshold).then_some(BigTradeEntry {
+                    index: start + offset,
+                    time: trade.time,
+                    price: trade.price,
+                    notional,
+                    is_sell: trade.is_sell,
+                })
+            }));
         if basis.is_time()
             && !self.entries[previous_len.saturating_sub(1)..]
                 .is_sorted_by_key(|entry| (entry.time, entry.index))
@@ -163,7 +152,7 @@ impl BigTradesCache {
             self.entries
                 .sort_unstable_by_key(|entry| (entry.time, entry.index));
         }
-        self.consumed = trades.len();
+        self.consumed += trades.len();
     }
 
     pub(crate) fn clear(&mut self) {

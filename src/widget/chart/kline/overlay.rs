@@ -127,7 +127,7 @@ impl OverlayView<'_> {
         pixels: PixelGeometry,
         drawing_magnet: bool,
     ) {
-        if scene.interaction.readouts_visible()
+        if scene.interaction.lines_visible()
             && let Some(cursor) = scene.interaction.cursor
         {
             let magnetic_anchor = drawing_magnet
@@ -164,16 +164,18 @@ impl OverlayView<'_> {
                 .with_color(line_color)
                 .with_width(crosshair_width);
 
-            frame.stroke(
-                &canvas::Path::line(
-                    Point::new(gx, scene.layout.regions.plot.y),
-                    Point::new(
-                        gx,
-                        scene.layout.regions.plot.y + scene.layout.regions.plot.height,
+            if cursor.x_visible {
+                frame.stroke(
+                    &canvas::Path::line(
+                        Point::new(gx, scene.layout.regions.plot.y),
+                        Point::new(
+                            gx,
+                            scene.layout.regions.plot.y + scene.layout.regions.plot.height,
+                        ),
                     ),
-                ),
-                stroke,
-            );
+                    stroke,
+                );
+            }
 
             if cursor.y_primary_unit.is_some() || cursor.y_indicator_unit.is_some() {
                 frame.stroke(
@@ -244,7 +246,7 @@ impl OverlayView<'_> {
         let frame = &mut before_timer;
         let mut badge_filter = AxisBadgeFilter::default();
 
-        if scene.interaction.readouts_visible()
+        if scene.interaction.lines_visible()
             && let Some(cursor) = scene.interaction.cursor
         {
             let magnetic_anchor = drawing_magnet
@@ -291,14 +293,16 @@ impl OverlayView<'_> {
                 );
             }
 
-            let x_text = self.format_x_crosshair_label(scene.x.axis, cursor.x_unit);
-            self.drawing.draw_x_axis_badge(
-                frame,
-                palette,
-                pixels.snap_x_to_cell(scene.layout.regions.plot.x + cursor.x_plot),
-                &x_text,
-                &mut badge_filter,
-            );
+            if cursor.x_visible {
+                let x_text = self.format_x_crosshair_label(scene.x.axis, cursor.x_unit);
+                self.drawing.draw_x_axis_badge(
+                    frame,
+                    palette,
+                    pixels.snap_x_to_cell(scene.layout.regions.plot.x + cursor.x_plot),
+                    &x_text,
+                    &mut badge_filter,
+                );
+            }
         }
 
         let timer =

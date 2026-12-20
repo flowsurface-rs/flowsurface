@@ -1,7 +1,7 @@
 use crate::adapter::limiter::RateLimiter;
-use crate::adapter::{AdapterError, KlinePage, Venue};
+use crate::adapter::{AdapterError, KlinePage, TradePage, Venue};
 use crate::depth::DepthPayload;
-use crate::{OpenInterest, Ticker, TickerInfo, TickerStats, Timeframe, Trade, UnixMs};
+use crate::{OpenInterest, Ticker, TickerInfo, TickerStats, Timeframe, UnixMs};
 
 use futures::future::BoxFuture;
 use reqwest::{Client, Method, Response, header};
@@ -45,8 +45,9 @@ pub(super) enum FetchCommand<M> {
     Trades {
         ticker: TickerInfo,
         from_time: UnixMs,
+        to: UnixMs,
         data_path: Option<PathBuf>,
-        reply: ResponseTx<Vec<Trade>>,
+        reply: ResponseTx<TradePage>,
     },
 }
 
@@ -289,9 +290,10 @@ pub(super) trait FetchCommandHandler<M> {
         &mut self,
         ticker_info: TickerInfo,
         from_time: UnixMs,
+        to: UnixMs,
         data_path: Option<PathBuf>,
-    ) -> BoxFuture<'_, Result<Vec<Trade>, AdapterError>> {
-        let _ = (ticker_info, from_time, data_path);
+    ) -> BoxFuture<'_, Result<TradePage, AdapterError>> {
+        let _ = (ticker_info, from_time, to, data_path);
         Box::pin(async { Err(unsupported_fetch("Trades fetch")) })
     }
 }
@@ -348,10 +350,11 @@ where
                 FetchCommand::Trades {
                     ticker,
                     from_time,
+                    to,
                     data_path,
                     reply,
                 } => {
-                    let result = worker.fetch_trades(ticker, from_time, data_path).await;
+                    let result = worker.fetch_trades(ticker, from_time, to, data_path).await;
                     reply_logged(venue, "trades", result, reply);
                 }
             }

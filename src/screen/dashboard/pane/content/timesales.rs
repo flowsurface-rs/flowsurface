@@ -40,6 +40,7 @@ pub struct TimeAndSales {
     recent_trades: VecDeque<TapeTrade>,
     filtered_trades: VecDeque<TapeTrade>,
     paused_trades_buffer: VecDeque<TapeTrade>,
+    trade_cursor: data::store::LiveTradeCursor,
     hist_agg: HistAgg,
     is_paused: bool,
     max_filtered_qty: Qty,
@@ -56,6 +57,7 @@ impl TimeAndSales {
             recent_trades: VecDeque::new(),
             filtered_trades: VecDeque::new(),
             paused_trades_buffer: VecDeque::new(),
+            trade_cursor: Default::default(),
             hist_agg: HistAgg::default(),
             is_paused: false,
             config: config.unwrap_or_default(),
@@ -122,19 +124,6 @@ impl TimeAndSales {
         self.sources.len() > 1
     }
 
-    fn intern_source(&mut self, ticker_info: TickerInfo) -> u16 {
-        if let Some(index) = self
-            .sources
-            .iter()
-            .position(|info| info.ticker == ticker_info.ticker)
-        {
-            index as u16
-        } else {
-            self.sources.push(ticker_info);
-            (self.sources.len() - 1) as u16
-        }
-    }
-
     fn source_info(&self, source_id: u16) -> TickerInfo {
         self.sources[source_id as usize]
     }
@@ -151,12 +140,26 @@ impl TimeAndSales {
         }
     }
 
-    pub fn insert_buffer(&mut self, ticker_info: TickerInfo, trades_buffer: &[Trade]) {
-        if trades_buffer.is_empty() {
-            return;
+    pub(super) fn sync_trades(&mut self, store: &data::TickerStore) {
+        // All sources share an arrival sequence, including tickers added to an existing tape.
+        let mut batches = Vec::new();
+        let mut latest = self.trade_cursor;
+        for (id, &ticker) in self.sources.iter().enumerate() {
+            let mut cursor = self.trade_cursor;
+            for (seq, rows) in store.live_trades(ticker, &mut cursor) {
+                batches.push((seq, id as u16, rows));
+            }
+            latest = latest.max(cursor);
         }
+        self.trade_cursor = latest;
+        batches.sort_unstable_by_key(|&(seq, _, _)| seq);
+        for (_, source_id, rows) in batches {
+            self.insert_buffer(source_id, rows);
+        }
+    }
 
-        let source_id = self.intern_source(ticker_info);
+    fn insert_buffer(&mut self, source_id: u16, trades_buffer: &[Trade]) {
+        let ticker_info = self.source_info(source_id);
         let size_unit = volume_size_unit();
 
         if self.is_paused {

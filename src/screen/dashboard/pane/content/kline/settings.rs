@@ -279,7 +279,6 @@ impl<'a> SettingsContext<'a> {
 pub(super) enum InspectorEffect {
     None,
     Command(ChartCommand),
-    StudyConfigurator(KlineStudy),
     OpenUrl(String),
 }
 
@@ -347,8 +346,10 @@ pub enum Message {
     LegendVisibilityChanged(LegendVisibility),
     ResetFootprintSettings,
     ResetSeriesSettings(TickerInfo),
+    ResetStudyInputs(KlineStudyId),
+    ResetStudyStyle(KlineStudyId),
     StudyTabSelected(inspector::InspectorTab),
-    Study(KlineStudy),
+    Study(study::StudyUpdate),
     Indicator {
         instance_id: data::chart::kline::IndicatorInstanceId,
         message: IndicatorIdSettingsMessage,
@@ -1650,13 +1651,12 @@ impl SettingsTarget {
             )),
             SettingsTarget::Series(ticker) => Some(Message::ResetSeriesSettings(*ticker)),
             SettingsTarget::Study(modal) => {
-                let study = context.studies.study(modal.study_id())?;
-                let defaults = match scope {
-                    ResetScope::Inputs => study.with_default_inputs(context.basis),
-                    ResetScope::Style => study.with_default_style(),
-                    ResetScope::All => return None,
-                };
-                Some(Message::Study(defaults))
+                context.studies.study(modal.study_id())?;
+                match scope {
+                    ResetScope::Inputs => Some(Message::ResetStudyInputs(modal.study_id())),
+                    ResetScope::Style => Some(Message::ResetStudyStyle(modal.study_id())),
+                    ResetScope::All => None,
+                }
             }
         }
     }
@@ -2136,7 +2136,25 @@ impl InspectorState {
             Message::ResetSeriesSettings(ticker_info) => {
                 return InspectorEffect::Command(ChartCommand::ResetSeriesSettings { ticker_info });
             }
-            Message::Study(message) => return InspectorEffect::StudyConfigurator(message),
+            Message::ResetStudyInputs(id) => {
+                return InspectorEffect::Command(ChartCommand::Study(
+                    super::StudyCommand::ResetInputs(id),
+                ));
+            }
+            Message::ResetStudyStyle(id) => {
+                return InspectorEffect::Command(ChartCommand::Study(
+                    super::StudyCommand::ResetStyle(id),
+                ));
+            }
+            Message::Study(message) => {
+                let command = match message {
+                    study::StudyUpdate::Configure(study) => super::StudyCommand::Configure(study),
+                    study::StudyUpdate::SetVolumeProfileSchedule { id, schedule } => {
+                        super::StudyCommand::SetVolumeProfileSchedule { id, schedule }
+                    }
+                };
+                return InspectorEffect::Command(ChartCommand::Study(command));
+            }
             Message::SeriesEditor(_) => return InspectorEffect::None,
         }
 

@@ -40,12 +40,11 @@ impl Cell {
 
 pub struct BigTradesObject {
     config: BigTradesConfig,
-    enabled: bool,
 }
 
 impl BigTradesObject {
-    pub fn new(config: BigTradesConfig, enabled: bool) -> Self {
-        Self { config, enabled }
+    pub fn new(config: BigTradesConfig) -> Self {
+        Self { config }
     }
 
     pub(super) fn paint(
@@ -70,9 +69,6 @@ impl BigTradesObject {
         generated_accents: &[iced::Color; ACCENT_COUNT],
         pixels: PixelGeometry,
     ) {
-        if !self.enabled {
-            return;
-        }
         let Some(series) = context.coordinates.series.first() else {
             return;
         };

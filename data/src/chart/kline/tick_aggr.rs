@@ -1,6 +1,6 @@
-use crate::aggr;
-use crate::chart::kline::footprint::{ClusterKind, KlineTrades};
-use crate::chart::kline::poc::NPoc;
+use super::footprint::{ClusterKind, KlineTrades};
+use super::poc::NPoc;
+use crate::chart::TickCount;
 use exchange::unit::Qty;
 use exchange::unit::price::{Price, PriceStep};
 use exchange::{Kline, Trade, Volume};
@@ -53,12 +53,8 @@ impl TickAccumulation {
             .max_cluster_qty(cluster_kind, highest, lowest)
     }
 
-    pub fn is_full(&self, interval: aggr::TickCount) -> bool {
+    pub fn is_full(&self, interval: TickCount) -> bool {
         self.tick_count >= interval.0 as usize
-    }
-
-    pub fn poc_price(&self) -> Option<Price> {
-        self.footprint.poc_price()
     }
 
     pub fn set_poc_status(&mut self, status: NPoc) {
@@ -73,23 +69,17 @@ impl TickAccumulation {
 #[derive(Debug, Clone)]
 pub struct TickAggr {
     pub datapoints: Vec<TickAccumulation>,
-    pub interval: aggr::TickCount,
+    pub interval: TickCount,
     pub tick_size: PriceStep,
 }
 
 impl TickAggr {
-    pub fn new(interval: aggr::TickCount, tick_size: PriceStep, raw_trades: &[Trade]) -> Self {
-        let mut tick_aggr = Self {
+    pub fn new(interval: TickCount, tick_size: PriceStep) -> Self {
+        Self {
             datapoints: Vec::new(),
             interval,
             tick_size,
-        };
-
-        if !raw_trades.is_empty() {
-            tick_aggr.insert_trades(raw_trades);
         }
-
-        tick_aggr
     }
 
     pub fn change_tick_size(&mut self, tick_size: PriceStep) {
@@ -99,7 +89,7 @@ impl TickAggr {
         }
     }
 
-    pub fn insert_trades(&mut self, buffer: &[Trade]) -> Option<usize> {
+    pub fn insert_trades_raw(&mut self, buffer: &[Trade]) -> Option<usize> {
         if buffer.is_empty() {
             return None;
         }
@@ -120,10 +110,13 @@ impl TickAggr {
                     .push(TickAccumulation::new(trade, self.tick_size));
             }
         }
+        Some(first_updated)
+    }
+
+    pub fn finalize_pocs(&mut self, first_updated: usize) {
         for point in &mut self.datapoints[first_updated..] {
             point.calculate_poc();
         }
-        Some(first_updated)
     }
 
     pub fn max_qty_idx_range(

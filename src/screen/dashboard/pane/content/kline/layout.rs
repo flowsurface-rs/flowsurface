@@ -1,7 +1,7 @@
-use super::fetch::FetchCoordinator;
 use super::presentation::{IndicatorPresentationCache, IndicatorPresentationResolver};
 use super::rebuild::{RebuildCoordinator, RebuildSnapshot};
 use super::{DataRequirements, UpdatePolicy};
+use crate::connector::fetcher::{FetchCoordinator, FetchKey};
 use crate::widget::chart::kline::IndicatorPresentationContext;
 use data::chart::Basis;
 use data::chart::kline::composition::{ChartComposition, MarkKind};
@@ -12,8 +12,8 @@ use data::chart::kline::indicators::{
 use data::chart::kline::{
     BaseSeriesSource, IndicatorConfig, IndicatorId, IndicatorInputCoverage,
     IndicatorInputCoverageState, IndicatorInputSource, IndicatorInstance, IndicatorInstanceId,
-    IndicatorInstanceStore, IndicatorOutputRef, IndicatorStyleOverrides, IndicatorUpdateScope,
-    KlineData, KlineIndexChange, LineStrokeStyle, ThemeAccent,
+    IndicatorInstanceStore, IndicatorOutputRef, IndicatorStyleOverrides, KlineData,
+    LineStrokeStyle, ThemeAccent,
 };
 use data::config::theme::{ThemeColor, ThemeColorShade};
 use exchange::TickerInfo;
@@ -22,7 +22,7 @@ use rustc_hash::FxHashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndicatorRebuildReason {
     InputFetch,
-    HistoricalDataChanged(IndicatorUpdateScope),
+    HistoricalDataChanged,
     IndicatorSettingsChanged,
     BasisChanged,
     IndicatorStructureChanged,
@@ -68,20 +68,13 @@ impl IndicatorChange {
 pub(super) struct IndicatorRebuildPlan {
     dirty_ids: Vec<IndicatorInstanceId>,
     pub(super) replay_ids: Vec<IndicatorInstanceId>,
-    validated_epochs: Vec<(IndicatorInstanceId, u64)>,
-}
-
-struct IndicatorRebuildGroup {
-    dirty_ids: Vec<IndicatorInstanceId>,
-    calculation_ids: Vec<IndicatorInstanceId>,
-    scope: IndicatorUpdateScope,
 }
 
 impl IndicatorRebuildReason {
     fn allows_partial_recalculation(self) -> bool {
         matches!(
             self,
-            Self::InputFetch | Self::HistoricalDataChanged(_) | Self::IndicatorSettingsChanged
+            Self::InputFetch | Self::HistoricalDataChanged | Self::IndicatorSettingsChanged
         )
     }
 
@@ -99,16 +92,11 @@ impl IndicatorRebuildReason {
         }
 
         match (self, next) {
-            (Self::IndicatorSettingsChanged, Self::InputFetch | Self::HistoricalDataChanged(_)) => {
+            (Self::IndicatorSettingsChanged, Self::InputFetch | Self::HistoricalDataChanged) => {
                 Self::IndicatorSettingsChanged
             }
-            (Self::InputFetch, Self::HistoricalDataChanged(_))
-            | (Self::HistoricalDataChanged(_), Self::InputFetch) => {
-                Self::HistoricalDataChanged(IndicatorUpdateScope::Full)
-            }
-            (Self::HistoricalDataChanged(first), Self::HistoricalDataChanged(second)) => {
-                Self::HistoricalDataChanged(first.merge(second))
-            }
+            (Self::InputFetch, Self::HistoricalDataChanged)
+            | (Self::HistoricalDataChanged, Self::InputFetch) => Self::HistoricalDataChanged,
             (_, next) => next,
         }
     }
@@ -120,7 +108,6 @@ pub(super) struct IndicatorState {
     pub(super) instances: IndicatorInstanceStore,
     pub(super) input_coverage: IndicatorInputCoverage,
     dirty_reasons: FxHashMap<IndicatorInstanceId, IndicatorRebuildReason>,
-    dirty_epochs: FxHashMap<IndicatorInstanceId, u64>,
     preview_dirty: bool,
     rebuild: RebuildCoordinator,
 }
@@ -195,7 +182,6 @@ impl IndicatorState {
             instances,
             input_coverage: IndicatorInputCoverage::default(),
             dirty_reasons: FxHashMap::default(),
-            dirty_epochs: FxHashMap::default(),
             preview_dirty: false,
             rebuild: RebuildCoordinator::default(),
         }
@@ -231,44 +217,15 @@ impl IndicatorState {
             .reconcile_attached_indicator_placements(&self.instances)
     }
 
-    pub(super) fn remap_coverage(&mut self, change: KlineIndexChange) {
-        match change {
-            KlineIndexChange::None => {}
-            KlineIndexChange::Prefix(prefix) => self.input_coverage.remap_prefix(prefix),
-            KlineIndexChange::Explicit(previous_indices) => {
-                self.input_coverage.remap(&previous_indices)
-            }
-        }
-    }
-
-    pub(super) fn update_coverage_frames(&mut self, frames: &[indicator_engine::IndicatorFrame]) {
-        self.input_coverage.update_frames(frames);
-    }
-
-    pub(super) fn set_preview_dirty(&mut self, dirty: bool) {
-        self.preview_dirty = dirty;
-    }
-
     pub(super) fn retain_dirty_for(&mut self, active: &[IndicatorInstanceId]) {
         self.dirty_reasons.retain(|id, _| active.contains(id));
-        self.dirty_epochs.retain(|id, _| active.contains(id));
     }
 
     pub(super) fn allow_partial_rebuilds(&mut self) {
-        let changed = self
-            .dirty_reasons
-            .iter_mut()
-            .filter_map(|(id, reason)| {
-                if reason.hides_output() {
-                    *reason = IndicatorRebuildReason::InputFetch;
-                    Some(*id)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        for id in changed {
-            self.bump_dirty_epoch(id);
+        for reason in self.dirty_reasons.values_mut() {
+            if reason.hides_output() {
+                *reason = IndicatorRebuildReason::InputFetch;
+            }
         }
     }
 
@@ -767,7 +724,6 @@ impl IndicatorState {
             return;
         }
 
-        self.bump_dirty_epoch(id);
         if reason.invalidates_input_coverage() {
             self.input_coverage = IndicatorInputCoverage::default();
         }
@@ -777,20 +733,8 @@ impl IndicatorState {
             .or_insert(reason);
     }
 
-    fn bump_dirty_epoch(&mut self, id: IndicatorInstanceId) {
-        let epoch = self.dirty_epochs.entry(id).or_default();
-        *epoch = epoch.wrapping_add(1);
-    }
-
     pub(super) fn rebuild_reason(&self, id: IndicatorInstanceId) -> Option<IndicatorRebuildReason> {
         self.dirty_reasons.get(&id).copied()
-    }
-
-    fn rebuild_scope(&self, id: IndicatorInstanceId) -> IndicatorUpdateScope {
-        match self.rebuild_reason(id) {
-            Some(IndicatorRebuildReason::HistoricalDataChanged(scope)) => scope,
-            _ => IndicatorUpdateScope::Full,
-        }
     }
 
     pub(super) fn hides_rebuild_output(&self, id: IndicatorInstanceId) -> bool {
@@ -806,10 +750,6 @@ impl IndicatorState {
                     .is_none_or(|reason| matches!(reason, IndicatorRebuildReason::InputFetch))
             })
             .collect()
-    }
-
-    pub(super) fn needs_rebuild(&self) -> bool {
-        !self.dirty_reasons.is_empty()
     }
 
     pub(super) fn mark_for_inputs(
@@ -832,41 +772,43 @@ impl IndicatorState {
         self.mark_with_dependents(data, &roots, reason);
     }
 
-    pub(super) fn mark_for_candle_ticker(
+    pub(super) fn refresh_inputs(
         &mut self,
-        data: &KlineData,
-        ticker: TickerInfo,
-        reason: IndicatorRebuildReason,
+        data: &mut KlineData,
+        basis: Basis,
+        trades: bool,
+        changes: data::chart::kline::ChartChanges,
     ) {
-        if ticker == data.base_ticker() {
+        if changes.oi {
+            self.mark_for_inputs(
+                data,
+                &[IndicatorInputSource::OpenInterest],
+                IndicatorRebuildReason::InputFetch,
+            );
+        }
+        let reason = IndicatorRebuildReason::HistoricalDataChanged;
+        use data::store::CandleChange;
+        if matches!(
+            changes.base.candles,
+            CandleChange::Corrected | CandleChange::Reindexed
+        ) {
             self.mark_rebuild_pending(reason);
+        } else if changes.base.trades == data::chart::kline::series::TradeUpdate::Historical {
+            let roots = self
+                .selected_indicators()
+                .into_iter()
+                .filter(|id| self.trade_request_affects(*id))
+                .collect::<Vec<_>>();
+            self.mark_with_dependents(data, &roots, reason);
         }
-    }
-
-    pub(super) fn mark_for_trade_ticker(
-        &mut self,
-        data: &KlineData,
-        ticker: TickerInfo,
-        reason: IndicatorRebuildReason,
-    ) {
-        if ticker != data.base_ticker() {
-            return;
-        }
-        let roots = self
-            .selected_indicators()
-            .into_iter()
-            .filter(|id| self.trade_request_affects(*id))
-            .collect::<Vec<_>>();
-        self.mark_with_dependents(data, &roots, reason);
-    }
-
-    pub(super) fn trade_request_affects_indicator(
-        &self,
-        id: IndicatorInstanceId,
-        data: &KlineData,
-        ticker: TickerInfo,
-    ) -> bool {
-        ticker == data.base_ticker() && self.trade_request_affects(id)
+        let committed_from = match changes.base.candles {
+            CandleChange::Appended(start) => Some(start),
+            _ => None,
+        };
+        let frames =
+            data.advance_indicators(committed_from, basis, &self.incremental_ids(), trades);
+        self.input_coverage.update_frames(&frames);
+        self.preview_dirty = committed_from.is_none();
     }
 
     pub(super) fn mark_with_dependents(
@@ -892,31 +834,26 @@ impl IndicatorState {
         &mut self,
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
         trade_data_enabled: bool,
     ) -> Option<impl std::future::Future<Output = u64> + Send + 'static + use<>> {
         let active_ids = self.selected_indicators();
-        if let Some(snapshot) = self.rebuild.snapshot_mut() {
-            let epochs_changed = snapshot.plan.validated_epochs.iter().any(|(id, epoch)| {
-                self.dirty_epochs.get(id).copied().unwrap_or_default() != *epoch
-            });
-            let obsolete = !snapshot.matches_calculation(data, &self.instances, &active_ids)
-                || (epochs_changed
-                    && !snapshot
-                        .accepts_prefix(&data.committed_indicator_frames(trade_data_enabled)));
-            if obsolete {
-                self.rebuild.cancel();
-            } else if epochs_changed {
-                for (id, epoch) in &mut snapshot.plan.validated_epochs {
-                    *epoch = self.dirty_epochs.get(id).copied().unwrap_or_default();
-                }
-            }
+        // Cheap cancellation only: settings and selection changes make
+        // the snapshot obsolete. Market-data changes are validated when
+        // the result is ready, so in-flight polling stays capture-free.
+        let obsolete = self.rebuild.snapshot().is_some_and(|snapshot| {
+            !snapshot.matches_calculation(data, &self.instances, &active_ids)
+        });
+        if obsolete {
+            self.rebuild.cancel();
         }
         if self.pending_rebuild_job().is_none() {
-            let plan = self.full_rebuild_plan(data, fetch)?;
+            let plan = self.full_rebuild_plan(data, fetch, basis)?;
+            let capture = data.capture_indicator_frames(basis, trade_data_enabled);
             self.rebuild.prepare(RebuildSnapshot {
                 plan,
                 active_ids,
-                frames: data.committed_indicator_frames(trade_data_enabled),
+                capture,
                 instances: std::sync::Arc::new(self.instances.clone()),
                 basis: data.base_series().map(|series| series.basis()),
                 base_ticker: data.base_ticker(),
@@ -929,122 +866,74 @@ impl IndicatorState {
         &mut self,
         data: &mut KlineData,
         job_id: u64,
+        basis: data::chart::Basis,
         trade_data_enabled: bool,
     ) -> bool {
+        if self.rebuild.completed_snapshot(job_id).is_none() {
+            return false;
+        }
+        let settings_match = self.rebuild.snapshot().is_some_and(|snapshot| {
+            snapshot.matches_calculation(data, &self.instances, &self.selected_indicators())
+        });
+        if !settings_match {
+            let _ = self.rebuild.poll(job_id);
+            return false;
+        }
+        let fresh = data.capture_indicator_frames(basis, trade_data_enabled);
         let Some(completed) = self.rebuild.poll(job_id) else {
             return false;
         };
-        if !completed.snapshot.matches_calculation(
-            data,
-            &self.instances,
-            &self.selected_indicators(),
-        ) {
+        if !completed.snapshot.capture.accepts_prefix(&fresh) {
             return false;
         }
-        let frames = data.committed_indicator_frames(trade_data_enabled);
-        if !completed.snapshot.accepts_prefix(&frames) {
-            return false;
-        }
-        if frames.len() > completed.snapshot.frames.len() {
-            self.rebuild.prepare_catchup(completed, frames);
+        if fresh.committed.len() > completed.snapshot.capture.committed.len() {
+            self.rebuild.prepare_catchup(completed, fresh);
             return false;
         }
         let snapshot = completed.snapshot;
         self.accept_full_rebuild(
             data,
             completed.output,
-            &snapshot.frames,
+            &fresh.committed,
             &snapshot.plan.dirty_ids,
             &snapshot.plan.replay_ids,
+            basis,
             trade_data_enabled,
         );
-        data.preview_indicator_open_for(&snapshot.plan.replay_ids, trade_data_enabled);
+        data.preview_indicator_open_for(&snapshot.plan.replay_ids, basis, trade_data_enabled);
         true
-    }
-
-    fn ready_rebuild_groups(
-        &self,
-        data: &KlineData,
-        fetch: &FetchCoordinator,
-    ) -> Vec<IndicatorRebuildGroup> {
-        let active = self.selected_indicators();
-        let dirty = self
-            .dirty_reasons
-            .keys()
-            .copied()
-            .filter(|id| active.contains(id))
-            .collect::<Vec<_>>();
-        rebuild_groups(data, &dirty)
-            .into_iter()
-            .filter_map(|group| {
-                let calculation_ids = data.calculation_indicator_ids(&group);
-                let waits_for_complete_inputs = group.iter().any(|id| {
-                    self.rebuild_reason(*id)
-                        .is_some_and(|reason| !reason.allows_partial_recalculation())
-                });
-                if waits_for_complete_inputs
-                    && self.has_pending_inputs(&calculation_ids, data, fetch)
-                {
-                    return None;
-                }
-                let scope = group
-                    .iter()
-                    .map(|id| self.rebuild_scope(*id))
-                    .reduce(IndicatorUpdateScope::merge)
-                    .unwrap_or(IndicatorUpdateScope::Full);
-                let scope = if data.has_indicator_entries(&group) {
-                    scope
-                } else {
-                    IndicatorUpdateScope::Full
-                };
-                let scope = if data.can_recalculate_incrementally(&group, scope) {
-                    scope
-                } else {
-                    IndicatorUpdateScope::Full
-                };
-                Some(IndicatorRebuildGroup {
-                    dirty_ids: group,
-                    calculation_ids,
-                    scope,
-                })
-            })
-            .collect()
     }
 
     fn full_rebuild_plan(
         &self,
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: Basis,
     ) -> Option<IndicatorRebuildPlan> {
+        let dirty = self
+            .selected_indicators()
+            .into_iter()
+            .filter(|id| self.dirty_reasons.contains_key(id))
+            .collect::<Vec<_>>();
         let mut dirty_ids = Vec::new();
         let mut replay_ids = Vec::new();
-        for group in self
-            .ready_rebuild_groups(data, fetch)
-            .into_iter()
-            .filter(|group| group.scope.is_full())
-        {
-            for id in group.dirty_ids {
-                if !dirty_ids.contains(&id) {
-                    dirty_ids.push(id);
-                }
+        for group in rebuild_groups(data, &dirty) {
+            let calculations = data.calculation_indicator_ids(&group);
+            if group.iter().any(|id| self.hides_rebuild_output(*id))
+                && self.has_pending_inputs(&calculations, data, fetch, basis)
+            {
+                continue;
             }
-            for id in group.calculation_ids {
+            dirty_ids.extend(group);
+            for id in calculations {
                 if !replay_ids.contains(&id) {
                     replay_ids.push(id);
                 }
             }
         }
-
-        (!dirty_ids.is_empty()).then(|| {
-            let validated_epochs = replay_ids
-                .iter()
-                .map(|id| (*id, self.dirty_epochs.get(id).copied().unwrap_or_default()))
-                .collect();
-            IndicatorRebuildPlan {
-                dirty_ids,
-                replay_ids,
-                validated_epochs,
-            }
+        (!dirty_ids.is_empty()).then_some(IndicatorRebuildPlan {
+            dirty_ids,
+            replay_ids,
         })
     }
 
@@ -1055,75 +944,28 @@ impl IndicatorState {
         frames: &[indicator_engine::IndicatorFrame],
         dirty_ids: &[IndicatorInstanceId],
         replay_ids: &[IndicatorInstanceId],
+        basis: data::chart::Basis,
         trade_data_enabled: bool,
     ) {
         let active_ids = self.selected_indicators();
         data.merge_indicator_host(host, replay_ids, &active_ids, &self.instances);
-        self.input_coverage = data.indicator_input_coverage_for_frames(frames, trade_data_enabled);
+        self.input_coverage =
+            data.indicator_input_coverage_for_frames(frames, basis, trade_data_enabled);
         self.dirty_reasons.retain(|id, _| !dirty_ids.contains(id));
         self.preview_dirty = self.dirty_reasons.keys().any(|id| active_ids.contains(id));
     }
 
-    pub(super) fn recalculate(
+    pub(super) fn preview_clean(
         &mut self,
         data: &mut KlineData,
-        fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
         trade_data_enabled: bool,
     ) -> bool {
-        if !self.needs_rebuild() {
-            return false;
-        }
-        let active = self.selected_indicators();
-        self.dirty_reasons.retain(|id, _| active.contains(id));
-
-        let mut rebuilt_ids = Vec::new();
-        let mut incremental_frames = Vec::new();
-        let mut changed = false;
-
-        for group in self.ready_rebuild_groups(data, fetch).into_iter() {
-            let IndicatorUpdateScope::From(start) = group.scope else {
-                continue;
-            };
-            let frames = data.append_indicator_frames(&group.dirty_ids, start, trade_data_enabled);
-            incremental_frames.extend(frames.iter().cloned());
-            self.dirty_reasons
-                .retain(|id, _| !group.dirty_ids.contains(id));
-            rebuilt_ids.extend(group.dirty_ids);
-            changed = true;
-        }
-
-        if !changed {
-            return false;
-        }
-
-        self.input_coverage.update_frames(&incremental_frames);
-        if let Some(frame) = data.latest_indicator_frame(trade_data_enabled) {
-            self.input_coverage.update_frames(&[frame]);
-        }
-
-        let clean_preview = if self.preview_dirty {
-            self.incremental_ids()
-                .into_iter()
-                .filter(|id| !rebuilt_ids.contains(id))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        if !clean_preview.is_empty() {
-            data.preview_indicator_open_for(&clean_preview, trade_data_enabled);
-            self.preview_dirty = false;
-        } else if self.dirty_reasons.is_empty() {
-            self.preview_dirty = false;
-        }
-        changed
-    }
-
-    pub(super) fn preview_clean(&mut self, data: &mut KlineData, trade_data_enabled: bool) -> bool {
         if !self.preview_dirty {
             return false;
         }
         let ids = self.incremental_ids();
-        data.preview_indicator_open_for(&ids, trade_data_enabled);
+        data.preview_indicator_open_for(&ids, basis, trade_data_enabled);
         self.preview_dirty = false;
         true
     }
@@ -1133,19 +975,21 @@ impl IndicatorState {
         ids: &[IndicatorInstanceId],
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
     ) -> bool {
         ids.iter()
-            .any(|id| self.has_pending_input(*id, data, fetch))
+            .any(|id| self.has_pending_input(*id, data, fetch, basis))
     }
 
     pub(super) fn pending_input_ids(
         &self,
         data: &KlineData,
         fetch: &FetchCoordinator,
+        basis: data::chart::Basis,
     ) -> Vec<IndicatorInstanceId> {
         self.selected_indicators()
             .into_iter()
-            .filter(|id| self.has_pending_input(*id, data, fetch))
+            .filter(|id| self.has_pending_input(*id, data, fetch, basis))
             .collect()
     }
 
@@ -1154,31 +998,39 @@ impl IndicatorState {
         id: IndicatorInstanceId,
         data: &KlineData,
         fetch: &FetchCoordinator,
-    ) -> bool {
-        fetch
-            .pending_requests()
-            .any(|(ticker, range)| self.request_blocks(id, ticker, range, data))
-    }
-
-    fn request_blocks(
-        &self,
-        id: IndicatorInstanceId,
-        ticker: TickerInfo,
-        range: data::chart::kline::FetchRange,
-        data: &KlineData,
+        basis: data::chart::Basis,
     ) -> bool {
         let Some(instance) = self.indicator(id) else {
             return false;
         };
-        match range {
-            data::chart::kline::FetchRange::Kline(..) => ticker == data.base_ticker(),
-            data::chart::kline::FetchRange::ProfileKline { .. } => false,
-            data::chart::kline::FetchRange::OpenInterest { .. } => instance
-                .kind
-                .definition()
-                .uses(IndicatorInputSource::OpenInterest),
-            data::chart::kline::FetchRange::Trades(..) => self.trade_request_affects(id),
-        }
+        let base_ticker = data.base_ticker();
+
+        let trades_block = if let Basis::Time(timeframe) = basis {
+            if fetch.is_pending(FetchKey::Kline {
+                ticker: base_ticker,
+                timeframe,
+            }) {
+                return true;
+            }
+            let definition = instance.kind.definition();
+            if definition.uses(IndicatorInputSource::OpenInterest)
+                && fetch.is_pending(FetchKey::OpenInterest {
+                    ticker: base_ticker,
+                    timeframe,
+                })
+            {
+                return true;
+            }
+            definition.requires(IndicatorInputSource::Trades)
+                || definition.requires(IndicatorInputSource::DirectionalVolume)
+        } else {
+            self.trade_request_affects(id)
+        };
+
+        trades_block
+            && fetch.is_pending(FetchKey::Trades {
+                ticker: base_ticker,
+            })
     }
 
     fn trade_request_affects(&self, id: IndicatorInstanceId) -> bool {

@@ -1464,13 +1464,6 @@ impl ScriptIndicatorRuntime {
 }
 
 impl ScriptIndicatorRuntime {
-    pub(super) fn committed_index(&self) -> Option<usize> {
-        match &self.state {
-            ScriptRuntimeState::Active(instance) => instance.committed_index(),
-            ScriptRuntimeState::Quarantined(_) => None,
-        }
-    }
-
     pub(super) fn evaluate_closed(&mut self, frame: &IndicatorFrame) {
         let ScriptRuntimeState::Active(instance) = &mut self.state else {
             return;
@@ -1716,7 +1709,7 @@ mark(title = "Bars", source = "value", kind = "histogram", color_slot = "bars")
             let registration = registration(compiled, origin).expect("source should register");
             for (basis, expected) in [
                 (Basis::Time(exchange::Timeframe::M1), None),
-                (Basis::Tick(crate::aggr::TickCount(100)), tick_reason),
+                (Basis::Tick(crate::chart::TickCount(100)), tick_reason),
                 (Basis::Time(exchange::Timeframe::M1), None),
             ] {
                 assert_eq!(

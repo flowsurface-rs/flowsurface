@@ -267,15 +267,12 @@ impl WsAdapter for TradeAdapter {
                 }
             });
 
-            if websocket
+            websocket
                 .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
                     deal_subscription.to_string().as_bytes(),
                 )))
                 .await
-                .is_err()
-            {
-                log::error!("Failed to subscribe to trade stream for {}", symbol);
-            }
+                .map_err(|err| format!("Failed to subscribe to MEXC trades for {symbol}: {err}"))?;
         }
 
         Ok(websocket)
@@ -720,15 +717,15 @@ impl WsAdapter for KlineAdapter {
                 "gzip": false,
             });
 
-            if websocket
+            websocket
                 .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
                     subscribe_msg.to_string().as_bytes(),
                 )))
                 .await
-                .is_ok()
-            {
-                subscribed_any = true;
-            }
+                .map_err(|err| {
+                    format!("Failed to subscribe to MEXC candles for {symbol}: {err}")
+                })?;
+            subscribed_any = true;
         }
 
         if !subscribed_any {

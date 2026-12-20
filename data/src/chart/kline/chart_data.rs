@@ -1,43 +1,52 @@
-use super::indicators::{
-    IndicatorHost, IndicatorInputCoverage, IndicatorInputSource, OpenInterestSeries,
-};
-use super::series::KlineSeries;
+use super::indicators::{IndicatorHost, IndicatorInputCoverage};
+use super::series::{KlineSeries, SeriesChanges};
 use super::{
-    IndicatorInstanceId, IndicatorInstanceStore, IndicatorUpdateScope, KlineIndexChange,
-    KlineStudy, KlineUpdate, LineStrokeStyle, MIN_LINE_WIDTH, SeriesColor, StudyDataSource,
-    ThemeAccent,
+    IndicatorInstanceId, IndicatorInstanceStore, KlineStudy, LineStrokeStyle, MIN_LINE_WIDTH,
+    SeriesColor, StudyDataSource, ThemeAccent,
 };
+use crate::TickerStore;
 use crate::chart::Basis;
-use exchange::{Kline, TickMultiplier, TickerInfo, Timeframe, Trade, UnixMs, unit::PriceStep};
+use crate::store::CandleChange;
+use exchange::{TickMultiplier, TickerInfo, Timeframe, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
-pub struct LiveIndicatorUpdate {
-    pub committed_bar: bool,
-    pub rebuild_scope: Option<IndicatorUpdateScope>,
-    pub closed_trade_correction: bool,
-    pub coverage_frames: Vec<IndicatorFrame>,
-    pub index_change: KlineIndexChange,
+#[derive(Default, PartialEq, Eq)]
+pub struct ChartChanges {
+    pub base: SeriesChanges,
+    pub comparisons: SeriesChanges,
+    pub oi: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HistoricalInputUpdate {
-    Rejected,
-    NoData { has_consumer: bool },
-    Ignored,
-    Applied,
-}
-
-impl HistoricalInputUpdate {
-    pub fn needs_rebuild(self) -> bool {
-        matches!(self, Self::NoData { has_consumer: true } | Self::Applied)
+impl ChartChanges {
+    pub fn historical(&self) -> bool {
+        self.base.historical() || self.comparisons.historical() || self.oi
     }
+}
+
+/// Worker results remain usable while the captured committed frames are a prefix of the current input.
+pub struct IndicatorCapture {
+    pub committed: Arc<[IndicatorFrame]>,
+}
+
+impl IndicatorCapture {
+    pub fn accepts_prefix(&self, current: &Self) -> bool {
+        current.committed.starts_with(&self.committed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DataRequirements {
+    pub trades: bool,
+    pub open_interest: bool,
 }
 
 pub struct KlineData {
     series: Vec<KlineSeries>,
+    oi: Option<crate::store::DirectOiSeries>,
     indicator_host: IndicatorHost,
+    output_generation: u64,
     base_ticker: TickerInfo,
     series_index: FxHashMap<TickerInfo, usize>,
     tick_multiplier: TickMultiplier,
@@ -47,7 +56,9 @@ impl KlineData {
     pub fn new(base_ticker: TickerInfo, tick_multiplier: TickMultiplier) -> Self {
         Self {
             series: Vec::new(),
+            oi: None,
             indicator_host: IndicatorHost::default(),
+            output_generation: 0,
             base_ticker,
             series_index: FxHashMap::default(),
             tick_multiplier,
@@ -69,8 +80,21 @@ impl KlineData {
         &self.series
     }
 
+    pub fn output_generation(&self) -> u64 {
+        self.output_generation
+    }
     pub fn indicator_host(&self) -> &IndicatorHost {
         &self.indicator_host
+    }
+
+    pub fn capture_indicator_frames(
+        &self,
+        basis: Basis,
+        trade_data_enabled: bool,
+    ) -> IndicatorCapture {
+        IndicatorCapture {
+            committed: self.committed_indicator_frames(basis, trade_data_enabled),
+        }
     }
 
     pub fn merge_indicator_host(
@@ -82,16 +106,12 @@ impl KlineData {
     ) {
         self.indicator_host
             .merge_rebuilt(rebuilt, replaced_ids, active_ids, indicators);
+        self.output_generation = self.output_generation.wrapping_add(1);
     }
 
-    pub fn remap_indicator_outputs(&mut self, change: KlineIndexChange) {
-        match change {
-            KlineIndexChange::None => {}
-            KlineIndexChange::Prefix(prefix) => self.indicator_host.remap_outputs_prefix(prefix),
-            KlineIndexChange::Explicit(previous_indices) => {
-                self.indicator_host.remap_outputs(&previous_indices)
-            }
-        }
+    pub fn clear_indicator_outputs(&mut self) {
+        self.indicator_host.drop_all_outputs();
+        self.output_generation = self.output_generation.wrapping_add(1);
     }
 
     pub fn dependent_indicator_ids(
@@ -108,10 +128,6 @@ impl KlineData {
         self.indicator_host.calculation_ids(roots)
     }
 
-    pub fn has_indicator_entries(&self, ids: &[IndicatorInstanceId]) -> bool {
-        self.indicator_host.has_entries(ids)
-    }
-
     pub fn tick_multiplier(&self) -> TickMultiplier {
         self.tick_multiplier
     }
@@ -126,9 +142,14 @@ impl KlineData {
         self.series.get_mut(idx)
     }
 
-    pub fn configure_recurring_profile_intervals(&mut self, intervals: &[(Timeframe, PriceStep)]) {
+    pub fn configure_trade_studies(
+        &mut self,
+        intervals: &[(Timeframe, PriceStep)],
+        threshold: Option<u64>,
+        ticker_store: &TickerStore,
+    ) {
         if let Some(base_series) = self.base_series_mut() {
-            base_series.configure_recurring_profile_intervals(intervals);
+            base_series.configure_trade_studies(intervals, threshold, ticker_store);
         }
     }
 
@@ -136,12 +157,6 @@ impl KlineData {
         let tick_size = self.tick_size();
         if let Some(series) = self.base_series_mut() {
             series.prepare_trade_price_distribution(earliest, latest, tick_size);
-        }
-    }
-
-    pub fn configure_big_trades_threshold(&mut self, threshold: Option<u64>) {
-        if let Some(base_series) = self.base_series_mut() {
-            base_series.configure_big_trades_threshold(threshold);
         }
     }
 
@@ -261,24 +276,6 @@ impl KlineData {
         }
     }
 
-    pub fn reset_for_basis(&mut self, basis: Basis, preserve_raw_trades: bool) {
-        for series in &mut self.series {
-            series.set_aggregation_basis(basis, preserve_raw_trades);
-        }
-    }
-
-    pub fn configure_series_for_basis(&mut self, basis: Basis) {
-        for series in &mut self.series {
-            let tick_size = self
-                .tick_multiplier
-                .multiply_with_min_tick_step(series.ticker_info);
-            if series.basis() != basis {
-                series.set_aggregation_basis(basis, true);
-            }
-            series.set_tick_size(tick_size);
-        }
-    }
-
     pub fn configure_indicators(
         &mut self,
         indicators: &IndicatorInstanceStore,
@@ -288,60 +285,41 @@ impl KlineData {
             .set_active(active_indicators, indicators)
     }
 
-    pub fn can_recalculate_incrementally(
+    pub fn committed_indicator_frames(
         &self,
-        ids: &[IndicatorInstanceId],
-        scope: IndicatorUpdateScope,
-    ) -> bool {
-        let IndicatorUpdateScope::From(start) = scope else {
-            return false;
-        };
-        self.indicator_host.can_append_from(ids, start)
-            && self.base_series().is_none_or(|series| {
-                series
-                    .committed_points()
-                    .filter(|point| point.index >= start)
-                    .take(2)
-                    .count()
-                    <= 1
-            })
-    }
-
-    pub fn append_indicator_frames(
-        &mut self,
-        indicator_ids: &[IndicatorInstanceId],
-        start: usize,
+        basis: Basis,
         trade_data_enabled: bool,
     ) -> Arc<[IndicatorFrame]> {
-        let frames = self.evaluate_closed_append_from(start, indicator_ids, trade_data_enabled);
-        self.preview_indicator_open_for(indicator_ids, trade_data_enabled);
-        frames.into()
-    }
-
-    pub fn committed_indicator_frames(&self, trade_data_enabled: bool) -> Arc<[IndicatorFrame]> {
         let Some(base_series) = self.base_series() else {
             return Arc::from([]);
         };
         let frames = base_series
             .committed_points()
-            .map(|point| self.indicator_frame(point.index, point.kline.time, trade_data_enabled))
+            .map(|point| {
+                self.indicator_frame(point.index, point.kline.time, basis, trade_data_enabled)
+            })
             .collect::<Vec<_>>();
         frames.into()
     }
 
-    pub fn latest_indicator_frame(&self, trade_data_enabled: bool) -> Option<IndicatorFrame> {
+    pub fn latest_indicator_frame(
+        &self,
+        basis: Basis,
+        trade_data_enabled: bool,
+    ) -> Option<IndicatorFrame> {
         let base_series = self.base_series()?;
         let point = base_series.latest_point()?;
-        Some(self.indicator_frame(point.index, point.kline.time, trade_data_enabled))
+        Some(self.indicator_frame(point.index, point.kline.time, basis, trade_data_enabled))
     }
 
     pub fn indicator_input_coverage_for_frames(
         &self,
         committed_frames: &[IndicatorFrame],
+        basis: Basis,
         trade_data_enabled: bool,
     ) -> IndicatorInputCoverage {
         let mut frames = committed_frames.to_vec();
-        if let Some(latest) = self.latest_indicator_frame(trade_data_enabled) {
+        if let Some(latest) = self.latest_indicator_frame(basis, trade_data_enabled) {
             if let Some(existing) = frames.iter_mut().find(|frame| frame.index == latest.index) {
                 *existing = latest;
             } else {
@@ -354,57 +332,34 @@ impl KlineData {
     pub fn preview_indicator_open_for(
         &mut self,
         ids: &[IndicatorInstanceId],
+        basis: Basis,
         trade_data_enabled: bool,
     ) -> bool {
-        let Some(frame) = self.latest_indicator_frame(trade_data_enabled) else {
+        let Some(frame) = self.latest_indicator_frame(basis, trade_data_enabled) else {
             return false;
         };
         self.indicator_host.preview_open_selected(ids, &frame);
         true
     }
 
-    fn evaluate_closed_previous_frame(
-        &mut self,
-        time: Option<exchange::UnixMs>,
-        indicator_ids: &[IndicatorInstanceId],
-        trade_data_enabled: bool,
-    ) -> Option<IndicatorFrame> {
-        let time = time?;
-        let base_series = self.base_series()?;
-
-        let committed_len = base_series.point_count().saturating_sub(1);
-        let point = base_series
-            .points()
-            .take(committed_len)
-            .next_back()
-            .filter(|point| point.kline.time == time)?;
-
-        let frame = self.indicator_frame(point.index, point.kline.time, trade_data_enabled);
-
-        self.indicator_host
-            .evaluate_closed_selected(indicator_ids, &frame);
-        Some(frame)
-    }
-
     fn evaluate_closed_append_from(
         &mut self,
         start: usize,
         indicator_ids: &[IndicatorInstanceId],
+        basis: Basis,
         trade_data_enabled: bool,
     ) -> Vec<IndicatorFrame> {
-        let points = self
-            .base_series()
-            .map(|series| {
-                series
-                    .committed_points()
-                    .skip(start)
-                    .map(|point| (point.index, point.kline.time))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut frames = Vec::with_capacity(points.len());
-        for (index, time) in points {
-            let frame = self.indicator_frame(index, time, trade_data_enabled);
+        let Some(series) = self.base_series() else {
+            return Vec::new();
+        };
+        let end = series.point_count().saturating_sub(1);
+        let mut frames = Vec::with_capacity(end.saturating_sub(start));
+        for index in start..end {
+            let time = self
+                .base_series()
+                .and_then(|base| base.time_at_index(index))
+                .expect("committed candle");
+            let frame = self.indicator_frame(index, time, basis, trade_data_enabled);
             self.indicator_host
                 .evaluate_closed_selected(indicator_ids, &frame);
             frames.push(frame);
@@ -416,248 +371,82 @@ impl KlineData {
         &self,
         index: usize,
         time: exchange::UnixMs,
+        basis: Basis,
         trade_data_enabled: bool,
     ) -> IndicatorFrame {
         let base_series = self
             .base_series()
             .expect("indicator frame requires a base series");
         // Open interest is an as-of input; plot offsets are presentation metadata.
-        let open_interest = base_series
-            .open_interest()
-            .and_then(|series| series.latest_at_or_before(time));
+        let open_interest = match basis {
+            Basis::Time(_) => self
+                .oi
+                .as_ref()
+                .and_then(|oi| oi.values.range(..=time).next_back().map(|(_, v)| *v)),
+            Basis::Tick(_) => None,
+        };
         base_series.indicator_frame(index, time, open_interest, trade_data_enabled)
     }
 
-    fn closed_trade_correction_start(
-        &self,
-        trades: &[Trade],
-        timeframe: Timeframe,
-    ) -> Option<usize> {
-        let earliest_trade_bar = trades
-            .iter()
-            .map(|trade| trade.time.floor_to(timeframe))
-            .min()?;
-        let base_series = self.base_series()?;
-        let latest_closed_time = base_series
-            .points()
-            .rev()
-            .nth(1)
-            .map(|point| point.kline.time)?;
-        if earliest_trade_bar > latest_closed_time {
-            return None;
-        }
-
-        Some(
-            base_series
-                .committed_points()
-                .find(|point| point.kline.time >= earliest_trade_bar)
-                .map_or(0, |point| point.index),
-        )
-    }
-
-    pub fn has_closed_trade_correction(&self, trades: &[Trade], basis: Basis) -> bool {
-        match basis {
-            Basis::Time(timeframe) => self
-                .closed_trade_correction_start(trades, timeframe)
-                .is_some(),
-            Basis::Tick(_) => false,
-        }
-    }
-
-    fn committed_indicator_frames_from(
-        &self,
-        start: usize,
-        trade_data_enabled: bool,
-    ) -> Vec<IndicatorFrame> {
-        self.base_series()
-            .map(|series| {
-                series
-                    .committed_points()
-                    .skip(start)
-                    .map(|point| {
-                        self.indicator_frame(point.index, point.kline.time, trade_data_enabled)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    pub fn insert_historical_klines(
+    pub fn refresh(
         &mut self,
-        ticker_info: TickerInfo,
-        klines: &[Kline],
+        store: &TickerStore,
         basis: Basis,
-    ) -> Option<KlineUpdate> {
-        let idx = self.series_index.get(&ticker_info).copied()?;
-
-        if klines.is_empty() {
-            return None;
-        }
-        self.series[idx].insert_klines(klines, basis)
-    }
-
-    pub fn update_live_kline(
-        &mut self,
-        ticker_info: &TickerInfo,
-        kline: &Kline,
-        basis: Basis,
-        indicator_ids: &[IndicatorInstanceId],
-        trade_data_enabled: bool,
-    ) -> Option<LiveIndicatorUpdate> {
-        let idx = self.series_index.get(ticker_info).copied()?;
-        let previous_time = self.series[idx]
-            .latest_point()
-            .map(|point| point.kline.time);
-        let next_time = kline.time;
-        let is_base = *ticker_info == self.base_ticker;
-        let starts_new_bar = previous_time.is_some_and(|time| next_time > time);
-        let update = self.series[idx].update_latest_kline(kline, basis)?;
-        let rebuild_scope = (is_base
-            && update.scope.is_full()
-            && previous_time.is_some_and(|time| next_time < time))
-        .then_some(IndicatorUpdateScope::Full);
-        let coverage_frames = if starts_new_bar && is_base {
-            let committed_frame = self.evaluate_closed_previous_frame(
-                previous_time,
-                indicator_ids,
-                trade_data_enabled,
-            );
-            self.preview_indicator_open_for(indicator_ids, trade_data_enabled);
-            committed_frame.into_iter().collect()
-        } else {
-            Vec::new()
+        requirements: DataRequirements,
+    ) -> ChartChanges {
+        let mut changes = ChartChanges::default();
+        let oi = match basis {
+            Basis::Time(tf) if requirements.open_interest => {
+                store.open_interest(self.base_ticker, tf)
+            }
+            _ => None,
         };
-        Some(LiveIndicatorUpdate {
-            committed_bar: starts_new_bar && is_base,
-            rebuild_scope,
-            closed_trade_correction: false,
-            coverage_frames,
-            index_change: update.index_change,
-        })
-    }
-
-    pub fn insert_live_trades(
-        &mut self,
-        ticker_info: &TickerInfo,
-        trades: &[Trade],
-        basis: Basis,
-        indicator_ids: &[IndicatorInstanceId],
-        trade_data_enabled: bool,
-    ) -> Option<LiveIndicatorUpdate> {
-        if trades.is_empty() {
-            return None;
-        }
-        let index = self.series_index.get(ticker_info).copied()?;
-
-        let is_base = *ticker_info == self.base_ticker;
-        let correction_start = is_base
-            .then(|| match basis {
-                Basis::Time(timeframe) => self.closed_trade_correction_start(trades, timeframe),
-                Basis::Tick(_) => None,
-            })
-            .flatten();
-        let previous_committed_len = if is_base {
-            self.base_series()
-                .map(|series| series.point_count().saturating_sub(1))
-                .unwrap_or_default()
-        } else {
-            0
-        };
-        let scope = match basis {
-            Basis::Tick(_) => self.series[index].insert_tick_trades(trades),
-            Basis::Time(_) => self.series[index].insert_time_trades(trades),
-        };
-        let committed_len = if matches!(basis, Basis::Tick(_)) && is_base {
-            self.base_series()
-                .map(|series| series.point_count().saturating_sub(1))
-                .unwrap_or_default()
-        } else {
-            previous_committed_len
-        };
-        let deferred_append = committed_len.saturating_sub(previous_committed_len) > 1;
-        let newly_committed_frames = if deferred_append {
-            self.committed_indicator_frames_from(previous_committed_len, trade_data_enabled)
-        } else if committed_len > previous_committed_len {
-            let frames = self.evaluate_closed_append_from(
-                previous_committed_len,
-                indicator_ids,
-                trade_data_enabled,
-            );
-            self.preview_indicator_open_for(indicator_ids, trade_data_enabled);
-            frames
-        } else {
-            Vec::new()
-        };
-        let coverage_frames = correction_start
-            .map(|start| self.committed_indicator_frames_from(start, trade_data_enabled))
-            .unwrap_or(newly_committed_frames);
-        Some(LiveIndicatorUpdate {
-            committed_bar: committed_len > previous_committed_len,
-            rebuild_scope: if is_base && scope.is_full() {
-                Some(IndicatorUpdateScope::Full)
-            } else if deferred_append {
-                Some(IndicatorUpdateScope::From(previous_committed_len))
-            } else {
-                None
-            },
-            closed_trade_correction: correction_start.is_some(),
-            coverage_frames,
-            index_change: KlineIndexChange::None,
-        })
-    }
-
-    pub fn insert_historical_trades(
-        &mut self,
-        ticker_info: TickerInfo,
-        trades: &[Trade],
-        is_batches_done: bool,
-        basis: Basis,
-    ) -> bool {
-        let Basis::Time(_) = basis else {
-            return false;
-        };
-
-        let Some(series) = self
-            .series_index
-            .get(&ticker_info)
-            .copied()
-            .and_then(|index| self.series.get_mut(index))
-        else {
-            return false;
-        };
-
-        if !trades.is_empty() {
-            series.insert_time_trades(trades);
-        }
-        !trades.is_empty() || is_batches_done
-    }
-
-    pub fn insert_historical_open_interest(
-        &mut self,
-        ticker_info: TickerInfo,
-        series: &OpenInterestSeries,
-        indicators: &IndicatorInstanceStore,
-    ) -> HistoricalInputUpdate {
-        if ticker_info != self.base_ticker {
-            return HistoricalInputUpdate::Rejected;
-        }
-        let Some(idx) = self.series_index.get(&ticker_info).copied() else {
-            return HistoricalInputUpdate::Rejected;
-        };
-
-        let has_open_interest_consumer = self
-            .indicator_host
-            .has_input_consumer(IndicatorInputSource::OpenInterest, indicators);
-        if series.is_empty() {
-            return HistoricalInputUpdate::NoData {
-                has_consumer: has_open_interest_consumer,
+        changes.oi = self.oi.as_ref().map(|v| v.rev) != oi.as_ref().map(|v| v.rev);
+        self.oi = oi;
+        let mut clear = false;
+        for series in &mut self.series {
+            let ticker = series.ticker_info;
+            if series.basis() != basis {
+                series.set_aggregation_basis(basis, store);
+                clear = true;
+            }
+            series.set_tick_size(self.tick_multiplier.multiply_with_min_tick_step(ticker));
+            let update = match basis {
+                Basis::Time(_) => {
+                    series.refresh_time(store, ticker == self.base_ticker && requirements.trades)
+                }
+                Basis::Tick(_) => series.refresh_ticks(store),
             };
+            if ticker == self.base_ticker {
+                clear |= update.candles == CandleChange::Reindexed;
+                changes.base = update;
+            } else if !changes.comparisons.historical() && update != SeriesChanges::default() {
+                changes.comparisons = update;
+            }
         }
-        if !has_open_interest_consumer {
-            return HistoricalInputUpdate::Ignored;
+        if clear {
+            self.clear_indicator_outputs();
         }
-        self.series[idx].insert_open_interest(series);
-        HistoricalInputUpdate::Applied
+        changes
+    }
+
+    pub fn advance_indicators(
+        &mut self,
+        start: Option<usize>,
+        basis: Basis,
+        ids: &[IndicatorInstanceId],
+        enabled: bool,
+    ) -> Vec<IndicatorFrame> {
+        let mut frames = start.map_or_else(Vec::new, |i| {
+            self.evaluate_closed_append_from(i, ids, basis, enabled)
+        });
+        if start.is_some() {
+            self.preview_indicator_open_for(ids, basis, enabled);
+        }
+        if let Some(frame) = self.latest_indicator_frame(basis, enabled) {
+            frames.push(frame);
+        }
+        frames
     }
 
     pub fn recurring_profile_cache_requirements(
