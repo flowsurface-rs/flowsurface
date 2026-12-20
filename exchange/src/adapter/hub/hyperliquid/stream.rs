@@ -347,7 +347,6 @@ struct DepthAdapter {
     qty_norm: QtyNormalization,
     user_multiplier: u16,
     local_depth_cache: LocalDepthCache,
-    pending_snapshot_emit_ms: Option<u64>,
     proxy_cfg: Option<crate::proxy::Proxy>,
 }
 
@@ -357,29 +356,25 @@ impl WsAdapter for DepthAdapter {
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
-        let snapshot = self
-            .handle
-            .fetch_depth_snapshot(self.ticker_info.ticker)
-            .await
-            .map_err(|e| format!("Failed to fetch depth snapshot: {e}"))?;
+        let depth_cfg = if self.user_multiplier <= 1 {
+            DepthFeedConfig::full_precision()
+        } else {
+            let snapshot = self
+                .handle
+                .fetch_depth_snapshot(self.ticker_info.ticker)
+                .await
+                .map_err(|e| format!("Failed to fetch depth snapshot: {e}"))?;
 
-        let Some(best_bid_price) = snapshot.bids.first().map(|o| o.price) else {
-            return Err("Depth snapshot missing bids".to_string());
+            let Some(best_bid_price) = snapshot.bids.first().map(|o| o.price) else {
+                return Err("Depth snapshot missing bids".to_string());
+            };
+
+            config_from_multiplier(
+                best_bid_price,
+                self.ticker_info.min_ticksize,
+                self.user_multiplier,
+            )
         };
-
-        let depth_cfg = config_from_multiplier(
-            best_bid_price,
-            self.ticker_info.min_ticksize,
-            self.user_multiplier,
-        );
-        let snapshot_time_ms = snapshot.time.as_u64();
-
-        self.local_depth_cache.update_with_qty_norm(
-            DepthUpdate::Snapshot(snapshot),
-            self.ticker_info.min_ticksize,
-            Some(self.qty_norm),
-        );
-        self.pending_snapshot_emit_ms = Some(snapshot_time_ms);
 
         let mut websocket = connect_websocket(WS_DOMAIN, "/ws", self.proxy_cfg.as_ref())
             .await
@@ -414,15 +409,7 @@ impl WsAdapter for DepthAdapter {
     }
 
     async fn on_connected(&mut self) -> Vec<Event> {
-        if let Some(snapshot_time_ms) = self.pending_snapshot_emit_ms.take() {
-            vec![Event::DepthReceived(
-                self.stream,
-                snapshot_time_ms.into(),
-                self.local_depth_cache.depth.clone(),
-            )]
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
@@ -506,7 +493,6 @@ pub fn connect_depth_stream(
         qty_norm,
         user_multiplier,
         local_depth_cache: LocalDepthCache::default(),
-        pending_snapshot_emit_ms: None,
         proxy_cfg,
     };
 
