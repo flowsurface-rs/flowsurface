@@ -450,6 +450,34 @@ impl TickerStore {
         )
     }
 
+    pub fn uncovered_kline_ranges(
+        &self,
+        ticker_info: TickerInfo,
+        timeframe: Timeframe,
+        from: UnixMs,
+        to: UnixMs,
+    ) -> Vec<(UnixMs, UnixMs)> {
+        let start = from.floor_to(timeframe);
+        let end = to.floor_to(timeframe);
+        if start >= end {
+            return Vec::new();
+        }
+
+        let (direct, tail) = self.candle_sources(ticker_info, timeframe);
+        let direct_times = direct
+            .into_iter()
+            .flat_map(|series| series.bars.range(start..end).map(|(&time, _)| time));
+        let trailing = tail
+            .map(|m1| synthesize_trailing(direct, m1, timeframe))
+            .unwrap_or_default();
+        let trailing_times = trailing
+            .into_iter()
+            .map(|bar| bar.time)
+            .filter(|&time| time >= start && time < end);
+
+        missing_bucket_ranges(direct_times.chain(trailing_times), timeframe, start, end)
+    }
+
     pub fn missing_oi_ranges(
         &self,
         ticker_info: TickerInfo,

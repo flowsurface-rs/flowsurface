@@ -90,6 +90,14 @@ impl ChartUpdate {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum FetchScope {
+    PrimaryKline { empty: bool },
+    OpenInterest,
+    Trades,
+    ProfileKline,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Chart(KlineWidgetEvent),
@@ -1210,53 +1218,119 @@ impl KlineChart {
         }
     }
 
-    fn for_each_fetch_key(&self, mut visit: impl FnMut(FetchKey)) {
+    fn visible_time_window(&self, timeframe: exchange::Timeframe) -> Option<(UnixMs, UnixMs)> {
+        let offset = self
+            .viewport
+            .plot_width
+            .map_or(0.0, |_| self.viewport.horizontal_world.offset());
+        visible_window(self.data.series(), offset, timeframe, self.visible_points())
+    }
+
+    fn for_each_fetch_key(&self, mut visit: impl FnMut(FetchKey, FetchScope)) {
+        fn visit_kline(
+            visit: &mut impl FnMut(FetchKey, FetchScope),
+            ticker: TickerInfo,
+            timeframe: exchange::Timeframe,
+            include_m1: bool,
+            scope: FetchScope,
+        ) {
+            visit(FetchKey::Kline { ticker, timeframe }, scope);
+            if include_m1 && timeframe != exchange::Timeframe::M1 {
+                visit(
+                    FetchKey::Kline {
+                        ticker,
+                        timeframe: exchange::Timeframe::M1,
+                    },
+                    scope,
+                );
+            }
+        }
+
         let ticker = self.data.base_ticker();
         if let Basis::Time(timeframe) = self.basis {
             for series in self.data.series() {
-                let ticker = series.ticker_info;
-                visit(FetchKey::Kline { ticker, timeframe });
-                if timeframe != exchange::Timeframe::M1 {
-                    visit(FetchKey::Kline {
-                        ticker,
-                        timeframe: exchange::Timeframe::M1,
-                    });
-                }
+                visit_kline(
+                    &mut visit,
+                    series.ticker_info,
+                    timeframe,
+                    true,
+                    FetchScope::PrimaryKline {
+                        empty: series.is_empty(),
+                    },
+                );
             }
             let requirements = self.data_requirements();
             if requirements.open_interest {
-                visit(FetchKey::OpenInterest { ticker, timeframe });
+                visit(
+                    FetchKey::OpenInterest { ticker, timeframe },
+                    FetchScope::OpenInterest,
+                );
             }
             if requirements.trades && crate::connector::fetcher::is_trade_fetch_enabled() {
-                visit(FetchKey::Trades { ticker });
+                visit(FetchKey::Trades { ticker }, FetchScope::Trades);
             }
         }
         if let Some(timeframe) = self.studies.profile_kline_timeframe(self.basis, &self.data) {
-            visit(FetchKey::Kline { ticker, timeframe });
-            if !self.basis.is_time() && timeframe != exchange::Timeframe::M1 {
-                visit(FetchKey::Kline {
-                    ticker,
-                    timeframe: exchange::Timeframe::M1,
-                });
-            }
+            visit_kline(
+                &mut visit,
+                ticker,
+                timeframe,
+                !self.basis.is_time(),
+                FetchScope::ProfileKline,
+            );
         }
     }
 
     pub fn collect_active_fetch_keys(&self, keys: &mut rustc_hash::FxHashSet<FetchKey>) {
-        self.for_each_fetch_key(|key| {
+        self.for_each_fetch_key(|key, _| {
             keys.insert(key);
         });
     }
 
     fn pending_fetch_lines(&self, fetch_coordinator: &FetchCoordinator) -> Vec<String> {
+        let visible_raw = match self.basis {
+            Basis::Time(timeframe) => self.visible_time_window(timeframe),
+            Basis::Tick(_) => None,
+        };
+        let visible = match (self.basis, visible_raw) {
+            (Basis::Time(timeframe), Some((start, end))) => Some([(
+                start.floor_to(timeframe),
+                end.floor_to(timeframe).offset_by_timeframe(timeframe, 1),
+            )]),
+            _ => None,
+        };
+        let visible_slice = visible.as_ref().map(|w| w.as_slice());
+        let trade_windows = visible.map(|[vis]| {
+            let mut windows = vec![vis];
+            windows.extend(self.studies.bounded_trade_windows(vis));
+            windows
+        });
+        let profile_windows = self
+            .studies
+            .profile_kline_windows(self.basis, &self.data, visible_raw, UnixMs::now())
+            .map(|(_, windows)| windows);
+
         let mut has_klines = false;
         let mut has_oi = false;
         let mut trade_count = None;
-        self.for_each_fetch_key(|key| match key {
-            FetchKey::Kline { .. } => has_klines |= fetch_coordinator.is_pending(key),
-            FetchKey::OpenInterest { .. } => has_oi = fetch_coordinator.is_pending(key),
-            FetchKey::Trades { ticker } => {
-                trade_count = fetch_coordinator.pending_trade_count(ticker)
+        self.for_each_fetch_key(|key, scope| match scope {
+            FetchScope::PrimaryKline { empty } => {
+                let windows = (!empty).then_some(visible_slice).flatten();
+                has_klines |= fetch_coordinator.pending_activity(key, windows).is_some();
+            }
+            FetchScope::OpenInterest => {
+                has_oi |= fetch_coordinator
+                    .pending_activity(key, visible_slice)
+                    .is_some();
+            }
+            FetchScope::Trades => {
+                trade_count = trade_count
+                    .or_else(|| fetch_coordinator.pending_activity(key, trade_windows.as_deref()));
+            }
+            FetchScope::ProfileKline => {
+                has_klines |= fetch_coordinator
+                    .pending_activity(key, profile_windows.as_deref())
+                    .is_some();
             }
         });
 
@@ -1302,7 +1376,7 @@ impl KlineChart {
             range: padded,
         }];
 
-        if let Some((start, end)) = visible_window(series, offset, timeframe, points) {
+        if let Some((start, end)) = self.visible_time_window(timeframe) {
             let visible = (
                 start.floor_to(timeframe),
                 end.floor_to(timeframe).offset_by_timeframe(timeframe, 1),
@@ -1339,13 +1413,7 @@ impl KlineChart {
             });
         }
 
-        let offset = self
-            .viewport
-            .plot_width
-            .map_or(0.0, |_| self.viewport.horizontal_world.offset());
-        if let Some((start, end)) =
-            visible_window(self.data.series(), offset, timeframe, self.visible_points())
-        {
+        if let Some((start, end)) = self.visible_time_window(timeframe) {
             let visible = (
                 start.floor_to(timeframe),
                 end.floor_to(timeframe).offset_by_timeframe(timeframe, 1),

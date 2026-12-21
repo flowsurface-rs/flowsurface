@@ -211,6 +211,7 @@ enum RangeState {
     Pending {
         id: Uuid,
         ranges: Vec<(UnixMs, UnixMs)>,
+        visible_ranges: Option<Vec<(UnixMs, UnixMs)>>,
         _handle: Handle,
         received_trades: usize,
     },
@@ -223,6 +224,15 @@ enum RangeState {
         to: UnixMs,
         failed_at: UnixMs,
     },
+}
+
+fn ranges_overlap(ranges: &[(UnixMs, UnixMs)], windows: &[(UnixMs, UnixMs)]) -> bool {
+    windows.iter().any(|&(w_from, w_to)| {
+        w_from < w_to
+            && ranges
+                .iter()
+                .any(|&(r_from, r_to)| r_from < r_to && r_from < w_to && w_from < r_to)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -382,8 +392,16 @@ impl FetchCoordinator {
             FetchEvent::KlineRangeFinished {
                 from, to, empty, ..
             } => {
-                if let RangeState::Pending { ranges, .. } = &mut states[pos] {
+                if let RangeState::Pending {
+                    ranges,
+                    visible_ranges,
+                    ..
+                } = &mut states[pos]
+                {
                     ranges.retain(|&range| range != (*from, *to));
+                    if let Some(visible) = visible_ranges {
+                        visible.retain(|&(r_from, r_to)| r_to <= *from || r_from >= *to);
+                    }
                 }
                 if *empty {
                     Self::record_empty(states, *from, *to);
@@ -448,22 +466,32 @@ impl FetchCoordinator {
         self.entries.retain(|_, states| !states.is_empty());
     }
 
-    pub fn is_pending(&self, key: FetchKey) -> bool {
-        self.entries.get(&key).is_some_and(|states| {
-            states
-                .iter()
-                .any(|s| matches!(s, RangeState::Pending { .. }))
+    pub fn pending_activity(
+        &self,
+        key: FetchKey,
+        windows: Option<&[(UnixMs, UnixMs)]>,
+    ) -> Option<usize> {
+        let states = self.entries.get(&key)?;
+        states.iter().find_map(|s| match s {
+            RangeState::Pending {
+                ranges,
+                visible_ranges,
+                received_trades,
+                ..
+            } => {
+                let visible = visible_ranges.as_deref().unwrap_or(ranges);
+                let active = match windows {
+                    Some(windows) => ranges_overlap(visible, windows),
+                    None => visible.iter().any(|&(from, to)| from < to),
+                };
+                active.then_some(*received_trades)
+            }
+            _ => None,
         })
     }
 
-    pub fn pending_trade_count(&self, ticker: TickerInfo) -> Option<usize> {
-        let states = self.entries.get(&FetchKey::Trades { ticker })?;
-        states.iter().find_map(|s| match s {
-            RangeState::Pending {
-                received_trades, ..
-            } => Some(*received_trades),
-            _ => None,
-        })
+    pub fn is_pending(&self, key: FetchKey) -> bool {
+        self.pending_activity(key, None).is_some()
     }
 
     pub fn defer_ranges(&mut self, key: FetchKey, ranges: Vec<(UnixMs, UnixMs)>) {
@@ -485,6 +513,7 @@ impl FetchCoordinator {
         key: FetchKey,
         id: Uuid,
         ranges: Vec<(UnixMs, UnixMs)>,
+        visible_ranges: Option<Vec<(UnixMs, UnixMs)>>,
         handle: Handle,
     ) {
         self.entries
@@ -493,6 +522,7 @@ impl FetchCoordinator {
             .push(RangeState::Pending {
                 id,
                 ranges,
+                visible_ranges,
                 _handle: handle.abort_on_drop(),
                 received_trades: 0,
             });
@@ -579,12 +609,12 @@ impl FetchCoordinator {
             let key = FetchKey::Kline { ticker, timeframe };
             let to_fetch = self.subtract_tracked(key, missing, now);
             if !to_fetch.is_empty() {
-                self.spawn_kline_ranges(self.exchange.clone(), ticker, timeframe, to_fetch, tasks);
+                self.spawn_kline_ranges(store, ticker, timeframe, to_fetch, tasks);
             }
         }
 
         let tail = self.missing_live_1m_tail(store, ticker, timeframe, raw_to, now, settled);
-        self.dispatch_m1_tail(ticker, tail, now, tasks);
+        self.dispatch_m1_tail(store, ticker, tail, now, tasks);
     }
 
     fn missing_live_1m_tail(
@@ -612,6 +642,7 @@ impl FetchCoordinator {
 
     fn dispatch_m1_tail(
         &mut self,
+        store: &TickerStore,
         ticker: TickerInfo,
         missing: Vec<(UnixMs, UnixMs)>,
         now: UnixMs,
@@ -624,13 +655,13 @@ impl FetchCoordinator {
         let key = FetchKey::Kline { ticker, timeframe };
         let ranges = self.subtract_tracked(key, missing, now);
         if !ranges.is_empty() {
-            self.spawn_kline_ranges(self.exchange.clone(), ticker, timeframe, ranges, tasks);
+            self.spawn_kline_ranges(store, ticker, timeframe, ranges, tasks);
         }
     }
 
     fn spawn_kline_ranges(
         &mut self,
-        handles: AdapterHandles,
+        store: &TickerStore,
         ticker: TickerInfo,
         timeframe: Timeframe,
         ranges: Vec<(UnixMs, UnixMs)>,
@@ -639,6 +670,11 @@ impl FetchCoordinator {
         let key = FetchKey::Kline { ticker, timeframe };
         let id = Uuid::new_v4();
         let tracked_ranges = ranges.clone();
+        let visible_ranges = ranges
+            .iter()
+            .flat_map(|&(from, to)| store.uncovered_kline_ranges(ticker, timeframe, from, to))
+            .collect();
+        let handles = self.exchange.clone();
 
         let (task, handle) = Task::sip(
             fetch_klines_ranges(handles, ticker, timeframe, ranges),
@@ -678,7 +714,7 @@ impl FetchCoordinator {
         )
         .abortable();
 
-        self.push_pending(key, id, tracked_ranges, handle);
+        self.push_pending(key, id, tracked_ranges, Some(visible_ranges), handle);
         tasks.push(task);
     }
 
@@ -757,7 +793,7 @@ impl FetchCoordinator {
         )
         .abortable();
 
-        self.push_pending(key, id, tracked_ranges, handle);
+        self.push_pending(key, id, tracked_ranges, None, handle);
         tasks.push(task);
     }
 
@@ -832,7 +868,7 @@ impl FetchCoordinator {
         )
         .abortable();
 
-        self.push_pending(key, id, vec![(span_from, span_to)], handle);
+        self.push_pending(key, id, vec![(span_from, span_to)], None, handle);
         tasks.push(task);
     }
 
