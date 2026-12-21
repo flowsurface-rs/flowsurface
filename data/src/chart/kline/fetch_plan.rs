@@ -241,35 +241,28 @@ impl FetchPlanInput<'_> {
             return None;
         }
 
-        let (from, to) = padded_trade_window(
+        let (earliest, latest) = visible_window(
             std::slice::from_ref(target_series),
             self.horizontal_offset,
             timeframe,
-            self.visible_points,
+            self.visible_points.max(2),
         )?;
-        let data_earliest = target_series.first_time()?;
-        let data_latest = target_series
-            .latest_time()?
-            .offset_by_timeframe(timeframe, 1);
-        let from = from.max(data_earliest);
-        let to = to.min(data_latest).min(self.now);
+
+        let from = earliest
+            .floor_to(timeframe)
+            .offset_by_timeframe(timeframe, -1)
+            .max(target_series.first_time()?);
+        let to = latest
+            .floor_to(timeframe)
+            .offset_by_timeframe(timeframe, 2)
+            .min(
+                target_series
+                    .latest_time()?
+                    .offset_by_timeframe(timeframe, 1),
+            )
+            .min(self.now);
         (from < to).then_some((from, to))
     }
-}
-
-pub fn padded_trade_window(
-    series: &[KlineSeries],
-    horizontal_offset: f32,
-    timeframe: Timeframe,
-    visible_points: u64,
-) -> Option<(UnixMs, UnixMs)> {
-    let (earliest, latest) =
-        visible_window(series, horizontal_offset, timeframe, visible_points.max(2))?;
-    let half_interval = timeframe.to_milliseconds().max(1) / 2;
-    let half_visible_span = latest.saturating_diff(earliest) / 2;
-    let earliest = earliest.saturating_sub(half_visible_span.saturating_add(half_interval));
-    let latest = latest.saturating_add(half_interval);
-    (earliest < latest).then_some((earliest, latest))
 }
 
 pub fn visible_window(
