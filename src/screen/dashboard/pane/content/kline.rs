@@ -930,6 +930,15 @@ impl KlineChart {
                 if self.trade_data_enabled()
                     && crate::connector::fetcher::is_trade_fetch_enabled() =>
             {
+                let progress_pct = match (self.options.trade_history, &self.manual_history) {
+                    (TradeHistoryMode::Automatic, _) => {
+                        self.trade_progress_pct(fetcher, &self.automatic_trade_ranges)
+                    }
+                    (TradeHistoryMode::Manual, ManualHistory::Loading { windows, .. }) => {
+                        self.trade_progress_pct(fetcher, windows)
+                    }
+                    _ => None,
+                };
                 Some(self.inspector.data.history_view(
                     timeframe,
                     timezone,
@@ -937,6 +946,7 @@ impl KlineChart {
                     &self.manual_history,
                     self.options.trade_history == TradeHistoryMode::Automatic
                         && self.pending_trades(fetcher).is_some(),
+                    progress_pct,
                 ))
             }
             _ => None,
@@ -1372,6 +1382,23 @@ impl KlineChart {
         if let Some(timeframe) = self.studies.profile_kline_timeframe(self.basis, &self.data) {
             insert_kline(keys, ticker, timeframe, !self.basis.is_time());
         }
+    }
+
+    fn trade_progress_pct(
+        &self,
+        fetcher: &FetchCoordinator,
+        windows: &[TradeWindow],
+    ) -> Option<u8> {
+        let (from, to) = windows
+            .iter()
+            .copied()
+            .reduce(|(s, e), (f, t)| (s.min(f), e.max(t)))?;
+        let total = to.saturating_diff(from);
+        let cursor = fetcher.trade_fetch_cursor(self.data.base_ticker(), from, to)?;
+        (total > 0).then(|| {
+            let done = cursor.saturating_diff(from);
+            ((u128::from(done) * 100) / u128::from(total)).min(99) as u8
+        })
     }
 
     fn pending_trades(&self, fetcher: &FetchCoordinator) -> Option<usize> {

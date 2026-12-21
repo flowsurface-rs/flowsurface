@@ -2362,6 +2362,7 @@ impl DataSettingsState {
         mode: super::TradeHistoryMode,
         request: &super::ManualHistory,
         automatic_pending: bool,
+        progress_pct: Option<u8>,
     ) -> Element<'static, ChartMessage> {
         use super::{ManualHistory, TradeHistoryMode};
         use iced::widget::{radio, space};
@@ -2407,12 +2408,17 @@ impl DataSettingsState {
             .on_press(ChartMessage::SetTradeHistory(TradeHistoryMode::Manual))
         };
 
+        let heading = || match progress_pct {
+            Some(pct) => format!("Fetching historical trades ({pct}%)"),
+            None => "Fetching historical trades".to_string(),
+        };
+
         if automatic {
             if automatic_pending {
                 controls = controls.push(
                     column![
-                        text("Fetching historical trades").size(style::text_size::SMALL),
-                        cancel_button(),
+                        text(heading()).size(style::text_size::SMALL),
+                        cancel_button()
                     ]
                     .spacing(6),
                 );
@@ -2432,7 +2438,7 @@ impl DataSettingsState {
                 return controls
                     .push(
                         column![
-                            text("Fetching historical trades").size(style::text_size::SMALL),
+                            text(heading()).size(style::text_size::SMALL),
                             crate::widget::text::muted(range_text),
                         ]
                         .spacing(4),

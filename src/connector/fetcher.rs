@@ -527,6 +527,22 @@ impl FetchCoordinator {
         self.pending_activity(key, None).is_some()
     }
 
+    pub fn trade_fetch_cursor(
+        &self,
+        ticker: TickerInfo,
+        from: UnixMs,
+        to: UnixMs,
+    ) -> Option<UnixMs> {
+        let states = self.entries.get(&FetchKey::Trades { ticker })?;
+        states.iter().find_map(|s| match s {
+            RangeState::Pending { ranges, .. } => ranges
+                .iter()
+                .find(|&&(r_from, r_to)| r_from < r_to && r_from < to && from < r_to)
+                .map(|&(r_from, _)| r_from),
+            _ => None,
+        })
+    }
+
     pub fn kline_range_status(
         &self,
         ticker: TickerInfo,
