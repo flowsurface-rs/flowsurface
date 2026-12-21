@@ -3,9 +3,6 @@ use crate::widget::chart::heatmap::view::ViewWindow;
 use bytemuck::{Pod, Zeroable};
 use exchange::unit::Qty;
 
-pub const RECT_VERTICES: &[[f32; 2]] = &[[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
-pub const RECT_INDICES: &[u16] = &[0, 1, 2, 2, 3, 0];
-
 pub const MIN_BAR_PX: f32 = 1.0;
 pub const MAX_BAR_BUCKETS: i64 = 4096;
 
@@ -170,67 +167,19 @@ pub(crate) fn pipeline(
             module: &rect_shader,
             entry_point: Some("vs_main"),
             buffers: &[
+                super::QUAD_LAYOUT,
                 wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<[f32; 2]>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        offset: 0,
-                        shader_location: 0,
-                        format: wgpu::VertexFormat::Float32x2,
-                    }],
-                },
-                wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<RectInstance>() as u64,
+                    array_stride: size_of::<RectInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &[
-                        // @location(1) position: vec2<f32>
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                        // @location(2) size: vec2<f32>
-                        wgpu::VertexAttribute {
-                            offset: 8,
-                            shader_location: 2,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                        // @location(3) color: vec4<f32>
-                        wgpu::VertexAttribute {
-                            offset: 16,
-                            shader_location: 3,
-                            format: wgpu::VertexFormat::Float32x4,
-                        },
-                        // @location(4) x0_bin: i32
-                        wgpu::VertexAttribute {
-                            offset: 32,
-                            shader_location: 4,
-                            format: wgpu::VertexFormat::Sint32,
-                        },
-                        // @location(5) x1_bin_excl: i32
-                        wgpu::VertexAttribute {
-                            offset: 36,
-                            shader_location: 5,
-                            format: wgpu::VertexFormat::Sint32,
-                        },
-                        // @location(6) x_layout: u32
-                        wgpu::VertexAttribute {
-                            offset: 40,
-                            shader_location: 6,
-                            format: wgpu::VertexFormat::Uint32,
-                        },
-                        // @location(7) fade_mode: u32
-                        wgpu::VertexAttribute {
-                            offset: 44,
-                            shader_location: 7,
-                            format: wgpu::VertexFormat::Uint32,
-                        },
-                        // @location(8) subpx_alpha: f32
-                        wgpu::VertexAttribute {
-                            offset: 48,
-                            shader_location: 8,
-                            format: wgpu::VertexFormat::Float32,
-                        },
+                    attributes: &wgpu::vertex_attr_array![
+                        1 => Float32x2,
+                        2 => Float32x2,
+                        3 => Float32x4,
+                        4 => Sint32,
+                        5 => Sint32,
+                        6 => Uint32,
+                        7 => Uint32,
+                        8 => Float32,
                     ],
                 },
             ],

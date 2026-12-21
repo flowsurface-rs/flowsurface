@@ -26,14 +26,12 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     let x_trade = f32(input.x_bin_rel) + input.x_frac;
     let center_x = bucket_rel_to_chart_x(x_trade, now_bucket_rel_f, col_w);
     let center = vec2<f32>(center_x, input.y_px);
-
-
-
-    let chart_pos = center + input.corner * input.radius_px;
+    let corner = input.corner * 2.0;
+    let chart_pos = center + corner * input.radius_px;
 
     var out: VertexOutput;
     out.pos = chart_to_clip(chart_pos);
-    out.local = input.corner;
+    out.local = corner;
     out.color = input.color;
     out.chart_x = chart_pos.x;
     out.radius_px = input.radius_px;

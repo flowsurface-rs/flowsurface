@@ -20,6 +20,26 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     return out;
 }
 
+fn sample_column(bucket: i32, yi: i32) -> vec4<f32> {
+    let mask = i32(params.heatmap_tex.z);
+    if (bucket < -mask) {
+        return vec4<f32>(0.0);
+    }
+
+    let xi = (i32(params.heatmap_map.w) + bucket) & mask;
+    let qty = vec2<f32>(textureLoad(heatmap_rg, vec2<i32>(xi, yi), 0).xy) * params.heatmap_tex.w;
+    let t = saturate(qty / max(params.depth.x, 1e-12));
+    let alpha = select(
+        vec2<f32>(0.0),
+        params.depth.y + t * (params.depth.z - params.depth.y),
+        qty > vec2<f32>(0.0),
+    );
+
+    let ask = alpha.y;
+    let bid = alpha.x * (1.0 - ask);
+    return vec4<f32>(params.ask_rgb.xyz * ask + params.bid_rgb.xyz * bid, ask + bid);
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let viewport = camera.viewport_px;
@@ -42,7 +62,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let steps_at_y = i32(floor((-chart.y) / max(row_h, 1e-12)));
+    let steps_at_y = i32(floor(-chart.y / row_h));
     let y_bin_rel = steps_at_y / steps_per_i;
     let y_start_bin = i32(params.heatmap_map.y);
     let yi = y_bin_rel - y_start_bin;
@@ -50,45 +70,22 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let latest_bucket_rel = i32(params.heatmap_map.x);
-    let render_rel = i32(floor(params.origin.x + (chart.x / col_w)));
+    // Cap the footprint at one bucket so only the nearest edge can contribute.
+    let width = max(col_w * camera.pixel_ratio, 1.0);
+    let u = params.origin.x + chart.x / col_w;
+    let phase = fract(u);
+    let weight = max(0.5 - min(phase, 1.0 - phase) * width, 0.0);
+    let bucket = i32(floor(u)) - i32(params.heatmap_map.x);
+    let current = min(bucket, 0);
+    let neighbor = min(bucket + select(-1, 1, phase >= 0.5), 0);
 
-    var bucket_rel_from_latest = render_rel - latest_bucket_rel;
-    bucket_rel_from_latest = min(bucket_rel_from_latest, 0);
-
-    let oldest = -i32(tex_w_u) + 1;
-    if (bucket_rel_from_latest < oldest) {
-        return vec4<f32>(0.0);
+    var sampled = sample_column(current, yi);
+    if (weight > 0.0 && current != neighbor) {
+        sampled = mix(sampled, sample_column(neighbor, yi), weight);
     }
-
-    let latest_x_ring = i32(u32(params.heatmap_map.w));
-    let tex_w_mask = i32(u32(params.heatmap_tex.z));
-    let xi = (latest_x_ring + bucket_rel_from_latest) & tex_w_mask;
-
-    let inv_qty_scale = params.heatmap_tex.w;
-
-    let v = textureLoad(heatmap_rg, vec2<i32>(xi, yi), 0);
-    let bid_qty = f32(v.x) * inv_qty_scale;
-    let ask_qty = f32(v.y) * inv_qty_scale;
-
-    let max_depth = max(params.depth.x, 1e-12);
-    let alpha_min = params.depth.y;
-    let alpha_max = params.depth.z;
-
-    let bid_t = clamp(bid_qty / max_depth, 0.0, 1.0);
-    let ask_t = clamp(ask_qty / max_depth, 0.0, 1.0);
-
-    let bid_a = select(0.0, alpha_min + bid_t * (alpha_max - alpha_min), bid_qty > 0.0);
-    let ask_a = select(0.0, alpha_min + ask_t * (alpha_max - alpha_min), ask_qty > 0.0);
-
-    var c = params.ask_rgb.xyz * ask_a;
-    var a = ask_a;
-
-    c = c + (1.0 - a) * params.bid_rgb.xyz * bid_a;
-    a = a + (1.0 - a) * bid_a;
 
     let row = -chart.y / (row_h * steps_per);
     let distance = abs(fract(row) * 2.0 - 1.0);
     let fade = fade_factor(chart.x) * row_opacity(distance);
-    return vec4<f32>(c * fade, a * fade);
+    return sampled * fade;
 }

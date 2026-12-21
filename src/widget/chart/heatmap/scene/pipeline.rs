@@ -4,8 +4,8 @@ pub mod rectangle;
 use super::camera::CameraUniform;
 use super::uniform::{GpuUniforms, ParamsUniform};
 use super::{HeatmapUpload, Primitive};
-use circle::{CIRCLE_INDICES, CIRCLE_VERTICES, CircleInstance};
-use rectangle::{RECT_INDICES, RECT_VERTICES, RectInstance};
+use circle::CircleInstance;
+use rectangle::RectInstance;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
@@ -33,24 +33,26 @@ const HEATMAP_SHADER_SRC: &str = concat!(
     include_str!("../shaders/heatmap_tex.wgsl"),
 );
 
+pub(super) const QUAD_VERTICES: &[[f32; 2]] = &[[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+pub(super) const QUAD_INDICES: &[u16] = &[0, 1, 2, 2, 3, 0];
+
+pub(super) const QUAD_INDEX_COUNT: u32 = QUAD_INDICES.len() as u32;
+const QUAD_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: size_of::<[f32; 2]>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+};
+
+const _: () = assert!(size_of::<CameraUniform>() == 24);
+const _: () = assert!(size_of::<ParamsUniform>() == 8 * 16);
+const _: () = assert!(size_of::<CircleInstance>() == 32);
+const _: () = assert!(size_of::<RectInstance>() == 52);
+
 mod bind {
     pub const CAMERA_GROUP: u32 = 0;
 
     pub const HEATMAP_GROUP: u32 = 1;
     pub const HEATMAP_TEX_BINDING: u32 = 0;
-}
-
-const CAMERA_UNIFORM_BYTES: usize = 24;
-const PARAMS_UNIFORM_BYTES: usize = 8 * 16; // 8 vec4<f32>
-
-// Compile-time guarantees (fail build immediately on mismatch)
-const _: [(); CAMERA_UNIFORM_BYTES] = [(); std::mem::size_of::<CameraUniform>()];
-const _: [(); PARAMS_UNIFORM_BYTES] = [(); std::mem::size_of::<ParamsUniform>()];
-
-#[inline]
-fn validate_host_layouts() {
-    debug_assert_eq!(std::mem::size_of::<CameraUniform>(), CAMERA_UNIFORM_BYTES);
-    debug_assert_eq!(std::mem::size_of::<ParamsUniform>(), PARAMS_UNIFORM_BYTES);
 }
 
 fn texture(
@@ -86,7 +88,7 @@ impl<T: bytemuck::Pod> InstanceBuffer<T> {
         let capacity = count.max(1).next_power_of_two();
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(std::any::type_name::<T>()),
-            size: (capacity * std::mem::size_of::<T>()) as u64,
+            size: (capacity * size_of::<T>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -159,50 +161,27 @@ pub struct Pipeline {
     circle_pipeline: wgpu::RenderPipeline,
 
     heatmap_pipeline: wgpu::RenderPipeline,
-    heatmap_vertex_buffer: wgpu::Buffer,
-    heatmap_index_buffer: wgpu::Buffer,
-    heatmap_num_indices: u32,
     heatmap_tex_bind_group_layout: wgpu::BindGroupLayout,
 
-    rect_vertex_buffer: wgpu::Buffer,
-    circle_vertex_buffer: wgpu::Buffer,
-
-    rect_index_buffer: wgpu::Buffer,
-    circle_index_buffer: wgpu::Buffer,
-
+    quad_vertices: wgpu::Buffer,
+    quad_indices: wgpu::Buffer,
     camera_bind_group_layout: wgpu::BindGroupLayout,
 
     per_scene: FxHashMap<u64, PerSceneGpu>,
     heatmap_upload_scratch: Vec<u8>,
-
-    rect_num_indices: u32,
-    circle_num_indices: u32,
 }
 
 impl Pipeline {
     pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        validate_host_layouts();
-
         // -- buffers
-        let rect_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("rect vertex buffer"),
-            contents: bytemuck::cast_slice(RECT_VERTICES),
+        let quad_vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("quad vertex buffer"),
+            contents: bytemuck::cast_slice(QUAD_VERTICES),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let rect_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("rect index buffer"),
-            contents: bytemuck::cast_slice(RECT_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        let circle_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("circle vertex buffer"),
-            contents: bytemuck::cast_slice(CIRCLE_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let circle_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("circle index buffer"),
-            contents: bytemuck::cast_slice(CIRCLE_INDICES),
+        let quad_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("quad index buffer"),
+            contents: bytemuck::cast_slice(QUAD_INDICES),
             usage: wgpu::BufferUsages::INDEX,
         });
 
@@ -232,49 +211,16 @@ impl Pipeline {
                 module: &circle_shader,
                 entry_point: Some("vs_main"),
                 buffers: &[
+                    QUAD_LAYOUT,
                     wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<[f32; 2]>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x2,
-                        }],
-                    },
-                    wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<CircleInstance>() as u64,
+                        array_stride: size_of::<CircleInstance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &[
-                            // @location(1) y_px: f32
-                            wgpu::VertexAttribute {
-                                offset: 0,
-                                shader_location: 1,
-                                format: wgpu::VertexFormat::Float32,
-                            },
-                            // @location(2) x_bin_rel: i32
-                            wgpu::VertexAttribute {
-                                offset: 4,
-                                shader_location: 2,
-                                format: wgpu::VertexFormat::Sint32,
-                            },
-                            // @location(3) x_frac: f32
-                            wgpu::VertexAttribute {
-                                offset: 8,
-                                shader_location: 3,
-                                format: wgpu::VertexFormat::Float32,
-                            },
-                            // @location(4) radius_px: f32
-                            wgpu::VertexAttribute {
-                                offset: 12,
-                                shader_location: 4,
-                                format: wgpu::VertexFormat::Float32,
-                            },
-                            // @location(5) color: vec4<f32>
-                            wgpu::VertexAttribute {
-                                offset: 20,
-                                shader_location: 5,
-                                format: wgpu::VertexFormat::Float32x4,
-                            },
+                        attributes: &wgpu::vertex_attr_array![
+                            1 => Float32,
+                            2 => Sint32,
+                            3 => Float32,
+                            4 => Float32,
+                            5 => Float32x4,
                         ],
                     },
                 ],
@@ -296,18 +242,6 @@ impl Pipeline {
             multiview: None,
             cache: None,
         });
-
-        let heatmap_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("heatmap quad vertex buffer"),
-            contents: bytemuck::cast_slice(RECT_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let heatmap_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("heatmap quad index buffer"),
-            contents: bytemuck::cast_slice(RECT_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let heatmap_num_indices = RECT_INDICES.len() as u32;
 
         let heatmap_tex_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -339,15 +273,7 @@ impl Pipeline {
             vertex: wgpu::VertexState {
                 module: &heatmap_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<[f32; 2]>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        offset: 0,
-                        shader_location: 0,
-                        format: wgpu::VertexFormat::Float32x2,
-                    }],
-                }],
+                buffers: &[QUAD_LAYOUT],
                 compilation_options: PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -370,19 +296,12 @@ impl Pipeline {
         Self {
             rect_pipeline,
             circle_pipeline,
-            rect_vertex_buffer,
-            circle_vertex_buffer,
-            rect_index_buffer,
-            circle_index_buffer,
+            quad_vertices,
+            quad_indices,
             camera_bind_group_layout,
             per_scene: FxHashMap::default(),
             heatmap_upload_scratch: Vec::new(),
-            rect_num_indices: RECT_INDICES.len() as u32,
-            circle_num_indices: CIRCLE_INDICES.len() as u32,
             heatmap_pipeline,
-            heatmap_vertex_buffer,
-            heatmap_index_buffer,
-            heatmap_num_indices,
             heatmap_tex_bind_group_layout,
         }
     }
@@ -558,33 +477,23 @@ impl Pipeline {
 
         pass.set_pipeline(&self.heatmap_pipeline);
         pass.set_bind_group(bind::HEATMAP_GROUP, &gpu.depth.bindings, &[]);
-        pass.set_vertex_buffer(0, self.heatmap_vertex_buffer.slice(..));
-        pass.set_index_buffer(
-            self.heatmap_index_buffer.slice(..),
-            wgpu::IndexFormat::Uint16,
-        );
-        pass.draw_indexed(0..self.heatmap_num_indices, 0, 0..1);
+        pass.set_vertex_buffer(0, self.quad_vertices.slice(..));
+        pass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..QUAD_INDEX_COUNT, 0, 0..1);
         let draw_rects = |pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>| {
             if range.is_empty() {
                 return;
             }
             pass.set_pipeline(&self.rect_pipeline);
-            pass.set_vertex_buffer(0, self.rect_vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, gpu.rectangles.buffer.slice(..));
-            pass.set_index_buffer(self.rect_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..self.rect_num_indices, 0, range);
+            pass.draw_indexed(0..QUAD_INDEX_COUNT, 0, range);
         };
         draw_rects(pass, built.rect_depth_profile.clone());
         if !built.circles.is_empty() {
             pass.set_pipeline(&self.circle_pipeline);
-            pass.set_vertex_buffer(0, self.circle_vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, gpu.circles.buffer.slice(..));
-            pass.set_index_buffer(
-                self.circle_index_buffer.slice(..),
-                wgpu::IndexFormat::Uint16,
-            );
 
-            pass.draw_indexed(0..self.circle_num_indices, 0, 0..built.circles.len() as u32);
+            pass.draw_indexed(0..QUAD_INDEX_COUNT, 0, 0..built.circles.len() as u32);
         }
         draw_rects(pass, built.rect_volume.clone());
         draw_rects(pass, built.rect_volume_profile.clone());

@@ -3,9 +3,6 @@ use exchange::unit::{Qty, qty};
 
 use crate::widget::chart::heatmap::scene::depth_grid::HeatmapPalette;
 
-pub const CIRCLE_VERTICES: &[[f32; 2]] = &[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-pub const CIRCLE_INDICES: &[u16] = &[0, 1, 2, 2, 3, 0];
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CircleInstance {
@@ -13,7 +10,6 @@ pub struct CircleInstance {
     pub x_bin_rel: i32,
     pub x_frac: f32,
     pub radius_px: f32,
-    _pad: f32,
     pub color: [f32; 4],
 }
 
@@ -69,7 +65,6 @@ impl CircleInstance {
             x_bin_rel,
             x_frac,
             radius_px,
-            _pad: 0.0,
             color: rgba,
         }
     }

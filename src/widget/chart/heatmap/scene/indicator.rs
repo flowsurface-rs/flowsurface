@@ -1,7 +1,9 @@
 use super::{
     camera::CameraUniform,
-    pipeline::InstanceBuffer,
-    pipeline::rectangle::{self, RECT_INDICES, RECT_VERTICES, RectInstance, RectXLayout},
+    pipeline::{
+        InstanceBuffer, QUAD_INDEX_COUNT, QUAD_INDICES, QUAD_VERTICES,
+        rectangle::{self, RectInstance, RectXLayout},
+    },
     uniform::{GpuUniforms, ParamsUniform},
 };
 use crate::{widget::chart::heatmap::view::TimeView, window::PixelRatio};
@@ -311,12 +313,12 @@ impl shader::Pipeline for Pipeline {
         let pipeline = rectangle::pipeline(device, format, &layout);
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("indicator vertices"),
-            contents: bytemuck::cast_slice(RECT_VERTICES),
+            contents: bytemuck::cast_slice(QUAD_VERTICES),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("indicator indices"),
-            contents: bytemuck::cast_slice(RECT_INDICES),
+            contents: bytemuck::cast_slice(QUAD_INDICES),
             usage: wgpu::BufferUsages::INDEX,
         });
         Self {
@@ -377,11 +379,7 @@ impl shader::Primitive for Primitive {
         pass.set_vertex_buffer(0, pipeline.vertices.slice(..));
         pass.set_vertex_buffer(1, gpu.instances.buffer.slice(..));
         pass.set_index_buffer(pipeline.indices.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(
-            0..RECT_INDICES.len() as u32,
-            0,
-            0..self.instances.len() as u32,
-        );
+        pass.draw_indexed(0..QUAD_INDEX_COUNT, 0, 0..self.instances.len() as u32);
         true
     }
 }
