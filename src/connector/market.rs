@@ -9,7 +9,7 @@ use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
 use iced::Task;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::fetcher::{FetchCoordinator, FetchDemand, FetchEvent, FetchKey, TradeInterest};
+use super::fetcher::{FetchCoordinator, FetchDemand, FetchEvent, FetchKey};
 use super::server::ServerClient;
 
 /// Minimum interval between store maintenance passes (budget enforcement,
@@ -37,7 +37,7 @@ impl MarketPolicy {
 #[derive(Default)]
 pub struct MaintenanceDemands {
     pub jumps: Vec<Task<FetchEvent>>,
-    pub trade_interests: Vec<TradeInterest>,
+    pub active_trade_tickers: FxHashSet<TickerInfo>,
     pub trade_gaps: Vec<FetchDemand>,
     pub kline_timeframes: FxHashMap<TickerInfo, FxHashSet<Timeframe>>,
 }
@@ -203,9 +203,9 @@ impl MarketData {
 
         let demands = collect(&self.store, &mut self.fetcher);
         let mut tasks = demands.jumps;
-        tasks.push(self.fetcher.dispatch_trade_interests(
+        tasks.push(self.fetcher.maintain_trades(
             &self.store,
-            &demands.trade_interests,
+            &demands.active_trade_tickers,
             demands.trade_gaps,
         ));
 

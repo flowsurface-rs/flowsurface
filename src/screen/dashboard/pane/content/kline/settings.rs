@@ -2361,8 +2361,7 @@ impl DataSettingsState {
         zone: data::UserTimezone,
         mode: super::TradeHistoryMode,
         request: &super::ManualHistory,
-        automatic_pending: bool,
-        progress_pct: Option<u8>,
+        active_fetch: Option<crate::connector::fetcher::TradeFetchProgress>,
     ) -> Element<'static, ChartMessage> {
         use super::{ManualHistory, TradeHistoryMode};
         use iced::widget::{radio, space};
@@ -2397,53 +2396,27 @@ impl DataSettingsState {
         ]
         .spacing(10);
 
-        let cancel_button = || {
-            button(
-                text("Cancel")
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .style(button::secondary)
-            .on_press(ChartMessage::SetTradeHistory(TradeHistoryMode::Manual))
-        };
-
-        let heading = || match progress_pct {
-            Some(pct) => format!("Fetching historical trades ({pct}%)"),
-            None => "Fetching historical trades".to_string(),
-        };
-
         if automatic {
-            if automatic_pending {
-                controls = controls.push(
-                    column![
-                        text(heading()).size(style::text_size::SMALL),
-                        cancel_button()
-                    ]
-                    .spacing(6),
-                );
+            if let Some(progress) = active_fetch {
+                controls =
+                    controls.push(fetching_trades_view(Some(progress), None, zone, zone_label));
             }
             return controls.into();
         }
 
         match request {
             ManualHistory::Loading { windows, .. } => {
-                let (from, to) = windows
+                let fallback = windows
                     .iter()
                     .copied()
-                    .reduce(|(start, end), (from, to)| (start.min(from), end.max(to)))
-                    .expect("Manual history includes the selected range");
-
-                let range_text = format_trade_range(from, to, zone, zone_label);
+                    .reduce(|(start, end), (from, to)| (start.min(from), end.max(to)));
                 return controls
-                    .push(
-                        column![
-                            text(heading()).size(style::text_size::SMALL),
-                            crate::widget::text::muted(range_text),
-                        ]
-                        .spacing(4),
-                    )
-                    .push(cancel_button())
+                    .push(fetching_trades_view(
+                        active_fetch,
+                        fallback,
+                        zone,
+                        zone_label,
+                    ))
                     .into();
             }
             ManualHistory::Failed(error) => {
@@ -2544,6 +2517,36 @@ fn field_label(label: &str) -> iced::widget::Text<'_> {
                     .scale_alpha(0.75),
             ),
         })
+}
+
+fn fetching_trades_view(
+    active: Option<crate::connector::fetcher::TradeFetchProgress>,
+    fallback_range: Option<(UnixMs, UnixMs)>,
+    zone: data::UserTimezone,
+    zone_label: &str,
+) -> Element<'static, ChartMessage> {
+    let heading = match active {
+        Some(progress) => format!("Fetching historical trades ({}%)", progress.pct),
+        None => "Fetching historical trades".to_string(),
+    };
+    let mut info = column![text(heading).size(style::text_size::SMALL)].spacing(4);
+    if let Some((from, to)) = active.map(|p| (p.from, p.to)).or(fallback_range) {
+        info = info.push(crate::widget::text::muted(format_trade_range(
+            from, to, zone, zone_label,
+        )));
+    }
+    let cancel = button(
+        text("Cancel")
+            .align_x(Alignment::Center)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .style(button::secondary)
+    .on_press(ChartMessage::SetTradeHistory(
+        super::TradeHistoryMode::Manual,
+    ));
+
+    column![info, cancel].spacing(6).into()
 }
 
 fn format_trade_range(

@@ -17,40 +17,6 @@ use super::server::ServerClient;
 pub use data::TradeFetchMode;
 pub use data::chart::kline::FetchRange;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TradeInterest {
-    pub ticker: TickerInfo,
-    pub range: (UnixMs, UnixMs),
-}
-
-impl TradeInterest {
-    fn overlaps(&self, ticker: TickerInfo, from: UnixMs, to: UnixMs) -> bool {
-        self.ticker == ticker
-            && from < to
-            && self.range.0 < self.range.1
-            && self.range.0 < to
-            && from < self.range.1
-    }
-
-    pub fn merge(mut interests: Vec<Self>) -> Vec<Self> {
-        interests.retain(|interest| interest.range.0 < interest.range.1);
-        interests.sort_unstable();
-        let mut merged: Vec<TradeInterest> = Vec::new();
-        for interest in interests {
-            if let Some(previous) = merged.last_mut()
-                && previous.ticker == interest.ticker
-                && interest.range.0 <= previous.range.1
-            {
-                previous.range.1 = previous.range.1.max(interest.range.1);
-            } else {
-                merged.push(interest);
-            }
-        }
-
-        merged
-    }
-}
-
 static TRADE_FETCH_MODE: RwLock<TradeFetchMode> = RwLock::new(TradeFetchMode::Off);
 
 const ARROW_LIMIT: usize = 400_000;
@@ -237,6 +203,7 @@ enum RangeState {
     Pending {
         id: Uuid,
         ranges: Vec<(UnixMs, UnixMs)>,
+        started_from: Option<UnixMs>,
         visible_ranges: Option<Vec<(UnixMs, UnixMs)>>,
         _handle: Handle,
         received_trades: usize,
@@ -257,6 +224,13 @@ pub enum KlineRangeStatus {
     Pending,
     Failed,
     Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TradeFetchProgress {
+    pub from: UnixMs,
+    pub to: UnixMs,
+    pub pct: u8,
 }
 
 fn ranges_overlap(ranges: &[(UnixMs, UnixMs)], windows: &[(UnixMs, UnixMs)]) -> bool {
@@ -336,43 +310,23 @@ impl FetchCoordinator {
         Task::batch(tasks)
     }
 
-    pub fn dispatch_trade_interests(
+    pub fn maintain_trades(
         &mut self,
         store: &TickerStore,
-        interests: &[TradeInterest],
+        active_tickers: &FxHashSet<TickerInfo>,
         gaps: impl IntoIterator<Item = FetchDemand>,
     ) -> Task<FetchEvent> {
         let fetch_enabled = is_trade_fetch_enabled();
-        let interests = if fetch_enabled { interests } else { &[] };
         for (key, states) in &mut self.entries {
             if let FetchKey::Trades { ticker } = key {
                 states.retain(|state| match state {
-                    RangeState::Pending { ranges, .. } => interests.iter().any(|interest| {
-                        ranges
-                            .iter()
-                            .any(|&(from, to)| interest.overlaps(*ticker, from, to))
-                    }),
+                    RangeState::Pending { .. } => fetch_enabled && active_tickers.contains(ticker),
                     _ => true,
                 });
             }
         }
         if fetch_enabled {
-            let clipped: Vec<FetchDemand> = gaps
-                .into_iter()
-                .flat_map(|demand| {
-                    let ticker = demand.key.ticker();
-                    interests.iter().filter_map(move |interest| {
-                        interest
-                            .overlaps(ticker, demand.from, demand.to)
-                            .then_some(FetchDemand {
-                                key: demand.key,
-                                from: demand.from.max(interest.range.0),
-                                to: demand.to.min(interest.range.1),
-                            })
-                    })
-                })
-                .collect();
-            self.dispatch(store, clipped)
+            self.dispatch(store, gaps)
         } else {
             Task::none()
         }
@@ -527,18 +481,38 @@ impl FetchCoordinator {
         self.pending_activity(key, None).is_some()
     }
 
-    pub fn trade_fetch_cursor(
+    pub fn trade_fetch_progress(
         &self,
         ticker: TickerInfo,
-        from: UnixMs,
-        to: UnixMs,
-    ) -> Option<UnixMs> {
+        windows: Option<&[(UnixMs, UnixMs)]>,
+    ) -> Option<TradeFetchProgress> {
         let states = self.entries.get(&FetchKey::Trades { ticker })?;
         states.iter().find_map(|s| match s {
-            RangeState::Pending { ranges, .. } => ranges
-                .iter()
-                .find(|&&(r_from, r_to)| r_from < r_to && r_from < to && from < r_to)
-                .map(|&(r_from, _)| r_from),
+            RangeState::Pending {
+                ranges,
+                started_from,
+                ..
+            } => {
+                let &(cursor, end) = ranges.first()?;
+                let active = match windows {
+                    Some(windows) => ranges_overlap(ranges, windows),
+                    None => cursor < end,
+                };
+                if !active {
+                    return None;
+                }
+                let started = (*started_from)?;
+                let total = end.saturating_diff(started);
+                (total > 0).then(|| {
+                    let done = cursor.saturating_diff(started);
+                    let pct = ((u128::from(done) * 100) / u128::from(total)).min(99) as u8;
+                    TradeFetchProgress {
+                        from: started,
+                        to: end,
+                        pct,
+                    }
+                })
+            }
             _ => None,
         })
     }
@@ -596,12 +570,14 @@ impl FetchCoordinator {
         visible_ranges: Option<Vec<(UnixMs, UnixMs)>>,
         handle: Handle,
     ) {
+        let started_from = ranges.first().map(|&(from, _)| from);
         self.entries
             .entry(key)
             .or_default()
             .push(RangeState::Pending {
                 id,
                 ranges,
+                started_from,
                 visible_ranges,
                 _handle: handle.abort_on_drop(),
                 received_trades: 0,

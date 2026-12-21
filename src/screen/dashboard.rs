@@ -845,7 +845,6 @@ impl Dashboard {
                 chart.collect_trade_history(store, fetcher, visible, &mut demands);
             }
         }
-        demands.trade_interests = fetcher::TradeInterest::merge(demands.trade_interests);
         demands
     }
 
