@@ -210,19 +210,6 @@ impl StudyState {
         windows
     }
 
-    pub(super) fn profile_kline_windows(
-        &self,
-        basis: Basis,
-        data: &KlineData,
-        window: Option<(UnixMs, UnixMs)>,
-        now: UnixMs,
-    ) -> Option<(Timeframe, Vec<(UnixMs, UnixMs)>)> {
-        let plan = self.profile_plan(basis, data);
-        let timeframe = plan.kline_source_timeframe?;
-        let windows = self.profiles.kline_fetch_windows(&plan, window, now);
-        Some((timeframe, windows))
-    }
-
     pub(super) fn fetch_ranges(
         &mut self,
         basis: Basis,

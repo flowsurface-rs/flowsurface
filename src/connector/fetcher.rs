@@ -110,6 +110,32 @@ pub struct FetchDemand {
     pub to: UnixMs,
 }
 
+impl FetchDemand {
+    pub fn with_live_tail(self, now: UnixMs) -> impl Iterator<Item = Self> {
+        std::iter::once(self).chain(self.live_tail(now))
+    }
+
+    fn live_tail(self, now: UnixMs) -> Option<Self> {
+        let FetchKey::Kline { ticker, timeframe } = self.key else {
+            return None;
+        };
+        if timeframe == Timeframe::M1 || self.to.floor_to(timeframe) < now.floor_to(timeframe) {
+            return None;
+        }
+        let settled = now.saturating_sub(FetchCoordinator::KLINE_SETTLE_MS);
+        let from = settled.floor_to(timeframe);
+        let to = settled.floor_to(Timeframe::M1);
+        (from < to).then_some(Self {
+            key: FetchKey::Kline {
+                ticker,
+                timeframe: Timeframe::M1,
+            },
+            from,
+            to,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum FetchEvent {
     KlineBatch {
@@ -277,7 +303,7 @@ impl FetchCoordinator {
         let mut tasks = Vec::new();
         let now = UnixMs::now();
 
-        for demand in demands {
+        for demand in demands.into_iter().flat_map(|d| d.with_live_tail(now)) {
             match demand.key {
                 FetchKey::Kline { ticker, timeframe } => {
                     self.dispatch_kline(
@@ -649,51 +675,6 @@ impl FetchCoordinator {
             if !to_fetch.is_empty() {
                 self.spawn_kline_ranges(store, ticker, timeframe, to_fetch, tasks);
             }
-        }
-
-        let tail = self.missing_live_1m_tail(store, ticker, timeframe, raw_to, now, settled);
-        self.dispatch_m1_tail(store, ticker, tail, now, tasks);
-    }
-
-    fn missing_live_1m_tail(
-        &self,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        timeframe: Timeframe,
-        to: UnixMs,
-        now: UnixMs,
-        settled: UnixMs,
-    ) -> Vec<(UnixMs, UnixMs)> {
-        if timeframe == Timeframe::M1 {
-            return Vec::new();
-        }
-
-        let current_bucket = now.floor_to(timeframe);
-        let bucket_start = settled.floor_to(timeframe);
-        let settled_1m = settled.floor_to(Timeframe::M1);
-        if to.floor_to(timeframe) < current_bucket || bucket_start >= settled_1m {
-            return Vec::new();
-        }
-
-        store.missing_kline_ranges(ticker, Timeframe::M1, bucket_start, settled_1m)
-    }
-
-    fn dispatch_m1_tail(
-        &mut self,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        missing: Vec<(UnixMs, UnixMs)>,
-        now: UnixMs,
-        tasks: &mut Vec<Task<FetchEvent>>,
-    ) {
-        if missing.is_empty() {
-            return;
-        }
-        let timeframe = Timeframe::M1;
-        let key = FetchKey::Kline { ticker, timeframe };
-        let ranges = self.subtract_tracked(key, missing, now);
-        if !ranges.is_empty() {
-            self.spawn_kline_ranges(store, ticker, timeframe, ranges, tasks);
         }
     }
 
