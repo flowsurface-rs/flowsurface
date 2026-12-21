@@ -2371,6 +2371,17 @@ impl DataSettingsState {
             data::UserTimezone::Local => "Local",
         };
         let automatic = mode == TradeHistoryMode::Automatic;
+        if automatic && let Some(progress) = active_fetch {
+            return fetching_trades_view(Some(progress), None, zone, zone_label);
+        }
+        if !automatic && let ManualHistory::Loading { windows, .. } = request {
+            let fallback = windows
+                .iter()
+                .copied()
+                .reduce(|(start, end), (from, to)| (start.min(from), end.max(to)));
+            return fetching_trades_view(active_fetch, fallback, zone, zone_label);
+        }
+
         let mut controls = column![
             column![
                 radio(
@@ -2397,36 +2408,15 @@ impl DataSettingsState {
         .spacing(10);
 
         if automatic {
-            if let Some(progress) = active_fetch {
-                controls =
-                    controls.push(fetching_trades_view(Some(progress), None, zone, zone_label));
-            }
             return controls.into();
         }
 
-        match request {
-            ManualHistory::Loading { windows, .. } => {
-                let fallback = windows
-                    .iter()
-                    .copied()
-                    .reduce(|(start, end), (from, to)| (start.min(from), end.max(to)));
-                return controls
-                    .push(fetching_trades_view(
-                        active_fetch,
-                        fallback,
-                        zone,
-                        zone_label,
-                    ))
-                    .into();
-            }
-            ManualHistory::Failed(error) => {
-                controls = controls.push(text(*error).size(style::text_size::SMALL).style(
-                    |theme: &iced::Theme| text::Style {
-                        color: Some(theme.extended_palette().danger.base.color),
-                    },
-                ));
-            }
-            ManualHistory::Idle => {}
+        if let ManualHistory::Failed(error) = request {
+            controls = controls.push(text(*error).size(style::text_size::SMALL).style(
+                |theme: &iced::Theme| text::Style {
+                    color: Some(theme.extended_palette().danger.base.color),
+                },
+            ));
         }
 
         let now = UnixMs::now();
