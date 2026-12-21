@@ -21,10 +21,7 @@ use data::{
     layout::pane::{ContentKind, Settings, VisualConfig},
 };
 use exchange::{TickerInfo, Timeframe};
-use iced::{
-    Alignment, Element,
-    widget::{button, pane_grid, row, space},
-};
+use iced::{Element, widget::pane_grid};
 use std::time::Instant;
 
 use heatmap::HeatmapContent;
@@ -354,27 +351,17 @@ impl Content {
         pane: pane_grid::Pane,
         ticker_info: Option<TickerInfo>,
         selected_basis: Option<Basis>,
+        timezone: data::UserTimezone,
+        fetcher: &crate::connector::fetcher::FetchCoordinator,
     ) -> Option<InspectorContent<'a, Message>> {
         match self {
             Self::Kline {
                 chart: Some(chart), ..
-            } => {
-                let mut content = chart
-                    .pane_settings_view()
-                    .map(move |message| Message::PaneEvent(pane, Event::KlineInteraction(message)));
-                content.set_footer(
-                    row![
-                        space::horizontal(),
-                        crate::tooltip(
-                            button("Sync all").on_press(Message::SyncKlineSettings(pane)),
-                            Some("Apply configuration to similar panes"),
-                            iced::widget::tooltip::Position::Left,
-                        ),
-                    ]
-                    .align_y(Alignment::Center),
-                );
-                Some(content)
-            }
+            } => Some(
+                chart
+                    .pane_settings_view(timezone, fetcher)
+                    .map(move |message| Message::PaneEvent(pane, Event::KlineInteraction(message))),
+            ),
             Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
                 let basis = selected_basis.unwrap_or(Basis::default_heatmap_time(ticker_info));
 

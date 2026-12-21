@@ -919,13 +919,13 @@ impl Flowsurface {
 
     fn maintain_store(&mut self, now: Instant) -> Task<Message> {
         let main_window = self.main_window.id;
-        let layout_manager = &self.layout_manager;
+        let layout_manager = &mut self.layout_manager;
         self.market
-            .maintain_if_due(now, |store| {
+            .maintain_if_due(now, |store, fetcher| {
                 layout_manager
-                    .active_dashboard()
+                    .active_dashboard_mut()
                     .map_or_else(Default::default, |dashboard| {
-                        dashboard.maintenance_demands(store, main_window)
+                        dashboard.maintenance_demands(store, fetcher, main_window)
                     })
             })
             .map(Message::FetchEvent)

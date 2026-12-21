@@ -19,6 +19,7 @@ use iced::{
 pub mod chart;
 pub mod color_picker;
 pub mod column_drag;
+pub mod date_time_picker;
 pub mod decorate;
 pub mod inspector;
 pub mod multi_split;

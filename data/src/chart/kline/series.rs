@@ -720,6 +720,10 @@ impl KlineSeries {
         self.candles()
             .map_or(0..0, |bars| bars.before(earliest)..bars.through(latest))
     }
+
+    pub fn has_candle_at(&self, time: UnixMs) -> bool {
+        self.candles().is_some_and(|bars| bars.at(time).is_some())
+    }
     pub fn points(&self) -> KlineSeriesPoints<'_> {
         KlineSeriesPoints {
             series: self,

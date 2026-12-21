@@ -36,6 +36,7 @@ impl MarketPolicy {
 
 #[derive(Default)]
 pub struct MaintenanceDemands {
+    pub jumps: Vec<Task<FetchEvent>>,
     pub trade_interests: Vec<TradeInterest>,
     pub trade_gaps: Vec<FetchDemand>,
     pub kline_timeframes: FxHashMap<TickerInfo, FxHashSet<Timeframe>>,
@@ -188,7 +189,7 @@ impl MarketData {
     pub fn maintain_if_due(
         &mut self,
         now: Instant,
-        collect: impl FnOnce(&TickerStore) -> MaintenanceDemands,
+        collect: impl FnOnce(&TickerStore, &mut FetchCoordinator) -> MaintenanceDemands,
     ) -> Task<FetchEvent> {
         if self
             .last_maintenance
@@ -200,12 +201,13 @@ impl MarketData {
 
         self.store.enforce_budget(None);
 
-        let demands = collect(&self.store);
-        let mut tasks = vec![self.fetcher.dispatch_trade_interests(
+        let demands = collect(&self.store, &mut self.fetcher);
+        let mut tasks = demands.jumps;
+        tasks.push(self.fetcher.dispatch_trade_interests(
             &self.store,
             &demands.trade_interests,
             demands.trade_gaps,
-        )];
+        ));
 
         let now_ms = UnixMs::now();
         let mut kline_demands = Vec::new();

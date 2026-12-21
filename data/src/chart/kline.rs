@@ -1235,17 +1235,32 @@ impl Default for Config {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TradeHistoryMode {
+    #[default]
+    Manual,
+    Automatic,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChartOptions {
     #[serde(rename = "trade_data_enabled")]
     pub trade_data_requested: bool,
+    pub trade_history: TradeHistoryMode,
     pub legend_visibility: LegendVisibility,
     pub candlestick: CandlestickConfig,
     pub footprint: FootprintConfig,
 }
 
 impl ChartOptions {
+    pub fn with_trade_preferences(mut self, local: Self) -> Self {
+        self.trade_data_requested = local.trade_data_requested;
+        self.trade_history = local.trade_history;
+        self.footprint.visible = local.footprint.visible;
+        self
+    }
+
     pub fn set_trade_data_requested(&mut self, enabled: bool, basis: Basis) -> bool {
         let mut changed = self.trade_data_requested != enabled;
         self.trade_data_requested = enabled;
@@ -1297,6 +1312,7 @@ impl SettingsSnapshot {
     }
 
     pub fn preset_settings(mut self) -> Self {
+        self.options = self.options.with_trade_preferences(ChartOptions::default());
         self.tpo_profile_edits = TpoBoundaryEdits::default();
         for panel in &mut self.panels {
             panel

@@ -106,10 +106,39 @@ impl FetchPlanInput<'_> {
                 .map(|start| start.min(indicator_warmup_start))
                 .unwrap_or(indicator_warmup_start);
 
+            let visible_span = window_max.as_u64().saturating_sub(window_min.as_u64());
+            let prefetch_earliest = window_min.saturating_sub(visible_span);
+            let window_end = window_max
+                .floor_to(timeframe)
+                .offset_by_timeframe(timeframe, 1)
+                .min(now_aligned);
+
             for series in self.series {
                 let Some(series_min) = series.first_time() else {
                     continue;
                 };
+
+                if window_max < series_min {
+                    let start = if series.ticker_info == self.base_ticker {
+                        warmup_start.min(prefetch_earliest)
+                    } else {
+                        prefetch_earliest
+                    }
+                    .floor_to(timeframe);
+                    let end = window_end.min(series_min.floor_to(timeframe));
+                    for (from, to) in self.ticker_store.missing_kline_ranges(
+                        series.ticker_info,
+                        timeframe,
+                        start,
+                        end,
+                    ) {
+                        batches.push(FetchBatch {
+                            range: FetchRange::Kline(from, to),
+                            tickers: vec![series.ticker_info],
+                        });
+                    }
+                    continue;
+                }
 
                 let series_span = default_span(series.ticker_info.exchange());
                 let (target_min, fetch_span) =
@@ -131,8 +160,6 @@ impl FetchPlanInput<'_> {
                 }
             }
 
-            let visible_span = window_max.as_u64().saturating_sub(window_min.as_u64());
-            let prefetch_earliest = window_min.saturating_sub(visible_span);
             for series in self.series {
                 let ticker = series.ticker_info;
                 let (Some(earliest), Some(series_latest)) =
@@ -140,17 +167,16 @@ impl FetchPlanInput<'_> {
                 else {
                     continue;
                 };
+                if window_max < earliest {
+                    continue;
+                }
                 let start = if ticker == self.base_ticker {
                     warmup_start.min(prefetch_earliest)
                 } else {
                     prefetch_earliest
                 };
                 let check_start = start.max(earliest).floor_to(timeframe);
-                let check_end = window_max
-                    .floor_to(timeframe)
-                    .offset_by_timeframe(timeframe, 1)
-                    .min(series_latest.floor_to(timeframe))
-                    .min(now_aligned);
+                let check_end = window_end.min(series_latest.floor_to(timeframe));
 
                 for (from, to) in self.ticker_store.missing_kline_ranges(
                     ticker,
@@ -178,10 +204,11 @@ impl FetchPlanInput<'_> {
                 };
 
                 let from = prefetch_earliest.floor_to(timeframe);
-                let to = kline_latest
-                    .floor_to(timeframe)
-                    .offset_by_timeframe(timeframe, 1)
-                    .min(self.now.floor_to(timeframe));
+                let to = window_end.min(
+                    kline_latest
+                        .floor_to(timeframe)
+                        .offset_by_timeframe(timeframe, 1),
+                );
                 if from < to {
                     batches.push(FetchBatch {
                         range: FetchRange::open_interest(from, to),

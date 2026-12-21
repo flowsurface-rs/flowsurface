@@ -226,6 +226,13 @@ enum RangeState {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KlineRangeStatus {
+    Pending,
+    Failed,
+    Idle,
+}
+
 fn ranges_overlap(ranges: &[(UnixMs, UnixMs)], windows: &[(UnixMs, UnixMs)]) -> bool {
     windows.iter().any(|&(w_from, w_to)| {
         w_from < w_to
@@ -492,6 +499,37 @@ impl FetchCoordinator {
 
     pub fn is_pending(&self, key: FetchKey) -> bool {
         self.pending_activity(key, None).is_some()
+    }
+
+    pub fn kline_range_status(
+        &self,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+        target: UnixMs,
+    ) -> KlineRangeStatus {
+        let end = target.offset_by_timeframe(timeframe, 1);
+        let now = UnixMs::now();
+        let mut status = KlineRangeStatus::Idle;
+        let tail = timeframe != Timeframe::M1 && end > now.saturating_sub(Self::KLINE_SETTLE_MS);
+        for timeframe in [timeframe].into_iter().chain(tail.then_some(Timeframe::M1)) {
+            let key = FetchKey::Kline { ticker, timeframe };
+            for state in self.entries.get(&key).into_iter().flatten() {
+                match state {
+                    RangeState::Pending { ranges, .. }
+                        if ranges_overlap(ranges, &[(target, end)]) =>
+                    {
+                        return KlineRangeStatus::Pending;
+                    }
+                    RangeState::Failed { from, to, .. }
+                        if *from < end && *to > target && !Self::is_expired_failed(state, now) =>
+                    {
+                        status = KlineRangeStatus::Failed
+                    }
+                    _ => {}
+                }
+            }
+        }
+        status
     }
 
     pub fn defer_ranges(&mut self, key: FetchKey, ranges: Vec<(UnixMs, UnixMs)>) {
@@ -797,6 +835,59 @@ impl FetchCoordinator {
         tasks.push(task);
     }
 
+    fn trade_ceiling(store: &TickerStore, ticker: TickerInfo, now: UnixMs) -> UnixMs {
+        if store.has_live_trade_coverage(ticker) {
+            now
+        } else {
+            now.saturating_sub(Self::TRADE_SETTLE_MS)
+                .floor_to(Timeframe::M1)
+        }
+    }
+
+    pub fn manual_trade_gaps(
+        &mut self,
+        store: &TickerStore,
+        ticker: TickerInfo,
+        windows: &[(UnixMs, UnixMs)],
+        requested_at: UnixMs,
+    ) -> Result<Vec<FetchDemand>, &'static str> {
+        let key = FetchKey::Trades { ticker };
+        let ceiling = Self::trade_ceiling(store, ticker, requested_at);
+        let gaps: Vec<_> = windows
+            .iter()
+            .filter_map(|&(from, to)| {
+                let (from, to) = store.first_fetchable_trade_gap(ticker, from, to.min(ceiling))?;
+                Some(FetchDemand { key, from, to })
+            })
+            .collect();
+        if gaps.is_empty() {
+            return Ok(gaps);
+        }
+        if !self.check_trade_fetch_support(ticker, self.server.is_some()) {
+            return Err("Trade history unavailable. Check Network settings.");
+        }
+        if let Some(states) = self.entries.get_mut(&key) {
+            for state in states.iter() {
+                if let RangeState::Failed {
+                    from,
+                    to,
+                    failed_at,
+                } = state
+                    && ranges_overlap(&[(*from, *to)], windows)
+                    && *failed_at >= requested_at
+                {
+                    return Err("Trade fetch failed. Load again to retry.");
+                }
+            }
+            // A new manual request can retry before the automatic backoff expires.
+            states.retain(|state| match state {
+                RangeState::Failed { from, to, .. } => !ranges_overlap(&[(*from, *to)], windows),
+                _ => true,
+            });
+        }
+        Ok(gaps)
+    }
+
     fn dispatch_trades(
         &mut self,
         store: &TickerStore,
@@ -806,13 +897,7 @@ impl FetchCoordinator {
         now: UnixMs,
         tasks: &mut Vec<Task<FetchEvent>>,
     ) {
-        let ceiling = if store.has_live_trade_coverage(ticker) {
-            now
-        } else {
-            now.saturating_sub(Self::TRADE_SETTLE_MS)
-                .floor_to(Timeframe::M1)
-        };
-        let to = to.min(ceiling);
+        let to = to.min(Self::trade_ceiling(store, ticker, now));
         if from >= to {
             return;
         }

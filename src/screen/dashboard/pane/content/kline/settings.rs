@@ -26,7 +26,7 @@ use data::chart::kline::{
     MIN_LINE_WIDTH, MarkKind, ThemeAccent,
 };
 use data::config::theme::{ThemeColor, ThemeColorShade};
-use exchange::TickerInfo;
+use exchange::{TickerInfo, UnixMs};
 use iced::{
     Alignment, Element, Length,
     widget::{
@@ -280,6 +280,7 @@ pub(super) enum InspectorEffect {
     None,
     Command(ChartCommand),
     OpenUrl(String),
+    ScrollWidgets(Vec<(iced::widget::Id, f32)>),
 }
 
 impl InspectorState {
@@ -342,6 +343,12 @@ pub enum Message {
     ClusterScalingSelected(ClusterScaling),
     FootprintImbalanceConfigChanged(FootprintImbalanceConfig),
     FootprintPocConfigChanged(FootprintPocConfig),
+    ToggleJumpToDate,
+    Picker(
+        PickerField,
+        data::UserTimezone,
+        crate::widget::date_time_picker::Message,
+    ),
     TradeDataEnabledChanged(bool),
     LegendVisibilityChanged(LegendVisibility),
     ResetFootprintSettings,
@@ -1775,6 +1782,7 @@ impl ResetScope {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct InspectorState {
+    pub(super) data: DataSettingsState,
     target: SettingsTarget,
     reset_confirmation: Option<ResetScope>,
 }
@@ -1783,12 +1791,20 @@ impl Default for InspectorState {
     fn default() -> Self {
         Self {
             target: SettingsTarget::Main,
+            data: DataSettingsState::default(),
             reset_confirmation: None,
         }
     }
 }
 
 impl InspectorState {
+    pub(super) fn dismiss_picker(&mut self) -> bool {
+        self.data.pickers.dismiss()
+    }
+
+    pub(super) fn has_open_picker(&self) -> bool {
+        self.data.pickers.has_active_interaction()
+    }
     pub(super) fn contextual_title(&self, context: SettingsContext<'_>) -> Option<String> {
         self.target.contextual_title(context)
     }
@@ -2124,6 +2140,30 @@ impl InspectorState {
             Message::FootprintPocConfigChanged(config) => {
                 return InspectorEffect::Command(ChartCommand::SetFootprintPocConfig { config });
             }
+            Message::ToggleJumpToDate => {
+                self.data.jump_expanded = !self.data.jump_expanded;
+                if !self.data.jump_expanded {
+                    self.data.pickers.close_panel();
+                }
+            }
+            Message::Picker(field, zone, message) => {
+                let data::chart::Basis::Time(timeframe) = context.basis else {
+                    return InspectorEffect::None;
+                };
+                let now = UnixMs::now();
+                let current = self.data.field_value(field);
+                let bounds = self.data.field_bounds(field, now);
+                let update = self
+                    .data
+                    .pickers
+                    .update(field, message, current, timeframe, zone, bounds);
+                if let Some(ts) = update.committed {
+                    self.data.set_field_value(field, ts);
+                }
+                if !update.scroll_to.is_empty() {
+                    return InspectorEffect::ScrollWidgets(update.scroll_to);
+                }
+            }
             Message::TradeDataEnabledChanged(enabled) => {
                 return InspectorEffect::Command(ChartCommand::SetTradeDataEnabled(enabled));
             }
@@ -2159,5 +2199,361 @@ impl InspectorState {
         }
 
         InspectorEffect::None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerField {
+    Jump,
+    TradeFrom,
+    TradeTo,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct DataSettingsState {
+    pickers: crate::widget::date_time_picker::PickerState<PickerField>,
+    jump_expanded: bool,
+    jump_target: Option<UnixMs>,
+    trade_from: Option<UnixMs>,
+    trade_to: Option<UnixMs>,
+}
+
+impl DataSettingsState {
+    pub(super) fn sync_visible_trade_range(&mut self, range: Option<(UnixMs, UnixMs)>) {
+        if let Some((from, to)) = range {
+            self.trade_from = Some(from);
+            self.trade_to = Some(to);
+        }
+        self.pickers.clear_draft(PickerField::TradeFrom);
+        self.pickers.clear_draft(PickerField::TradeTo);
+    }
+
+    pub(super) fn open_jump(&mut self, center: Option<UnixMs>) {
+        self.jump_target = center;
+        self.pickers.clear_draft(PickerField::Jump);
+        self.jump_expanded = true;
+    }
+
+    pub(super) fn on_timeframe_changed(&mut self, timeframe: exchange::Timeframe) {
+        self.pickers.close_panel();
+        self.pickers.clear_all_drafts();
+        if let Some(ts) = self.jump_target.as_mut() {
+            *ts = ts.floor_to(timeframe);
+        }
+        if let Some(ts) = self.trade_from.as_mut() {
+            *ts = ts.floor_to(timeframe);
+        }
+        if let Some(ts) = self.trade_to.as_mut() {
+            *ts = ts.floor_to(timeframe);
+        }
+    }
+
+    pub(super) fn collapse_jump(&mut self) {
+        self.jump_expanded = false;
+        self.pickers.close_panel();
+    }
+
+    pub(super) fn jump_expanded(&self) -> bool {
+        self.jump_expanded
+    }
+
+    fn field_value(&self, field: PickerField) -> Option<UnixMs> {
+        match field {
+            PickerField::Jump => self.jump_target,
+            PickerField::TradeFrom => self.trade_from,
+            PickerField::TradeTo => self.trade_to,
+        }
+    }
+
+    fn set_field_value(&mut self, field: PickerField, value: UnixMs) {
+        match field {
+            PickerField::Jump => self.jump_target = Some(value),
+            PickerField::TradeFrom => self.trade_from = Some(value),
+            PickerField::TradeTo => self.trade_to = Some(value),
+        }
+    }
+
+    fn field_bounds(
+        &self,
+        field: PickerField,
+        now: UnixMs,
+    ) -> crate::widget::date_time_picker::PickerBounds {
+        crate::widget::date_time_picker::PickerBounds {
+            min: None,
+            max: now,
+            allow_now: field == PickerField::TradeTo,
+        }
+    }
+
+    pub(super) fn jump_view(
+        &self,
+        timeframe: exchange::Timeframe,
+        zone: data::UserTimezone,
+        status: &super::JumpState,
+    ) -> Element<'static, ChartMessage> {
+        let icon = if self.jump_expanded {
+            style::Icon::ChevronDown
+        } else {
+            style::Icon::ChevronRight
+        };
+        let header = button(
+            row![
+                style::icon_text(icon, 10),
+                text("Jump to date").size(style::text_size::BODY),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding([2, 0])
+        .style(|theme, status| style::button::transparent(theme, status, false))
+        .on_press(ChartMessage::Settings(Message::ToggleJumpToDate));
+
+        let mut content = column![header].spacing(6);
+
+        if self.jump_expanded {
+            let now = UnixMs::now();
+            let current = self.jump_target;
+            let bounds = self.field_bounds(PickerField::Jump, now);
+            let picker = self.pickers.view(
+                PickerField::Jump,
+                current,
+                timeframe,
+                zone,
+                bounds,
+                move |msg| ChartMessage::Settings(Message::Picker(PickerField::Jump, zone, msg)),
+            );
+            let has_draft = self.pickers.has_uncommitted_draft(PickerField::Jump);
+            let can_jump = !has_draft && current.is_some_and(|ts| ts <= now);
+            let jump_msg = can_jump
+                .then_some(current)
+                .flatten()
+                .map(ChartMessage::JumpToDate);
+
+            content = content.push(picker).push(
+                button(text("Jump").align_x(Alignment::Center).width(Length::Fill))
+                    .width(Length::Fill)
+                    .on_press_maybe(jump_msg),
+            );
+        }
+
+        match *status {
+            super::JumpState::Idle => {}
+            super::JumpState::Queued(_) | super::JumpState::Pending(_) => {
+                content = content.push(crate::widget::text::muted("Loading candles…"));
+            }
+            super::JumpState::Failed(error) => {
+                content = content.push(text(error).size(style::text_size::SMALL).style(
+                    |theme: &iced::Theme| text::Style {
+                        color: Some(theme.extended_palette().danger.base.color),
+                    },
+                ));
+            }
+        }
+
+        content.into()
+    }
+
+    pub(super) fn history_view(
+        &self,
+        timeframe: exchange::Timeframe,
+        zone: data::UserTimezone,
+        mode: super::TradeHistoryMode,
+        request: &super::ManualHistory,
+        automatic_pending: bool,
+    ) -> Element<'static, ChartMessage> {
+        use super::{ManualHistory, TradeHistoryMode};
+        use iced::widget::{radio, space};
+
+        let zone_label = match zone {
+            data::UserTimezone::Utc => "UTC",
+            data::UserTimezone::Local => "Local",
+        };
+        let automatic = mode == TradeHistoryMode::Automatic;
+        let mut controls = column![
+            column![
+                radio(
+                    "Auto-load visible range",
+                    TradeHistoryMode::Automatic,
+                    Some(mode),
+                    ChartMessage::SetTradeHistory,
+                )
+                .size(14)
+                .spacing(6)
+                .text_size(style::text_size::SMALL),
+                radio(
+                    "Manual",
+                    TradeHistoryMode::Manual,
+                    Some(mode),
+                    ChartMessage::SetTradeHistory,
+                )
+                .size(14)
+                .spacing(6)
+                .text_size(style::text_size::SMALL),
+            ]
+            .spacing(4)
+        ]
+        .spacing(10);
+
+        let cancel_button = || {
+            button(
+                text("Cancel")
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .style(button::secondary)
+            .on_press(ChartMessage::SetTradeHistory(TradeHistoryMode::Manual))
+        };
+
+        if automatic {
+            if automatic_pending {
+                controls = controls.push(
+                    column![
+                        text("Fetching historical trades").size(style::text_size::SMALL),
+                        cancel_button(),
+                    ]
+                    .spacing(6),
+                );
+            }
+            return controls.into();
+        }
+
+        match request {
+            ManualHistory::Loading { windows, .. } => {
+                let (from, to) = windows
+                    .iter()
+                    .copied()
+                    .reduce(|(start, end), (from, to)| (start.min(from), end.max(to)))
+                    .expect("Manual history includes the selected range");
+
+                let range_text = format_trade_range(from, to, zone, zone_label);
+                return controls
+                    .push(
+                        column![
+                            text("Fetching historical trades").size(style::text_size::SMALL),
+                            crate::widget::text::muted(range_text),
+                        ]
+                        .spacing(4),
+                    )
+                    .push(cancel_button())
+                    .into();
+            }
+            ManualHistory::Failed(error) => {
+                controls = controls.push(text(*error).size(style::text_size::SMALL).style(
+                    |theme: &iced::Theme| text::Style {
+                        color: Some(theme.extended_palette().danger.base.color),
+                    },
+                ));
+            }
+            ManualHistory::Idle => {}
+        }
+
+        let now = UnixMs::now();
+        let from_picker = self.pickers.view(
+            PickerField::TradeFrom,
+            self.trade_from,
+            timeframe,
+            zone,
+            self.field_bounds(PickerField::TradeFrom, now),
+            move |msg| ChartMessage::Settings(Message::Picker(PickerField::TradeFrom, zone, msg)),
+        );
+        let to_picker = self.pickers.view(
+            PickerField::TradeTo,
+            self.trade_to,
+            timeframe,
+            zone,
+            self.field_bounds(PickerField::TradeTo, now),
+            move |msg| ChartMessage::Settings(Message::Picker(PickerField::TradeTo, zone, msg)),
+        );
+
+        let from_row = row![
+            field_label("From"),
+            space::horizontal(),
+            field_label(zone_label),
+        ]
+        .width(Length::Fill)
+        .align_y(Alignment::Center);
+
+        let to_row = crate::tooltip(
+            field_label("To"),
+            Some("Exclusive end time: candles starting before this time are included"),
+            iced::widget::tooltip::Position::Left,
+        );
+
+        let has_draft = self.pickers.has_uncommitted_draft(PickerField::TradeFrom)
+            || self.pickers.has_uncommitted_draft(PickerField::TradeTo);
+
+        let range_result = if has_draft {
+            Err(None)
+        } else {
+            match (self.trade_from, self.trade_to) {
+                (Some(from), Some(to)) if from >= to => Err(Some("End must be after start.")),
+                (Some(_), Some(to)) if to > now => Err(Some("End must be in the past.")),
+                (Some(from), Some(to)) => Ok(ChartMessage::LoadTradeDates(from, to)),
+                _ => Err(None),
+            }
+        };
+
+        let mut fields = column![
+            column![from_row, from_picker].spacing(4),
+            column![to_row, to_picker].spacing(4),
+        ]
+        .spacing(6);
+
+        if let Err(Some(error)) = range_result {
+            fields = fields.push(text(error).size(style::text_size::SMALL).style(
+                |theme: &iced::Theme| text::Style {
+                    color: Some(theme.extended_palette().danger.base.color),
+                },
+            ));
+        }
+
+        let load_date_range = button(
+            text("Load date range")
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .on_press_maybe(range_result.ok());
+
+        controls
+            .push(fields)
+            .push(iced::widget::container(load_date_range).padding(iced::padding::top(4)))
+            .into()
+    }
+}
+
+fn field_label(label: &str) -> iced::widget::Text<'_> {
+    text(label)
+        .size(style::text_size::SMALL)
+        .style(|theme: &iced::Theme| text::Style {
+            color: Some(
+                theme
+                    .extended_palette()
+                    .background
+                    .strong
+                    .text
+                    .scale_alpha(0.75),
+            ),
+        })
+}
+
+fn format_trade_range(
+    from: UnixMs,
+    to: UnixMs,
+    zone: data::UserTimezone,
+    zone_label: &str,
+) -> String {
+    use crate::widget::date_time_picker::{format_date_short, format_hhmm};
+    let from_date = format_date_short(from, zone);
+    let to_date = format_date_short(to, zone);
+    let from_time = format_hhmm(from, zone);
+    let to_time = format_hhmm(to, zone);
+    if from_date == to_date {
+        format!("{from_date}\n{from_time} → {to_time} {zone_label}")
+    } else {
+        format!("{from_date} {from_time} →\n{to_date} {to_time} {zone_label}")
     }
 }
