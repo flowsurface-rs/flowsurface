@@ -34,6 +34,8 @@ const MEXC_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::periodic_text(
 
 #[derive(Deserialize, Debug)]
 struct SonicTrade {
+    #[serde(rename = "i", default, deserialize_with = "trade_id")]
+    id: Option<u64>,
     #[serde(rename = "p")]
     pub price: f64,
     #[serde(rename = "v")]
@@ -42,6 +44,26 @@ struct SonicTrade {
     pub direction: u8,
     #[serde(rename = "t")]
     pub time: u64,
+}
+
+fn trade_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(crate::serde_util::value_as_u64(&value))
+}
+
+fn decode_trades(data: &str) -> Result<Vec<SonicTrade>, sonic_rs::Error> {
+    if !data.trim_start().starts_with('[') {
+        return Ok(vec![sonic_rs::from_str(data)?]);
+    }
+
+    // MEXC can batch trades newest first, including several in one millisecond.
+    let mut trades: Vec<SonicTrade> = sonic_rs::from_str(data)?;
+    if trades.iter().all(|trade| trade.id.is_some()) {
+        trades.sort_by_key(|trade| trade.id);
+    } else {
+        trades.sort_by_key(|trade| trade.time);
+    }
+    Ok(trades)
 }
 
 #[allow(dead_code)]
@@ -180,8 +202,8 @@ fn feed_de(
                 return Ok(StreamData::Kline(ticker, vec![kline_data]));
             }
             Some(StreamName::Trade) => {
-                let deals_data: Vec<SonicTrade> = sonic_rs::from_str(&data)
-                    .map_err(|e| AdapterError::ParseError(e.to_string()))?;
+                let deals_data =
+                    decode_trades(&data).map_err(|e| AdapterError::ParseError(e.to_string()))?;
 
                 let trade_ticker = topic_ticker.ok_or_else(|| {
                     AdapterError::ParseError("Missing ticker for trade data".to_string())
@@ -264,6 +286,7 @@ impl WsAdapter for TradeAdapter {
                 "method": "sub.deal",
                 "param": {
                     "symbol": symbol,
+                    "compress": false,
                 }
             });
 
@@ -283,14 +306,13 @@ impl WsAdapter for TradeAdapter {
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
-        if let Ok(StreamData::Trade(ticker, mut de_trades, _)) =
+        if let Ok(StreamData::Trade(ticker, de_trades, _)) =
             feed_de(payload, None, self.market_type)
         {
             if let Some((ticker_info, qty_norm)) = self.buffer.ticker_info(&ticker) {
                 let ticker_info = *ticker_info;
                 let qty_norm = *qty_norm;
 
-                de_trades.sort_unstable_by_key(|t| t.time);
                 for trade in &de_trades {
                     let price =
                         Price::from_f64(trade.price).round_to_min_tick(ticker_info.min_ticksize);
