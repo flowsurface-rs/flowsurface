@@ -479,40 +479,18 @@ impl TimeKlineSeries {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct TimestampFingerprint {
-    h1: u64,
-    h2: u64,
-}
-
-impl TimestampFingerprint {
-    fn push(&mut self, time: UnixMs) {
-        let v = time.as_u64();
-        self.h1 = self
-            .h1
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(v ^ 0xBF58_476D_1CE4_E5B9);
-        self.h2 = self.h2.rotate_left(13).wrapping_mul(0x94D0_49BB_1331_11EB)
-            ^ v.wrapping_add(0xD6E8_FEB8_6659_FD93);
-    }
-}
-
 struct TickKlineSeries {
-    data_revision: u64,
     drawing_sequence: uuid::Uuid,
     aggr: TickAggr,
     session: Option<TickSessionCursor>,
-    fingerprint: TimestampFingerprint,
 }
 
 impl TickKlineSeries {
     fn new(interval: crate::chart::TickCount, tick_size: PriceStep) -> Self {
         Self {
-            data_revision: 0,
             drawing_sequence: uuid::Uuid::new_v4(),
             aggr: TickAggr::new(interval, tick_size),
             session: None,
-            fingerprint: TimestampFingerprint::default(),
         }
     }
 }
@@ -689,14 +667,14 @@ impl KlineSeries {
     pub fn has_snapshot(&self) -> bool {
         match &self.data {
             KlinePlotData::TimeBased(series) => series.candles.is_some(),
-            KlinePlotData::TickBased(tick) => tick.session.is_some(),
+            KlinePlotData::TickBased(tick) => tick.session.is_some_and(|s| s.range.is_some()),
         }
     }
 
     pub fn trade_revision(&self) -> Option<crate::store::TradeRevision> {
         match &self.data {
             KlinePlotData::TimeBased(s) => s.applied_trade_revision,
-            KlinePlotData::TickBased(tick) => tick.session.map(|s| s.revision),
+            KlinePlotData::TickBased(_) => None,
         }
     }
     pub fn first_time(&self) -> Option<UnixMs> {
@@ -816,13 +794,6 @@ impl KlineSeries {
     pub fn tick_drawing_sequence(&self) -> Option<uuid::Uuid> {
         match &self.data {
             KlinePlotData::TickBased(tick) => Some(tick.drawing_sequence),
-            KlinePlotData::TimeBased(_) => None,
-        }
-    }
-
-    pub fn tick_data_revision(&self) -> Option<u64> {
-        match &self.data {
-            KlinePlotData::TickBased(tick) => Some(tick.data_revision),
             KlinePlotData::TimeBased(_) => None,
         }
     }
@@ -1080,19 +1051,16 @@ impl KlineSeries {
             return;
         };
         let ticker = self.ticker_info;
-        let was_initialized = tick.session.is_some();
-        let prev_count = tick.session.map_or(0, |s| s.count);
-        let prev_fingerprint = tick.fingerprint;
-        let kept_anchor = tick
-            .session
-            .map(|s| s.anchor)
-            .filter(|&a| store.contains_tick_anchor(ticker, a));
-        let session_replaced = kept_anchor.is_none();
-        let anchor = kept_anchor.or_else(|| store.initial_tick_anchor(ticker));
+        let next = store.tick_cursor(ticker);
+        if let Some(old) = tick.session
+            && next.is_none_or(|new| !old.same_session(new))
+        {
+            tick.drawing_sequence = uuid::Uuid::new_v4();
+        }
+        tick.session = next;
 
         let basis = Basis::Tick(tick.aggr.interval);
         tick.aggr.datapoints.clear();
-        tick.fingerprint = TimestampFingerprint::default();
         self.naked_pocs.clear();
         for cache in self.recurring_profile_caches.values_mut() {
             cache.clear();
@@ -1101,17 +1069,8 @@ impl KlineSeries {
             cache.clear();
         }
 
-        let mut seen = 0;
-        let mut prefix = TimestampFingerprint::default();
-        if let Some(anchor) = anchor {
-            for slice in store.trade_slices_from(ticker, anchor) {
-                for trade in slice {
-                    tick.fingerprint.push(trade.time);
-                    seen += 1;
-                    if seen == prev_count {
-                        prefix = tick.fingerprint;
-                    }
-                }
+        if let Some(cursor) = next {
+            for slice in store.tick_slices(ticker, None, cursor) {
                 tick.aggr.insert_trades_raw(slice);
                 for cache in self.recurring_profile_caches.values_mut() {
                     cache.push_slice(slice);
@@ -1125,15 +1084,6 @@ impl KlineSeries {
         for cache in self.recurring_profile_caches.values_mut() {
             cache.finalize_poc_lines();
         }
-        tick.session = anchor.map(|anchor| TickSessionCursor {
-            anchor,
-            revision: store.trade_revision(ticker),
-            count: seen,
-        });
-        if was_initialized && (session_replaced || seen < prev_count || prefix != prev_fingerprint)
-        {
-            tick.drawing_sequence = uuid::Uuid::new_v4();
-        }
     }
 
     pub(super) fn refresh_ticks(&mut self, store: &TickerStore) -> SeriesChanges {
@@ -1143,20 +1093,13 @@ impl KlineSeries {
         let ticker = self.ticker_info;
         let basis = Basis::Tick(tick.aggr.interval);
 
-        match store.tick_session_change(ticker, &mut tick.session) {
-            TradeChange::Unchanged => SeriesChanges::default(),
-            TradeChange::Appended(from) => {
-                let session = tick
-                    .session
-                    .as_mut()
-                    .expect("append requires an active session");
+        match (tick.session, store.tick_cursor(ticker)) {
+            (old, new) if old == new => SeriesChanges::default(),
+            (Some(old), Some(new)) if old.same_session(new) => {
+                tick.session = Some(new);
                 let old_len = tick.aggr.datapoints.len();
                 let mut first_updated = None;
-                for slice in store.trade_slices_from(ticker, from) {
-                    session.count += slice.len();
-                    for trade in slice {
-                        tick.fingerprint.push(trade.time);
-                    }
+                for slice in store.tick_slices(ticker, Some(old), new) {
                     let updated = tick.aggr.insert_trades_raw(slice);
                     first_updated = first_updated.or(updated);
                     for cache in self.recurring_profile_caches.values_mut() {
@@ -1179,8 +1122,7 @@ impl KlineSeries {
                     trades: TradeUpdate::Live,
                 }
             }
-            TradeChange::Rebuild => {
-                tick.data_revision = tick.data_revision.wrapping_add(1);
+            _ => {
                 self.rebuild_tick_session(store);
                 self.visible_profile_cache = None;
                 self.update_footprint_pocs(0..self.point_count());
@@ -1401,16 +1343,14 @@ impl KlineSeries {
     pub fn trade_time_range(&self) -> Option<(UnixMs, UnixMs)> {
         match &self.data {
             KlinePlotData::TimeBased(_) => None,
-            KlinePlotData::TickBased(tick) => tick
-                .session
-                .and_then(|s| Some((s.anchor.time, s.revision.tail()?.time))),
+            KlinePlotData::TickBased(tick) => tick.session.and_then(|s| s.range),
         }
     }
 
-    pub fn tick_session_anchor(&self) -> Option<TradeAnchor> {
+    pub fn tick_cursor(&self) -> Option<TickSessionCursor> {
         match &self.data {
             KlinePlotData::TimeBased(_) => None,
-            KlinePlotData::TickBased(tick) => tick.session.map(|s| s.anchor),
+            KlinePlotData::TickBased(tick) => tick.session,
         }
     }
 
@@ -1550,7 +1490,7 @@ fn stream_series_trades(
             .for_each(f),
         KlinePlotData::TickBased(tick) => {
             if let Some(session) = tick.session {
-                store.trade_slices_from(ticker, session.anchor).for_each(f);
+                store.tick_slices(ticker, None, session).for_each(f);
             }
         }
     }
@@ -1650,5 +1590,85 @@ impl KlineWindows<'_> {
                 self.axis.output_unit(units.values()[local_index], offset),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chart::TickCount;
+    use exchange::{Ticker, adapter::Exchange};
+
+    #[test]
+    fn incremental_and_late_readers_replay_the_same_tick_bars() {
+        let t = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        let mut store = TickerStore::default();
+        store.set_pinned([t]);
+        store.set_trade_streams(
+            [(t, crate::store::TradeRetention::Ticks)]
+                .into_iter()
+                .collect(),
+        );
+        let basis = Basis::Tick(TickCount(2));
+        let mut first =
+            KlineSeries::new_with_basis(t, Default::default(), basis, PriceStep { units: 1 });
+        first.refresh_ticks(&store);
+        let drawing = first.tick_drawing_sequence();
+        let now = UnixMs::now();
+        for i in 0..5 {
+            if i == 2 {
+                let stream = exchange::adapter::StreamKind::Trades { ticker_info: t };
+                store.stream_disconnected(&stream);
+                store.stream_connected(&stream, now);
+            }
+            let time = if i < 2 {
+                now.saturating_sub(7_200_000)
+            } else {
+                now
+            };
+            store.push_trades(
+                t,
+                Box::new([Trade {
+                    time,
+                    price: Price::from_units(i + 1),
+                    qty: Qty::from_units(1),
+                    is_sell: false,
+                }]),
+            );
+            if i == 2 {
+                first.configure_trade_studies(&[], Some(0), &store);
+                assert_eq!(first.big_trades_in_index_range(0, 10).len(), 2);
+            }
+            first.refresh_ticks(&store);
+        }
+        assert_eq!(first.big_trades_in_index_range(0, 10).len(), 5);
+        assert_eq!(first.tick_drawing_sequence(), drawing);
+        let mut late = KlineSeries::new_with_basis(
+            t,
+            Default::default(),
+            Basis::Tick(TickCount(3)),
+            PriceStep { units: 1 },
+        );
+        late.refresh_ticks(&store);
+        assert_eq!(late.point_count(), 2);
+        late.set_aggregation_basis(basis, &store);
+        assert_eq!(late.point_count(), 3);
+        assert_eq!(first.point_count(), 3);
+        for i in 0..3 {
+            assert_eq!(
+                first.point_at(i).unwrap().kline,
+                late.point_at(i).unwrap().kline
+            );
+        }
+        store.set_trade_streams(Default::default());
+        first.refresh_ticks(&store);
+        assert_eq!(first.point_count(), 0);
+        assert!(first.big_trades_in_index_range(0, 10).is_empty());
+        assert_ne!(first.tick_drawing_sequence(), drawing);
     }
 }

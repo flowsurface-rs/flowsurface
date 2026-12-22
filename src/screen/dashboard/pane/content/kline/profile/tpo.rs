@@ -4,7 +4,7 @@ use data::chart::kline::{
     TradeTpoCache, build_tpo_profile_with_source_timeframe,
     build_tpo_profiles_with_source_timeframe,
 };
-use data::store::{TradeAnchor, TradeRevision};
+use data::store::{TickSessionCursor, TradeRevision};
 use exchange::unit::price::PriceStep;
 use exchange::{Kline, Timeframe, Trade, UnixMs};
 use std::collections::BTreeSet;
@@ -16,7 +16,7 @@ pub(super) enum TpoSourceIdentity {
     Kline(Option<(u64, u64)>),
     Trades {
         revision: Option<TradeRevision>,
-        session: Option<(u64, TradeAnchor)>,
+        session: Option<TickSessionCursor>,
     },
 }
 
@@ -25,7 +25,7 @@ impl TpoSourceIdentity {
         let series = data.base_series();
         Self::Trades {
             revision: series.and_then(|s| s.trade_revision()),
-            session: series.and_then(|s| Some((s.tick_data_revision()?, s.tick_session_anchor()?))),
+            session: series.and_then(|s| s.tick_cursor()),
         }
     }
 }
@@ -59,7 +59,7 @@ fn identity_forces_full(previous: &TpoSourceIdentity, next: &TpoSourceIdentity) 
             TpoSourceIdentity::Trades {
                 session: Some(b), ..
             },
-        ) => a != b,
+        ) => !a.same_session(*b),
         _ => true,
     }
 }
@@ -221,6 +221,14 @@ impl TpoState {
         let Some(series) = data.base_series() else {
             return false;
         };
+        let session = series.tick_cursor();
+        if session.is_some_and(|s| {
+            !store
+                .tick_cursor(ticker)
+                .is_some_and(|current| current.same_session(s))
+        }) {
+            return false;
+        }
         let revision = series.trade_revision();
         if revision.is_some_and(|applied| applied != store.trade_revision(ticker)) {
             return false;
@@ -254,14 +262,26 @@ impl TpoState {
                 Ok(cache) => cache,
                 Err(error) => return self.apply_result(key, Err(error), now),
             };
-            if revision.is_some() {
-                let from = series.tick_session_anchor().unwrap_or_default();
-                for slice in store.trade_slices_from(ticker, from) {
+            if let Some(cursor) = session {
+                for slice in store.tick_slices(ticker, None, cursor) {
+                    cache.append(slice);
+                }
+            } else if revision.is_some() {
+                for slice in store.trade_slices_from(ticker, Default::default()) {
                     cache.append(slice);
                 }
             }
             self.trade_cache = Some(cache);
             self.rebuild_state = TpoRebuildState::Full;
+        } else if let Some(cursor) = session {
+            if let Some(TpoSourceIdentity::Trades {
+                session: previous, ..
+            }) = self.build_key.as_ref().map(|key| &key.identity)
+            {
+                for rows in store.tick_slices(ticker, *previous, cursor) {
+                    self.append_trades(rows);
+                }
+            }
         } else if let Some(TpoSourceIdentity::Trades {
             revision: previous, ..
         }) = self.build_key.as_ref().map(|key| &key.identity)

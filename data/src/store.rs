@@ -1,6 +1,5 @@
 mod depth;
 mod klines;
-mod tick_cursor;
 mod trades;
 
 pub use depth::{
@@ -8,9 +7,8 @@ pub use depth::{
     DepthReplay, DepthRetention, DepthSubscription, DepthUpdate,
 };
 pub use klines::{CandleChange, Candles};
-pub(crate) use tick_cursor::TickSessionCursor;
 pub(crate) use trades::TradeChange;
-pub use trades::{LiveTradeCursor, TradeAnchor, TradeRevision};
+pub use trades::{LiveTradeCursor, TickSessionCursor, TradeAnchor, TradeRetention, TradeRevision};
 
 use depth::StoredDepths;
 use exchange::{TickerInfo, UnixMs, adapter::StreamKind};
@@ -57,8 +55,13 @@ impl TickerStore {
     }
 
     pub fn set_pinned(&mut self, tickers: impl IntoIterator<Item = TickerInfo>) {
-        self.pinned.clear();
-        self.pinned.extend(tickers);
+        let next = tickers.into_iter().collect();
+        for ticker in self.pinned.difference(&next) {
+            if let Some(entry) = self.entries.get_mut(ticker) {
+                entry.trades.live.unpin();
+            }
+        }
+        self.pinned = next;
     }
 
     pub fn enforce_budget(&mut self, keep: Option<TickerInfo>) {
@@ -94,11 +97,15 @@ impl TickerStore {
         }
 
         self.trim_depth_history(&mut total, limit);
-        for entry in self.entries.values_mut() {
+        let mut entries: Vec<_> = self.entries.values_mut().collect();
+        entries.sort_unstable_by_key(|entry| {
+            (entry.trades.live.has_tick_reader(), entry.last_accessed)
+        });
+        for entry in entries {
             if total <= limit {
                 break;
             }
-            entry.trades.trim_live_history(&mut total, limit);
+            total -= entry.trades.live.release_excess(total - limit);
         }
     }
 }

@@ -1,10 +1,14 @@
+mod live;
+
 use super::TickerStore;
 use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
+use live::LiveTradeBuffer;
+pub use live::{TickSessionCursor, TradeRetention};
 use rustc_hash::FxHashSet;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(super) const DISCONNECT_REPAIR_OVERLAP_MS: u64 = 2_000;
+const DISCONNECT_REPAIR_OVERLAP_MS: u64 = 2_000;
 
 /// Position between executions, stable across edits to earlier milliseconds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,26 +68,6 @@ impl TradeMinute {
         Some(TradeAnchor { time, offset_in_ms })
     }
 
-    pub(super) fn covered_segment_start(
-        &self,
-        live: Option<(UnixMs, UnixMs)>,
-        mut cur: UnixMs,
-    ) -> UnixMs {
-        loop {
-            let mut next = cur;
-            // Tick sessions can use the provisional first millisecond before REST confirms it.
-            for (s, e) in covered_spans(Some(self), live) {
-                if s < next && e >= cur {
-                    next = s;
-                }
-            }
-            if next == cur {
-                return cur;
-            }
-            cur = next;
-        }
-    }
-
     fn byte_size(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.rows.capacity() * std::mem::size_of::<Trade>()
@@ -107,25 +91,14 @@ enum LiveTradeSession {
 
 #[derive(Debug, Default)]
 pub(super) struct StoredTrades {
-    live: LiveTradeBuffer,
+    pub(super) live: LiveTradeBuffer,
     pub(super) history: TradeHistory,
     retain_history: bool,
 }
 
 impl StoredTrades {
-    pub(super) fn trim_live_history(&mut self, total: &mut usize, limit: usize) {
-        let target = self
-            .live
-            .bytes
-            .saturating_sub(total.saturating_sub(limit))
-            .max(1 << 20);
-        let before = self.live.bytes;
-        self.live.trim(target, None);
-        *total -= before - self.live.bytes;
-    }
-
     pub(super) fn approx_bytes(&self) -> usize {
-        self.live.bytes
+        self.live.bytes()
             + self
                 .history
                 .minutes
@@ -137,70 +110,6 @@ impl StoredTrades {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LiveTradeCursor(u64);
-
-#[derive(Debug)]
-struct LiveBatch {
-    seq: u64,
-    rows: Arc<[Trade]>,
-}
-
-impl LiveBatch {
-    fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.rows) + 2 * size_of::<usize>()
-    }
-}
-
-#[derive(Debug, Default)]
-struct LiveTradeBuffer {
-    batches: VecDeque<LiveBatch>,
-    bytes: usize,
-    evicted_through: u64,
-    heatmap: bool,
-}
-
-impl LiveTradeBuffer {
-    fn push(&mut self, batch: LiveBatch) {
-        self.bytes += batch.bytes();
-        self.batches.push_back(batch);
-        self.prune();
-    }
-
-    fn prune(&mut self) {
-        if self.heatmap {
-            let cutoff = self
-                .batches
-                .back()
-                .and_then(|b| b.rows.last())
-                .map(|t| t.time.saturating_sub(super::HEATMAP_HISTORY_MS));
-            self.trim(32 << 20, cutoff);
-        } else {
-            self.trim(1 << 20, None);
-        }
-    }
-
-    fn trim(&mut self, limit: usize, cutoff: Option<UnixMs>) {
-        // Always keep the newest batch intact, even if it exceeds the target.
-        while self.batches.len() > 1
-            && (self.bytes > limit
-                || self
-                    .batches
-                    .front()
-                    .and_then(|b| b.rows.last())
-                    .is_some_and(|t| Some(t.time) < cutoff))
-            && let Some(oldest) = self.batches.pop_front()
-        {
-            self.bytes -= oldest.bytes();
-            self.evicted_through = oldest.seq;
-        }
-    }
-
-    fn batches_after(&self, seq: u64) -> impl Iterator<Item = (u64, &[Trade])> {
-        let start = self.batches.partition_point(|batch| batch.seq <= seq);
-        self.batches
-            .range(start..)
-            .map(|batch| (batch.seq, batch.rows.as_ref()))
-    }
-}
 
 #[derive(Debug, Default)]
 pub(super) struct TradeHistory {
@@ -436,15 +345,10 @@ impl TradeHistory {
     }
 }
 
-fn covered_spans(
-    block: Option<&TradeMinute>,
-    live: Option<(UnixMs, UnixMs)>,
-) -> impl Iterator<Item = (UnixMs, UnixMs)> + '_ {
+fn covered_spans(block: Option<&TradeMinute>) -> impl Iterator<Item = (UnixMs, UnixMs)> + '_ {
     block
         .into_iter()
         .flat_map(|b| b.attempted.iter().chain(&b.live_observed).copied())
-        .chain(live.map(|(first, _)| (first, first.saturating_add(1))))
-        .chain(live.map(|(_, last)| (last, UnixMs::new(u64::MAX))))
 }
 
 fn merge_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) {
@@ -485,20 +389,6 @@ fn subtract_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) {
 }
 
 impl TickerStore {
-    pub fn set_heatmap_trades(&mut self, mut tickers: FxHashSet<TickerInfo>) {
-        for (ticker, entry) in &mut self.entries {
-            let live = &mut entry.trades.live;
-            let heatmap = tickers.remove(ticker);
-            if live.heatmap != heatmap {
-                live.heatmap = heatmap;
-                live.prune();
-            }
-        }
-        for ticker in tickers {
-            self.entries.entry(ticker).or_default().trades.live.heatmap = true;
-        }
-    }
-
     pub fn set_historical_trade_tickers(&mut self, tickers: FxHashSet<TickerInfo>) {
         for (ticker, entry) in &mut self.entries {
             if entry.trades.retain_history && !tickers.contains(ticker) {
@@ -523,20 +413,13 @@ impl TickerStore {
         let Some(entry) = self.entries.get(&ticker) else {
             return Default::default();
         };
-        let batches = &entry.trades.live.batches;
-        let cursor = LiveTradeCursor(batches.back().map_or(0, |batch| batch.seq));
-        let rows = batches
-            .iter()
-            .filter(|batch| batch.rows.last().is_some_and(|trade| trade.time >= cutoff))
-            .map(|batch| Arc::clone(&batch.rows))
-            .collect();
-        (cursor, rows)
+        entry.trades.live.snapshot(cutoff)
     }
 
     pub fn live_trades_evicted(&self, ticker: TickerInfo, cursor: LiveTradeCursor) -> bool {
         self.entries
             .get(&ticker)
-            .is_some_and(|entry| entry.trades.live.evicted_through > cursor.0)
+            .is_some_and(|entry| entry.trades.live.evicted(cursor.0))
     }
 
     /// Marks all returned batches as read. New or lagging readers start at the oldest retained batch.
@@ -549,9 +432,7 @@ impl TickerStore {
             .get(&ticker)
             .map(|entry| {
                 let prev = cursor.0;
-                if let Some(latest) = entry.trades.live.batches.back() {
-                    cursor.0 = cursor.0.max(latest.seq);
-                }
+                cursor.0 = cursor.0.max(entry.trades.live.tail());
                 entry.trades.live.batches_after(prev)
             })
             .into_iter()
@@ -656,7 +537,7 @@ impl TickerStore {
                 let block = entry.trades.history.minutes.get(&minute);
                 let mut next_uncovered_stop = end;
                 let mut covered_stop = None;
-                for (start, stop) in covered_spans(block, None) {
+                for (start, stop) in covered_spans(block) {
                     if stop <= cursor {
                         continue;
                     }
@@ -739,7 +620,7 @@ impl TickerStore {
             .find(|(_, block)| block.last_live_seq > dispatched.0)
         {
             let live = &entry.trades.live;
-            if live.evicted_through > dispatched.0 {
+            if live.evicted(dispatched.0) {
                 // The bounded buffer no longer proves which timestamps raced.
                 to = to.min(minute);
             }
@@ -771,15 +652,13 @@ impl TickerStore {
             return;
         }
 
+        let pinned = self.pinned.contains(&ticker);
         let (entry, seq) = self.entry_mut(ticker);
         let trades = &mut entry.trades;
         if trades.retain_history {
             trades.history.initialize(seq);
             trades.history.append_trades(seq, batch.iter().copied());
         }
-        trades.live.push(LiveBatch {
-            seq,
-            rows: batch.into(),
-        });
+        trades.live.push(seq, batch.into(), pinned);
     }
 }
