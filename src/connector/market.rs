@@ -18,7 +18,8 @@ const STORE_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub struct MarketPolicy {
-    pub pinned_tickers: Vec<TickerInfo>,
+    pub pinned_tickers: FxHashSet<TickerInfo>,
+    pub trade_streams: FxHashMap<TickerInfo, data::store::TradeRetention>,
     pub historical_trade_tickers: FxHashSet<TickerInfo>,
     pub active_fetch_keys: FxHashSet<FetchKey>,
     pub depths: FxHashMap<DepthSubscription, DepthRetention>,
@@ -177,6 +178,7 @@ impl MarketData {
     pub fn apply_policy(&mut self, policy: MarketPolicy) {
         self.fetcher.reconcile(&policy.active_fetch_keys);
 
+        self.store.set_trade_streams(policy.trade_streams);
         self.store.set_pinned(policy.pinned_tickers);
         self.store.set_depth_subscriptions(policy.depths);
         self.store.set_heatmap_trades(policy.heatmap_trades);

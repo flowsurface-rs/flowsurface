@@ -808,14 +808,28 @@ impl Dashboard {
 
     pub fn market_policy(&self, main_window: window::Id) -> crate::connector::market::MarketPolicy {
         let mut policy = crate::connector::market::MarketPolicy {
-            pinned_tickers: self.active_tickers(main_window),
-            historical_trade_tickers: self.historical_trade_tickers(main_window),
             active_fetch_keys: self.active_fetch_keys(main_window),
             depths: self.active_depths(main_window),
             ..Default::default()
         };
 
         for (_, _, pane) in self.iter_all_panes(main_window) {
+            for stream in pane.streams.ready_iter().into_iter().flatten() {
+                policy.pinned_tickers.insert(stream.ticker_info());
+                if let StreamKind::Trades { ticker_info } = *stream {
+                    let retention = policy.trade_streams.entry(ticker_info).or_default();
+                    if matches!(pane.content, pane::Content::Kline { .. }) {
+                        match pane.chart_basis() {
+                            Some(data::chart::Basis::Tick(_)) => {
+                                *retention = data::store::TradeRetention::Ticks
+                            }
+                            _ => {
+                                policy.historical_trade_tickers.insert(ticker_info);
+                            }
+                        }
+                    }
+                }
+            }
             if let pane::Content::ShaderHeatmap(pane::HeatmapContent::Active(chart)) = &pane.content
             {
                 policy.retain_heatmap(chart.ticker_info, chart.depth_subscription());
@@ -848,19 +862,6 @@ impl Dashboard {
         demands
     }
 
-    fn active_tickers(&self, main_window: window::Id) -> Vec<TickerInfo> {
-        let mut tickers = Vec::new();
-        for (_, _, pane_state) in self.iter_all_panes(main_window) {
-            for stream in pane_state.streams.ready_iter().into_iter().flatten() {
-                let ticker = stream.ticker_info();
-                if !tickers.contains(&ticker) {
-                    tickers.push(ticker);
-                }
-            }
-        }
-        tickers
-    }
-
     fn active_fetch_keys(&self, main_window: window::Id) -> rustc_hash::FxHashSet<FetchKey> {
         let mut keys = rustc_hash::FxHashSet::default();
         for (_, _, pane_state) in self.iter_all_panes(main_window) {
@@ -887,24 +888,6 @@ impl Dashboard {
             }
         }
         by_ticker
-    }
-
-    fn historical_trade_tickers(
-        &self,
-        main_window: window::Id,
-    ) -> rustc_hash::FxHashSet<TickerInfo> {
-        let mut tickers = rustc_hash::FxHashSet::default();
-        for (_, _, pane_state) in self.iter_all_panes(main_window) {
-            if !matches!(pane_state.content, pane::Content::Kline { .. }) {
-                continue;
-            }
-            for stream in pane_state.streams.ready_iter().into_iter().flatten() {
-                if let StreamKind::Trades { ticker_info } = *stream {
-                    tickers.insert(ticker_info);
-                }
-            }
-        }
-        tickers
     }
 
     fn active_depths(
