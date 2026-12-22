@@ -1,9 +1,18 @@
 use super::{DEFAULT_HORIZONTAL_OFFSET_UNITS, DEFAULT_HORIZONTAL_SPACING_PX};
-use data::chart::kline::viewport::{PrimaryViewportState, YUnitRange};
+use data::chart::Basis;
+use data::chart::kline::viewport::{PrimaryViewportState, XAxis, YUnitRange};
 use data::chart::kline::{
-    HorizontalWorld,
+    HorizontalWorld, KlineData,
     composition::{ChartComposition, PanelId, PanelScaleMode},
 };
+
+pub(super) enum PausedHead {
+    Time(XAxis),
+    Tick {
+        sequence: uuid::Uuid,
+        point_count: usize,
+    },
+}
 
 pub(super) struct ViewportState {
     pub(super) horizontal_world: HorizontalWorld,
@@ -54,6 +63,75 @@ impl ViewportState {
     pub(super) fn reset_autoscale(&mut self) {
         self.primary.reset();
         self.indicator_y_ranges = PanelViewportStore::default();
+    }
+
+    pub(super) fn capture_paused_head(
+        &self,
+        basis: Basis,
+        data: &KlineData,
+        output_offset: i64,
+    ) -> Option<PausedHead> {
+        let series = data.series();
+        let axis = XAxis::for_series(basis, series)?;
+        let data_bounds = axis.data_bounds(series)?;
+        let plot_width = self.plot_width.unwrap_or(1.0);
+        if !axis.is_latest_right_of_viewport(
+            data_bounds,
+            output_offset,
+            self.horizontal_world,
+            plot_width,
+        ) {
+            return None;
+        }
+
+        match basis {
+            Basis::Time(_) => Some(PausedHead::Time(axis)),
+            Basis::Tick(_) => {
+                let base = data.base_series()?;
+                Some(PausedHead::Tick {
+                    sequence: base.tick_drawing_sequence()?,
+                    point_count: base.point_count(),
+                })
+            }
+        }
+    }
+
+    pub(super) fn compensate_paused_head(
+        &mut self,
+        head: PausedHead,
+        basis: Basis,
+        data: &KlineData,
+    ) -> bool {
+        let delta = match head {
+            PausedHead::Time(before) => {
+                let Some(XAxis::Time { anchor: after, .. }) =
+                    XAxis::for_series(basis, data.series())
+                else {
+                    return false;
+                };
+                before.unit_from_time(after)
+            }
+            PausedHead::Tick {
+                sequence,
+                point_count: before_count,
+            } => {
+                let Some(base) = data.base_series() else {
+                    return false;
+                };
+                if base.tick_drawing_sequence() != Some(sequence) {
+                    return false;
+                }
+                i64::try_from(base.point_count().saturating_sub(before_count)).unwrap_or(0)
+            }
+        };
+        if delta <= 0 {
+            return false;
+        }
+
+        self.horizontal_world = self
+            .horizontal_world
+            .with_offset(self.horizontal_world.offset() - delta as f32);
+        true
     }
 }
 

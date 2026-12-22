@@ -252,6 +252,22 @@ impl XAxis {
         )
     }
 
+    pub fn is_latest_right_of_viewport(
+        self,
+        data_bounds: (i64, i64),
+        output_offset: i64,
+        world: HorizontalWorld,
+        plot_width: f32,
+    ) -> bool {
+        let plot_width = plot_width.max(1.0);
+        let (_, _, right_unit) = self.visible_window(data_bounds, output_offset, world, plot_width);
+
+        world
+            .axis_at_right_unit(right_unit)
+            .world_to_screen(0.0, plot_width)
+            > plot_width
+    }
+
     pub fn output_domain_expansion(self, offset: i64) -> (i64, i64) {
         match self {
             Self::Time { .. } => (0, offset),

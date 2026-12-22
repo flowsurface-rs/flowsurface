@@ -798,7 +798,21 @@ impl KlineChart {
 
     fn refresh(&mut self, ticker_store: &data::TickerStore, mode: Refresh) {
         let requirements = self.data_requirements();
+        let paused_head = (mode == Refresh::Market)
+            .then(|| {
+                self.viewport.capture_paused_head(
+                    self.basis,
+                    &self.data,
+                    self.indicators.instances.max_positive_output_offset(),
+                )
+            })
+            .flatten();
+
         let changes = self.data.refresh(ticker_store, self.basis, requirements);
+        let viewport_compensated = paused_head.is_some_and(|head| {
+            self.viewport
+                .compensate_paused_head(head, self.basis, &self.data)
+        });
         if mode != Refresh::Market {
             self.reconcile_indicator_layout(mode == Refresh::Restore, ticker_store);
             self.prune_stale_indicator_y_ranges();
@@ -816,7 +830,8 @@ impl KlineChart {
         if mode == Refresh::Market && !studies_changed && changes == Default::default() {
             return;
         }
-        let invalidate_now = mode != Refresh::Market || changes.historical();
+        let invalidate_now =
+            mode != Refresh::Market || changes.historical() || viewport_compensated;
         self.indicators
             .refresh_inputs(&mut self.data, self.basis, requirements.trades, changes);
         if invalidate_now {
