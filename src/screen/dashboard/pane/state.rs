@@ -1156,13 +1156,6 @@ impl State {
     }
 
     fn set_inspector(&mut self, page: Option<InspectorPage>) {
-        if page == Some(InspectorPage::PaneSettings)
-            && let Content::Kline {
-                chart: Some(chart), ..
-            } = &mut self.content
-        {
-            chart.open_history_settings();
-        }
         self.inspector = page.filter(|page| self.supports_inspector(*page));
     }
 

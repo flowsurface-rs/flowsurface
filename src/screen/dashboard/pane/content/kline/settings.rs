@@ -2151,7 +2151,7 @@ impl InspectorState {
                     return InspectorEffect::None;
                 };
                 let now = UnixMs::now();
-                let current = self.data.field_value(field);
+                let current = self.data.field_value(field, timeframe, now);
                 let bounds = self.data.field_bounds(field, now);
                 let update = self
                     .data
@@ -2219,13 +2219,19 @@ pub(super) struct DataSettingsState {
 }
 
 impl DataSettingsState {
-    pub(super) fn sync_visible_trade_range(&mut self, range: Option<(UnixMs, UnixMs)>) {
-        if let Some((from, to)) = range {
-            self.trade_from = Some(from);
-            self.trade_to = Some(to);
-        }
-        self.pickers.clear_draft(PickerField::TradeFrom);
-        self.pickers.clear_draft(PickerField::TradeTo);
+    const DEFAULT_TRADE_RANGE_M1_BARS: f64 = 120.0;
+    const MS_PER_MINUTE: f64 = 60_000.0;
+
+    fn default_trade_range(timeframe: exchange::Timeframe, now: UnixMs) -> (UnixMs, UnixMs) {
+        let step_ms = timeframe.to_milliseconds();
+        let minutes = (step_ms as f64 / Self::MS_PER_MINUTE).max(1.0);
+        let bars = (Self::DEFAULT_TRADE_RANGE_M1_BARS / minutes.sqrt())
+            .round()
+            .max(1.0) as u64;
+        let from = now
+            .saturating_sub(step_ms.saturating_mul(bars))
+            .floor_to(timeframe);
+        (from, now)
     }
 
     pub(super) fn open_jump(&mut self, center: Option<UnixMs>) {
@@ -2257,11 +2263,17 @@ impl DataSettingsState {
         self.jump_expanded
     }
 
-    fn field_value(&self, field: PickerField) -> Option<UnixMs> {
+    fn field_value(
+        &self,
+        field: PickerField,
+        timeframe: exchange::Timeframe,
+        now: UnixMs,
+    ) -> Option<UnixMs> {
+        let (default_from, default_to) = Self::default_trade_range(timeframe, now);
         match field {
             PickerField::Jump => self.jump_target,
-            PickerField::TradeFrom => self.trade_from,
-            PickerField::TradeTo => self.trade_to,
+            PickerField::TradeFrom => Some(self.trade_from.unwrap_or(default_from)),
+            PickerField::TradeTo => Some(self.trade_to.unwrap_or(default_to)),
         }
     }
 
@@ -2420,9 +2432,13 @@ impl DataSettingsState {
         }
 
         let now = UnixMs::now();
+        let (default_from, default_to) = Self::default_trade_range(timeframe, now);
+        let trade_from = self.trade_from.unwrap_or(default_from);
+        let trade_to = self.trade_to.unwrap_or(default_to);
+
         let from_picker = self.pickers.view(
             PickerField::TradeFrom,
-            self.trade_from,
+            Some(trade_from),
             timeframe,
             zone,
             self.field_bounds(PickerField::TradeFrom, now),
@@ -2430,7 +2446,7 @@ impl DataSettingsState {
         );
         let to_picker = self.pickers.view(
             PickerField::TradeTo,
-            self.trade_to,
+            Some(trade_to),
             timeframe,
             zone,
             self.field_bounds(PickerField::TradeTo, now),
@@ -2456,13 +2472,12 @@ impl DataSettingsState {
 
         let range_result = if has_draft {
             Err(None)
+        } else if trade_from >= trade_to {
+            Err(Some("End must be after start."))
+        } else if trade_to > now {
+            Err(Some("End must be in the past."))
         } else {
-            match (self.trade_from, self.trade_to) {
-                (Some(from), Some(to)) if from >= to => Err(Some("End must be after start.")),
-                (Some(_), Some(to)) if to > now => Err(Some("End must be in the past.")),
-                (Some(from), Some(to)) => Ok(ChartMessage::LoadTradeDates(from, to)),
-                _ => Err(None),
-            }
+            Ok(ChartMessage::LoadTradeDates(trade_from, trade_to))
         };
 
         let mut fields = column![

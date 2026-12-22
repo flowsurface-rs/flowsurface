@@ -901,12 +901,6 @@ impl KlineChart {
         }
     }
 
-    pub fn open_history_settings(&mut self) {
-        self.inspector
-            .data
-            .sync_visible_trade_range(self.visible_trade_range());
-    }
-
     pub fn pane_settings_view(
         &self,
         timezone: data::UserTimezone,
@@ -1425,19 +1419,6 @@ impl KlineChart {
             lines.push("Fetching Open Interest...".to_string());
         }
         lines
-    }
-
-    fn visible_trade_range(&self) -> Option<(UnixMs, UnixMs)> {
-        let Basis::Time(timeframe) = self.basis else {
-            return None;
-        };
-        let (start, end) = self.visible_time_window(timeframe)?;
-        let from = start.floor_to(timeframe);
-        let to = end
-            .floor_to(timeframe)
-            .offset_by_timeframe(timeframe, 1)
-            .min(UnixMs::now());
-        (from < to).then_some((from, to))
     }
 
     pub(in crate::screen::dashboard) fn collect_trade_history(
