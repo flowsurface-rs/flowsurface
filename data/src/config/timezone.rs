@@ -111,7 +111,7 @@ impl UserTimezone {
     }
 
     /// The calendar date of `datetime` in the user's timezone.
-    fn local_date(&self, datetime: DateTime<chrono::Utc>) -> chrono::NaiveDate {
+    pub fn local_date(&self, datetime: DateTime<chrono::Utc>) -> chrono::NaiveDate {
         match self {
             UserTimezone::Utc => datetime.date_naive(),
             UserTimezone::Local => datetime.with_timezone(&chrono::Local).date_naive(),
@@ -121,7 +121,7 @@ impl UserTimezone {
     /// The UTC timestamp of local midnight (00:00 in the user's timezone) on
     /// `date`. Uses the earliest candidate for ambiguous local times (DST
     /// fall-back); midnight is never in a spring-forward gap in practice.
-    pub(crate) fn local_midnight_utc_ms(&self, date: chrono::NaiveDate) -> Option<u64> {
+    pub fn local_midnight_utc_ms(&self, date: chrono::NaiveDate) -> Option<u64> {
         let midnight = date.and_hms_opt(0, 0, 0)?;
         let utc = match self {
             UserTimezone::Utc => midnight.and_utc(),

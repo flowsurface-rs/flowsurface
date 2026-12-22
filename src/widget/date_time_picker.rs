@@ -28,6 +28,59 @@ pub struct PickerBounds {
     pub allow_now: bool,
 }
 
+impl PickerBounds {
+    fn contains(&self, ts: UnixMs) -> bool {
+        ts <= self.max && self.min.is_none_or(|min| ts >= min)
+    }
+
+    fn date_range(&self, zone: UserTimezone) -> (NaiveDate, NaiveDate) {
+        let epoch_date = NaiveDate::from_ymd_opt(1970, 1, 1).expect("unix epoch");
+        let min_date = self
+            .min
+            .and_then(|ts| date_in_zone(ts, zone))
+            .map_or(epoch_date, |d| d.max(epoch_date));
+        let max_date =
+            date_in_zone(self.max, zone).unwrap_or_else(|| zone.local_date(chrono::Utc::now()));
+        (min_date, max_date.max(min_date))
+    }
+
+    fn anchor_date(&self, current: Option<UnixMs>, zone: UserTimezone) -> NaiveDate {
+        date_in_zone(current.unwrap_or(self.max), zone)
+            .unwrap_or_else(|| zone.local_date(chrono::Utc::now()))
+    }
+
+    fn has_candle_in_dates(
+        &self,
+        first_date: NaiveDate,
+        last_date: NaiveDate,
+        timeframe: Timeframe,
+        zone: UserTimezone,
+    ) -> bool {
+        let Some(end_date) = last_date.succ_opt() else {
+            return false;
+        };
+        let (Some(start_ms), Some(end_ms)) = (
+            zone.local_midnight_utc_ms(first_date),
+            zone.local_midnight_utc_ms(end_date),
+        ) else {
+            return false;
+        };
+        if start_ms >= end_ms {
+            return false;
+        }
+
+        let step = effective_timeframe(timeframe).to_milliseconds().max(1);
+        let first_boundary = start_ms.div_ceil(step).saturating_mul(step);
+        if first_boundary >= end_ms {
+            return false;
+        }
+        let last_boundary = ((end_ms - 1) / step).saturating_mul(step);
+
+        first_boundary <= self.max.as_u64()
+            && self.min.is_none_or(|min| last_boundary >= min.as_u64())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerStage {
     CalendarDays { year: i32, month: u32 },
@@ -37,10 +90,72 @@ enum PickerStage {
     Editing,
 }
 
+impl PickerStage {
+    fn is_calendar(self) -> bool {
+        matches!(
+            self,
+            Self::CalendarDays { .. } | Self::CalendarMonths { .. } | Self::CalendarYears { .. }
+        )
+    }
+
+    fn zoom_out(self) -> Self {
+        match self {
+            Self::CalendarDays { year, .. } => Self::CalendarMonths { year },
+            Self::CalendarMonths { year } => {
+                let start_year = year - year.rem_euclid(12);
+                Self::CalendarYears { start_year }
+            }
+            other => other,
+        }
+    }
+
+    fn step_page(self, delta: i32, zone: UserTimezone, bounds: PickerBounds) -> Option<Self> {
+        let (min_date, max_date) = bounds.date_range(zone);
+        match self {
+            Self::CalendarDays { year, month } => {
+                let index = month as i32 - 1 + delta;
+                let next_year = year + index.div_euclid(12);
+                let next_month = index.rem_euclid(12) as u32 + 1;
+                let first = NaiveDate::from_ymd_opt(next_year, next_month, 1)?;
+                let last = NaiveDate::from_ymd_opt(
+                    next_year,
+                    next_month,
+                    days_in_month(next_year, next_month),
+                )?;
+                (last >= min_date && first <= max_date).then_some(Self::CalendarDays {
+                    year: next_year,
+                    month: next_month,
+                })
+            }
+            Self::CalendarMonths { year } => {
+                let next_year = year.checked_add(delta)?;
+                (next_year >= min_date.year() && next_year <= max_date.year())
+                    .then_some(Self::CalendarMonths { year: next_year })
+            }
+            Self::CalendarYears { start_year } => {
+                let next_start = start_year.checked_add(delta * 12)?;
+                let next_end = next_start.checked_add(11)?;
+                (next_end >= min_date.year() && next_start <= max_date.year()).then_some(
+                    Self::CalendarYears {
+                        start_year: next_start,
+                    },
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DraftFeedback {
+    SnapHint(String),
+    Error(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TimeDraft {
     text: String,
-    error: Option<String>,
+    feedback: Option<DraftFeedback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +202,7 @@ impl<F: Copy + PartialEq> Default for PickerState<F> {
 
 impl<F: Copy + PartialEq> PickerState<F> {
     pub fn has_active_interaction(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || !self.drafts.is_empty()
     }
 
     pub fn close_panel(&mut self) {
@@ -95,13 +210,10 @@ impl<F: Copy + PartialEq> PickerState<F> {
     }
 
     pub fn dismiss(&mut self) -> bool {
-        let Some((field, stage)) = self.active.take() else {
-            return false;
-        };
-        if stage == PickerStage::Editing {
-            self.clear_draft(field);
-        }
-        true
+        let had_active = self.active.take().is_some();
+        let had_drafts = !self.drafts.is_empty();
+        self.drafts.clear();
+        had_active || had_drafts
     }
 
     pub fn clear_draft(&mut self, field: F) {
@@ -113,10 +225,6 @@ impl<F: Copy + PartialEq> PickerState<F> {
 
     pub fn clear_all_drafts(&mut self) {
         self.drafts.clear();
-    }
-
-    pub fn draft_error(&self, field: F) -> Option<&str> {
-        self.draft(field)?.error.as_deref()
     }
 
     pub fn has_uncommitted_draft(&self, field: F) -> bool {
@@ -152,20 +260,18 @@ impl<F: Copy + PartialEq> PickerState<F> {
         zone: UserTimezone,
         bounds: PickerBounds,
     ) -> PickerUpdate {
+        let timeframe = effective_timeframe(timeframe);
         let mut update = PickerUpdate::default();
         match msg {
             Message::ToggleDate => {
-                if matches!(
-                    self.active_stage(field),
-                    Some(
-                        PickerStage::CalendarDays { .. }
-                            | PickerStage::CalendarMonths { .. }
-                            | PickerStage::CalendarYears { .. }
-                    )
-                ) {
+                self.clear_all_drafts();
+                if self
+                    .active_stage(field)
+                    .is_some_and(PickerStage::is_calendar)
+                {
                     self.active = None;
                 } else {
-                    let date = selected_or_today(current, bounds.max, zone);
+                    let date = bounds.anchor_date(current, zone);
                     self.active = Some((
                         field,
                         PickerStage::CalendarDays {
@@ -179,11 +285,12 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 if is_daily(timeframe) {
                     return update;
                 }
+                self.clear_all_drafts();
                 if self.active_stage(field) == Some(PickerStage::Time) {
                     self.active = None;
                 } else {
                     self.active = Some((field, PickerStage::Time));
-                    let date = selected_or_today(current, bounds.max, zone);
+                    let date = bounds.anchor_date(current, zone);
                     let choices = TimeChoices::new(date, timeframe, zone, current);
                     if uses_hour_minute_columns(timeframe) {
                         update
@@ -200,33 +307,16 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 let delta = if msg == Message::PrevPage { -1 } else { 1 };
                 if let Some((f, stage)) = &mut self.active
                     && *f == field
+                    && let Some(next) = stage.step_page(delta, zone, bounds)
                 {
-                    match stage {
-                        PickerStage::CalendarDays { year, month } => {
-                            let index = *month as i32 - 1 + delta;
-                            *year += index.div_euclid(12);
-                            *month = index.rem_euclid(12) as u32 + 1;
-                        }
-                        PickerStage::CalendarMonths { year } => *year += delta,
-                        PickerStage::CalendarYears { start_year } => *start_year += delta * 12,
-                        _ => {}
-                    }
+                    *stage = next;
                 }
             }
             Message::ZoomOut => {
                 if let Some((f, stage)) = &mut self.active
                     && *f == field
                 {
-                    *stage = match *stage {
-                        PickerStage::CalendarDays { year, .. } => {
-                            PickerStage::CalendarMonths { year }
-                        }
-                        PickerStage::CalendarMonths { year } => {
-                            let start_year = year - year.rem_euclid(12);
-                            PickerStage::CalendarYears { start_year }
-                        }
-                        other => other,
-                    };
+                    *stage = stage.zoom_out();
                 }
             }
             Message::SelectYear(year) => {
@@ -247,7 +337,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 }
             }
             Message::SelectHour(hour) => {
-                let date = selected_or_today(current, bounds.max, zone);
+                let date = bounds.anchor_date(current, zone);
                 let choices = TimeChoices::new(date, timeframe, zone, current);
                 if let Some(ts) = choices.closest_in_hour(hour, bounds) {
                     self.clear_draft(field);
@@ -259,7 +349,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 }
             }
             Message::SelectTimestamp(ts) => {
-                if is_within_bounds(ts, bounds) {
+                if bounds.contains(ts) {
                     self.clear_draft(field);
                     self.active = None;
                     update.committed = Some(ts);
@@ -280,31 +370,36 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 } else {
                     return update;
                 };
-                let date = selected_or_today(current, bounds.max, zone);
+                let date = bounds.anchor_date(current, zone);
                 let raw = text.trim();
-                let error = match parse_local_time(raw, date, zone, bounds) {
-                    Ok(ts) => {
-                        let snapped = ts.floor_to(timeframe);
-                        if !is_within_bounds(snapped, bounds) {
-                            Some("Time is outside valid bounds.".to_owned())
-                        } else if submit || snapped == ts {
-                            self.clear_draft(field);
-                            if submit && self.active_stage(field).is_some() {
-                                self.close_panel();
+                let feedback = if !submit && is_incomplete_time(raw) {
+                    None
+                } else {
+                    match parse_local_time(raw, date, zone, bounds) {
+                        Ok(ts) => {
+                            let snapped = ts.floor_to(timeframe);
+                            if !bounds.contains(snapped) {
+                                Some(DraftFeedback::Error(
+                                    "Time is outside valid bounds.".to_owned(),
+                                ))
+                            } else if submit || (snapped == ts && raw == text) {
+                                self.clear_draft(field);
+                                if submit && self.active_stage(field).is_some() {
+                                    self.close_panel();
+                                }
+                                update.committed = Some(snapped);
+                                return update;
+                            } else {
+                                Some(DraftFeedback::SnapHint(format!(
+                                    "Press Enter to snap to {}",
+                                    format_hhmm(snapped, zone)
+                                )))
                             }
-                            update.committed = Some(snapped);
-                            return update;
-                        } else {
-                            Some(format!(
-                                "Press Enter to snap to {}",
-                                format_hhmm(snapped, zone)
-                            ))
                         }
+                        Err(err) => Some(DraftFeedback::Error(err.to_owned())),
                     }
-                    Err(_) if !submit && is_incomplete_time(raw) => None,
-                    Err(err) => Some(err.to_owned()),
                 };
-                self.set_draft(field, TimeDraft { text, error });
+                self.set_draft(field, TimeDraft { text, feedback });
             }
         }
         update
@@ -319,15 +414,9 @@ impl<F: Copy + PartialEq> PickerState<F> {
         bounds: PickerBounds,
         on_message: impl Fn(Message) -> M + Copy + 'a,
     ) -> Element<'a, M> {
+        let timeframe = effective_timeframe(timeframe);
         let active_stage = self.active_stage(field);
-        let date_open = matches!(
-            active_stage,
-            Some(
-                PickerStage::CalendarDays { .. }
-                    | PickerStage::CalendarMonths { .. }
-                    | PickerStage::CalendarYears { .. }
-            )
-        );
+        let date_open = active_stage.is_some_and(PickerStage::is_calendar);
         let time_open = active_stage == Some(PickerStage::Time);
 
         let has_date = current.is_some();
@@ -381,7 +470,9 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 .map(|d| d.text.clone())
                 .or_else(|| current.map(|ts| format_hhmm(ts, zone)))
                 .unwrap_or_default();
-            let is_valid = draft.is_none_or(|d| d.error.is_none());
+            let feedback = draft.and_then(|d| d.feedback.as_ref());
+            let has_error = matches!(feedback, Some(DraftFeedback::Error(_)));
+            let has_snap_hint = matches!(feedback, Some(DraftFeedback::SnapHint(_)));
 
             let time_input = text_input("HH:MM", &time_value)
                 .font(style::AZERET_MONO)
@@ -425,9 +516,9 @@ impl<F: Copy + PartialEq> PickerState<F> {
             .padding([0, 2])
             .style(move |theme: &Theme| {
                 let palette = theme.extended_palette();
-                let (background, border_color) = if !is_valid {
+                let (background, border_color) = if has_error {
                     (palette.background.base.color, palette.danger.base.color)
-                } else if time_open {
+                } else if time_open || has_snap_hint {
                     (palette.background.base.color, palette.primary.base.color)
                 } else {
                     (
@@ -451,24 +542,37 @@ impl<F: Copy + PartialEq> PickerState<F> {
 
         let mut col = column![compact].spacing(4);
 
-        if let Some(error) = self.draft_error(field) {
-            col = col.push(text(error.to_string()).size(style::text_size::SMALL).style(
-                |theme: &Theme| text::Style {
-                    color: Some(theme.extended_palette().warning.base.color),
-                },
-            ));
+        if let Some(feedback) = self.draft(field).and_then(|d| d.feedback.as_ref()) {
+            let (msg, is_error) = match feedback {
+                DraftFeedback::SnapHint(msg) => (msg.clone(), false),
+                DraftFeedback::Error(msg) => (msg.clone(), true),
+            };
+            col = col.push(
+                text(msg)
+                    .size(style::text_size::SMALL)
+                    .style(move |theme: &Theme| {
+                        let palette = theme.extended_palette();
+                        text::Style {
+                            color: Some(if is_error {
+                                palette.danger.base.color
+                            } else {
+                                palette.background.strong.text
+                            }),
+                        }
+                    }),
+            );
         }
 
         if let Some(stage) = active_stage {
             let body = match stage {
                 PickerStage::CalendarDays { year, month } => {
-                    calendar_days_view(year, month, current, zone, bounds, on_message)
+                    calendar_days_view(year, month, current, timeframe, zone, bounds, on_message)
                 }
                 PickerStage::CalendarMonths { year } => {
-                    calendar_months_view(year, current, zone, bounds, on_message)
+                    calendar_months_view(year, current, timeframe, zone, bounds, on_message)
                 }
                 PickerStage::CalendarYears { start_year } => {
-                    calendar_years_view(start_year, current, zone, bounds, on_message)
+                    calendar_years_view(start_year, current, timeframe, zone, bounds, on_message)
                 }
                 PickerStage::Editing => return col.into(),
                 PickerStage::Time => {
@@ -509,7 +613,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
         bounds: PickerBounds,
         on_message: impl Fn(Message) -> M + Copy + 'a,
     ) -> Element<'a, M> {
-        let date = selected_or_today(current, bounds.max, zone);
+        let date = bounds.anchor_date(current, zone);
         let choices = TimeChoices::new(date, timeframe, zone, current);
         let split = uses_hour_minute_columns(timeframe);
         let items: Vec<_> = choices
@@ -527,7 +631,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 list_item_button(
                     label,
                     choices.selected == Some(b.ts),
-                    !is_within_bounds(b.ts, bounds),
+                    !bounds.contains(b.ts),
                     on_message(Message::SelectTimestamp(b.ts)),
                 )
             })
@@ -541,9 +645,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
             .hours
             .iter()
             .map(|&hour| {
-                let enabled = choices
-                    .times(Some(hour))
-                    .any(|b| is_within_bounds(b.ts, bounds));
+                let enabled = choices.times(Some(hour)).any(|b| bounds.contains(b.ts));
                 list_item_button(
                     format!("{hour:02}"),
                     choices.hour == Some(hour),
@@ -611,7 +713,7 @@ impl TimeChoices {
             .find(|b| Some(b.ts) == self.selected)
             .map_or(0, |b| b.minute);
         self.times(Some(hour))
-            .filter(|b| is_within_bounds(b.ts, bounds))
+            .filter(|b| bounds.contains(b.ts))
             .min_by_key(|b| (b.minute.abs_diff(minute), Some(b.ts) != self.selected))
             .map(|b| b.ts)
     }
@@ -740,20 +842,22 @@ fn calendar_days_view<'a, M: Clone + 'a>(
     year: i32,
     month: u32,
     current: Option<UnixMs>,
+    timeframe: Timeframe,
     zone: UserTimezone,
     bounds: PickerBounds,
     on_message: impl Fn(Message) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     let selected_date = current.and_then(|ts| date_in_zone(ts, zone));
-    let today = today_in_zone(zone);
-    let min_date = bounds.min.and_then(|ts| date_in_zone(ts, zone));
-    let max_date = date_in_zone(bounds.max, zone).unwrap_or(today);
+    let today = zone.local_date(chrono::Utc::now());
+    let stage = PickerStage::CalendarDays { year, month };
+    let can_prev = stage.step_page(-1, zone, bounds).is_some();
+    let can_next = stage.step_page(1, zone, bounds).is_some();
 
     let month_name = NaiveDate::from_ymd_opt(year, month, 1)
         .map(|d| d.format("%B %Y").to_string())
         .unwrap_or_default();
 
-    let header = nav_header(month_name, on_message);
+    let header = nav_header(month_name, can_prev, can_next, on_message);
 
     let weekday_row = WEEKDAYS.into_iter().fold(row![].spacing(1), |r, label| {
         r.push(
@@ -786,7 +890,7 @@ fn calendar_days_view<'a, M: Clone + 'a>(
         let date = NaiveDate::from_ymd_opt(year, month, day).expect("valid calendar date");
         let is_selected = selected_date == Some(date);
         let is_today = today == date;
-        let is_disabled = date > max_date || min_date.is_some_and(|min| date < min);
+        let is_disabled = !bounds.has_candle_in_dates(date, date, timeframe, zone);
 
         all_cells.push(
             button(
@@ -808,24 +912,11 @@ fn calendar_days_view<'a, M: Clone + 'a>(
             .into(),
         );
     }
-    while !all_cells.len().is_multiple_of(7) {
-        all_cells.push(space::horizontal().width(Length::Fill).into());
-    }
-
-    let mut day_rows = column![].spacing(2);
-    let mut iter = all_cells.into_iter();
-    loop {
-        let chunk: Vec<_> = iter.by_ref().take(7).collect();
-        if chunk.is_empty() {
-            break;
-        }
-        day_rows = day_rows.push(row_from_cells(chunk, 1));
-    }
 
     column![
         header,
         rule::horizontal(1.0).style(style::split_ruler),
-        column![weekday_row, day_rows].spacing(4),
+        column![weekday_row, grid_from_cells(all_cells, 7, 1, 2)].spacing(4),
     ]
     .spacing(6)
     .into()
@@ -834,23 +925,25 @@ fn calendar_days_view<'a, M: Clone + 'a>(
 fn calendar_months_view<'a, M: Clone + 'a>(
     year: i32,
     current: Option<UnixMs>,
+    timeframe: Timeframe,
     zone: UserTimezone,
     bounds: PickerBounds,
     on_message: impl Fn(Message) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     let selected = current.and_then(|ts| date_in_zone(ts, zone));
-    let today = today_in_zone(zone);
-    let min_date = bounds.min.and_then(|ts| date_in_zone(ts, zone));
-    let max_date = date_in_zone(bounds.max, zone).unwrap_or(today);
+    let today = zone.local_date(chrono::Utc::now());
+    let stage = PickerStage::CalendarMonths { year };
+    let can_prev = stage.step_page(-1, zone, bounds).is_some();
+    let can_next = stage.step_page(1, zone, bounds).is_some();
 
-    let header = nav_header(year.to_string(), on_message);
+    let header = nav_header(year.to_string(), can_prev, can_next, on_message);
 
     let cells: Vec<Element<'a, M>> = (1u32..=12)
         .map(|month| {
             let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid month start");
             let last = NaiveDate::from_ymd_opt(year, month, days_in_month(year, month))
                 .expect("valid month end");
-            let is_disabled = first > max_date || min_date.is_some_and(|min| last < min);
+            let is_disabled = !bounds.has_candle_in_dates(first, last, timeframe, zone);
             let is_selected = selected.is_some_and(|d| d.year() == year && d.month() == month);
             let is_today = today.year() == year && today.month() == month;
 
@@ -873,7 +966,7 @@ fn calendar_months_view<'a, M: Clone + 'a>(
     column![
         header,
         rule::horizontal(1.0).style(style::split_ruler),
-        grid_from_cells(cells, 3, 2),
+        grid_from_cells(cells, 3, 2, 2),
     ]
     .spacing(4)
     .into()
@@ -882,6 +975,7 @@ fn calendar_months_view<'a, M: Clone + 'a>(
 fn calendar_years_view<'a, M: Clone + 'a>(
     start_year: i32,
     current: Option<UnixMs>,
+    timeframe: Timeframe,
     zone: UserTimezone,
     bounds: PickerBounds,
     on_message: impl Fn(Message) -> M + Copy + 'a,
@@ -889,32 +983,32 @@ fn calendar_years_view<'a, M: Clone + 'a>(
     let selected_year = current
         .and_then(|ts| date_in_zone(ts, zone))
         .map(|d| d.year());
-    let today_year = today_in_zone(zone).year();
-    let min_year = bounds
-        .min
-        .and_then(|ts| date_in_zone(ts, zone))
-        .map(|d| d.year());
-    let max_year = date_in_zone(bounds.max, zone)
-        .map(|d| d.year())
-        .unwrap_or(today_year);
+    let today_year = zone.local_date(chrono::Utc::now()).year();
+    let stage = PickerStage::CalendarYears { start_year };
+    let can_prev = stage.step_page(-1, zone, bounds).is_some();
+    let can_next = stage.step_page(1, zone, bounds).is_some();
 
     let title = format!("{start_year}-{}", start_year + 11);
     let header = row![
-        nav_arrow("‹", on_message(Message::PrevPage)),
+        nav_arrow("‹", can_prev.then(|| on_message(Message::PrevPage))),
         container(
             text(title)
                 .size(style::text_size::BODY)
                 .align_x(Alignment::Center),
         )
         .center_x(Length::Fill),
-        nav_arrow("›", on_message(Message::NextPage)),
+        nav_arrow("›", can_next.then(|| on_message(Message::NextPage))),
     ]
     .align_y(Alignment::Center)
     .spacing(2);
 
     let cells: Vec<Element<'a, M>> = (start_year..start_year + 12)
         .map(|year| {
-            let is_disabled = year > max_year || min_year.is_some_and(|min| year < min);
+            let is_disabled = NaiveDate::from_ymd_opt(year, 1, 1)
+                .zip(NaiveDate::from_ymd_opt(year, 12, 31))
+                .is_none_or(|(first, last)| {
+                    !bounds.has_candle_in_dates(first, last, timeframe, zone)
+                });
             let is_selected = selected_year == Some(year);
             let is_today = today_year == year;
 
@@ -938,7 +1032,7 @@ fn calendar_years_view<'a, M: Clone + 'a>(
     column![
         header,
         rule::horizontal(1.0).style(style::split_ruler),
-        grid_from_cells(cells, 3, 2),
+        grid_from_cells(cells, 3, 2, 2),
     ]
     .spacing(4)
     .into()
@@ -946,10 +1040,12 @@ fn calendar_years_view<'a, M: Clone + 'a>(
 
 fn nav_header<'a, M: Clone + 'a>(
     title: String,
+    can_prev: bool,
+    can_next: bool,
     on_message: impl Fn(Message) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     row![
-        nav_arrow("‹", on_message(Message::PrevPage)),
+        nav_arrow("‹", can_prev.then(|| on_message(Message::PrevPage))),
         button(
             text(title)
                 .size(style::text_size::BODY)
@@ -960,25 +1056,33 @@ fn nav_header<'a, M: Clone + 'a>(
         .padding([2, 4])
         .style(|theme, status| style::button::transparent(theme, status, false))
         .on_press(on_message(Message::ZoomOut)),
-        nav_arrow("›", on_message(Message::NextPage)),
+        nav_arrow("›", can_next.then(|| on_message(Message::NextPage))),
     ]
     .align_y(Alignment::Center)
     .spacing(2)
     .into()
 }
 
-fn nav_arrow<'a, M: Clone + 'a>(label: &'static str, msg: M) -> Element<'a, M> {
+fn nav_arrow<'a, M: Clone + 'a>(label: &'static str, msg: Option<M>) -> Element<'a, M> {
+    let enabled = msg.is_some();
     button(
         text(label)
             .size(style::text_size::BODY)
             .align_x(Alignment::Center)
-            .style(|theme: &Theme| text::Style {
-                color: Some(theme.extended_palette().background.strong.text),
+            .style(move |theme: &Theme| {
+                let color = theme.extended_palette().background.strong.text;
+                text::Style {
+                    color: Some(if enabled {
+                        color
+                    } else {
+                        color.scale_alpha(0.35)
+                    }),
+                }
             }),
     )
     .padding([1, 6])
     .style(|theme, status| style::button::transparent(theme, status, false))
-    .on_press(msg)
+    .on_press_maybe(msg)
     .into()
 }
 
@@ -994,9 +1098,10 @@ fn row_from_cells<'a, M: 'a>(cells: Vec<Element<'a, M>>, spacing: u32) -> Elemen
 fn grid_from_cells<'a, M: 'a>(
     cells: Vec<Element<'a, M>>,
     cols: usize,
-    spacing: u32,
+    col_spacing: u32,
+    row_spacing: u32,
 ) -> Element<'a, M> {
-    let mut grid = column![].spacing(spacing).width(Length::Fill);
+    let mut grid = column![].spacing(row_spacing).width(Length::Fill);
     let mut iter = cells.into_iter();
     loop {
         let mut chunk: Vec<Element<'a, M>> = iter.by_ref().take(cols).collect();
@@ -1006,7 +1111,7 @@ fn grid_from_cells<'a, M: 'a>(
         while chunk.len() < cols {
             chunk.push(space::horizontal().width(Length::Fill).into());
         }
-        grid = grid.push(row_from_cells(chunk, spacing));
+        grid = grid.push(row_from_cells(chunk, col_spacing));
     }
     grid.into()
 }
@@ -1079,13 +1184,13 @@ fn day_candle_boundaries(
         return Vec::new();
     };
     let (Some(start_ms), Some(end_ms)) = (
-        local_midnight_ms(date, zone),
-        local_midnight_ms(next_date, zone),
+        zone.local_midnight_utc_ms(date),
+        zone.local_midnight_utc_ms(next_date),
     ) else {
         return Vec::new();
     };
 
-    let step = timeframe.to_milliseconds().max(1);
+    let step = effective_timeframe(timeframe).to_milliseconds().max(1);
     let mut t = UnixMs::new(start_ms.div_ceil(step).saturating_mul(step));
     let mut raw = Vec::new();
     let check_repeats = matches!(zone, UserTimezone::Local);
@@ -1175,7 +1280,7 @@ fn select_date_timestamp(
     if is_daily(timeframe) {
         return boundaries
             .into_iter()
-            .find(|b| is_within_bounds(b.ts, bounds))
+            .find(|b| bounds.contains(b.ts))
             .map(|b| b.ts);
     }
 
@@ -1188,7 +1293,7 @@ fn select_date_timestamp(
         let naive = date.and_hms_opt(h, m, 0)?;
         if let Ok(ts) = resolve_local_datetime(naive, zone) {
             let aligned = ts.floor_to(timeframe);
-            if date_in_zone(aligned, zone) == Some(date) && is_within_bounds(aligned, bounds) {
+            if date_in_zone(aligned, zone) == Some(date) && bounds.contains(aligned) {
                 return Some(aligned);
             }
         }
@@ -1197,7 +1302,7 @@ fn select_date_timestamp(
     let target_mins = desired_hm.map_or(0, |(h, m)| (h * 60 + m) as i64);
     boundaries
         .into_iter()
-        .filter(|b| is_within_bounds(b.ts, bounds))
+        .filter(|b| bounds.contains(b.ts))
         .min_by_key(|b| ((b.hour * 60 + b.minute) as i64 - target_mins).abs())
         .map(|b| b.ts)
 }
@@ -1250,24 +1355,20 @@ fn is_incomplete_time(input: &str) -> bool {
     }
     match input.split_once(':') {
         None => input.len() <= 2,
-        Some((h, m)) => h.len() <= 2 && m.len() < 2 && !m.contains(':'),
+        Some((h, m)) => {
+            h.len() <= 2 && m.len() <= 2 && !m.contains(':') && (h.len() < 2 || m.len() < 2)
+        }
     }
 }
 
-fn local_midnight_ms(date: NaiveDate, zone: UserTimezone) -> Option<u64> {
-    let midnight = date.and_hms_opt(0, 0, 0)?;
-    let utc = match zone {
-        UserTimezone::Utc => midnight.and_utc(),
-        UserTimezone::Local => chrono::Local
-            .from_local_datetime(&midnight)
-            .earliest()?
-            .with_timezone(&chrono::Utc),
-    };
-    utc.timestamp_millis().try_into().ok()
-}
+const MIN_PICKER_STEP_MS: u64 = 60_000;
 
-fn is_within_bounds(ts: UnixMs, bounds: PickerBounds) -> bool {
-    ts <= bounds.max && bounds.min.is_none_or(|min| ts >= min)
+fn effective_timeframe(timeframe: Timeframe) -> Timeframe {
+    if timeframe.to_milliseconds() < MIN_PICKER_STEP_MS {
+        Timeframe::M1
+    } else {
+        timeframe
+    }
 }
 
 fn is_daily(timeframe: Timeframe) -> bool {
@@ -1281,17 +1382,8 @@ fn uses_hour_minute_columns(timeframe: Timeframe) -> bool {
     )
 }
 
-fn selected_or_today(current: Option<UnixMs>, max: UnixMs, zone: UserTimezone) -> NaiveDate {
-    date_in_zone(current.unwrap_or(max), zone).unwrap_or_else(|| today_in_zone(zone))
-}
-
 fn date_in_zone(ts: UnixMs, zone: UserTimezone) -> Option<NaiveDate> {
-    let dt = ts.as_datetime_utc()?;
-    Some(zone.to_user_datetime(dt).date_naive())
-}
-
-fn today_in_zone(zone: UserTimezone) -> NaiveDate {
-    zone.to_user_datetime(chrono::Utc::now()).date_naive()
+    Some(zone.local_date(ts.as_datetime_utc()?))
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
