@@ -233,11 +233,17 @@ impl LiveTradeBuffer {
         })
     }
 
-    fn slices(
+    pub(super) fn replay_batches(&self) -> impl Iterator<Item = (u64, &[Trade])> {
+        self.cursor()
+            .into_iter()
+            .flat_map(|cursor| self.replay_range(None, cursor))
+    }
+
+    fn replay_range(
         &self,
         after: Option<TickSessionCursor>,
         through: TickSessionCursor,
-    ) -> impl Iterator<Item = &[Trade]> {
+    ) -> impl Iterator<Item = (u64, &[Trade])> {
         let start = through.start;
         let seq = after
             .filter(|a| a.same_session(through))
@@ -247,11 +253,12 @@ impl LiveTradeBuffer {
             .range(first..)
             .take_while(move |b| b.seq <= through.sequence)
             .map(move |b| {
-                if b.seq == start.sequence {
+                let rows = if b.seq == start.sequence {
                     &b.rows[start.offset..]
                 } else {
                     &b.rows[..]
-                }
+                };
+                (b.seq, rows)
             })
     }
 }
@@ -308,7 +315,8 @@ impl TickerStore {
             .map(|e| &e.trades.live)
             .filter(|live| live.cursor().is_some_and(|c| c.same_session(through)))
             .into_iter()
-            .flat_map(move |live| live.slices(after, through))
+            .flat_map(move |live| live.replay_range(after, through))
+            .map(|(_, rows)| rows)
     }
 }
 
