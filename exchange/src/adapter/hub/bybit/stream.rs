@@ -143,10 +143,10 @@ fn feed_de(
     market_type: MarketKind,
 ) -> Result<StreamData, AdapterError> {
     let mut stream_type: Option<StreamWrapper> = None;
-    let mut depth_wrap: Option<SonicDepth> = None;
-
     let mut data_type = String::new();
     let mut topic_ticker: Option<Ticker> = ticker;
+    let mut data_raw = None;
+    let mut cts: Option<u64> = None;
 
     let iter: sonic_rs::ObjectJsonIter = unsafe { to_object_iter_unchecked(slice) };
 
@@ -155,13 +155,7 @@ fn feed_de(
 
         if k == "topic" {
             if let Some(val) = v.as_str() {
-                let mut is_ticker = None;
-
-                if let Some(t) = ticker {
-                    is_ticker = Some(t);
-                }
-
-                match StreamName::from_topic(val, is_ticker, market_type) {
+                match StreamName::from_topic(val, ticker, market_type) {
                     StreamName::Depth(t) => {
                         stream_type = Some(StreamWrapper::Depth);
                         topic_ticker = Some(t);
@@ -188,60 +182,52 @@ fn feed_de(
                 ));
             }
         } else if k == "data" {
-            match stream_type {
-                Some(StreamWrapper::Trade) => {
-                    let trade_wrap: Vec<SonicTrade> = sonic_rs::from_str(&v.as_raw_faststr())
-                        .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-
-                    if let Some(t) = topic_ticker {
-                        return Ok(StreamData::Trade(t, trade_wrap));
-                    } else {
-                        return Err(AdapterError::ParseError(
-                            "Missing ticker for trade data".to_string(),
-                        ));
-                    }
-                }
-                Some(StreamWrapper::Depth) => {
-                    if depth_wrap.is_none() {
-                        depth_wrap = Some(SonicDepth {
-                            update_id: 0,
-                            bids: Vec::new(),
-                            asks: Vec::new(),
-                        });
-                    }
-                    depth_wrap = Some(
-                        sonic_rs::from_str(&v.as_raw_faststr())
-                            .map_err(|e| AdapterError::ParseError(e.to_string()))?,
-                    );
-                }
-                Some(StreamWrapper::Kline) => {
-                    let kline_wrap: Vec<SonicKline> = sonic_rs::from_str(&v.as_raw_faststr())
-                        .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-
-                    if let Some(t) = topic_ticker {
-                        return Ok(StreamData::Kline(t, kline_wrap));
-                    } else {
-                        return Err(AdapterError::ParseError(
-                            "Missing ticker for kline data".to_string(),
-                        ));
-                    }
-                }
-                _ => {
-                    log::error!("Unknown stream type");
-                }
-            }
-        } else if k == "cts"
-            && let Some(dw) = depth_wrap
-        {
-            let time: u64 = v
-                .as_u64()
-                .ok_or_else(|| AdapterError::ParseError("Failed to parse u64".to_string()))?;
-
-            return Ok(StreamData::Depth(dw, data_type.to_string(), time));
+            data_raw = Some(v.as_raw_faststr());
+        } else if k == "cts" {
+            cts = v.as_u64();
         }
     }
 
-    Err(AdapterError::ParseError("Unknown data".to_string()))
+    let Some(data_raw) = data_raw else {
+        return Err(AdapterError::ParseError("Unknown data".to_string()));
+    };
+
+    match stream_type {
+        Some(StreamWrapper::Trade) => {
+            let trade_wrap: Vec<SonicTrade> = sonic_rs::from_str(&data_raw)
+                .map_err(|e| AdapterError::ParseError(e.to_string()))?;
+
+            if let Some(t) = topic_ticker {
+                Ok(StreamData::Trade(t, trade_wrap))
+            } else {
+                Err(AdapterError::ParseError(
+                    "Missing ticker for trade data".to_string(),
+                ))
+            }
+        }
+        Some(StreamWrapper::Depth) => {
+            let depth_wrap: SonicDepth = sonic_rs::from_str(&data_raw)
+                .map_err(|e| AdapterError::ParseError(e.to_string()))?;
+            let time = cts.ok_or_else(|| {
+                AdapterError::ParseError("Missing or invalid `cts` for depth data".to_string())
+            })?;
+
+            Ok(StreamData::Depth(depth_wrap, data_type, time))
+        }
+        Some(StreamWrapper::Kline) => {
+            let kline_wrap: Vec<SonicKline> = sonic_rs::from_str(&data_raw)
+                .map_err(|e| AdapterError::ParseError(e.to_string()))?;
+
+            if let Some(t) = topic_ticker {
+                Ok(StreamData::Kline(t, kline_wrap))
+            } else {
+                Err(AdapterError::ParseError(
+                    "Missing ticker for kline data".to_string(),
+                ))
+            }
+        }
+        None => Err(AdapterError::ParseError("Unknown data".to_string())),
+    }
 }
 
 struct TradeAdapter {
