@@ -5,17 +5,16 @@ use crate::{
         hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport},
     },
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
-    serde_util::{self, de_string_to_number},
+    serde_util::{self, de_opt_string_to_number, de_string_to_number},
     unit::qty::{QtyNormalization, SizeUnit, volume_size_unit},
 };
 
 use super::{WS_DOMAIN, raw_qty_unit_from_market_type, timeframe_to_okx_bar};
-use crate::adapter::hub::AdapterError;
 use fastwebsockets::Frame;
 use futures::Stream;
 use rustc_hash::FxHashMap;
-use serde::Deserialize;
 use serde_json::Value;
+use sonic_rs::Deserialize;
 use std::collections::HashMap;
 use std::{sync::Arc, time::Duration};
 
@@ -27,7 +26,7 @@ const OKX_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::ping_after_idle_text(
 );
 
 #[derive(Deserialize, Debug)]
-struct SonicTrade {
+struct SonicTrade<'a> {
     #[serde(rename = "ts", deserialize_with = "de_string_to_number")]
     pub time: u64,
     #[serde(rename = "px", deserialize_with = "de_string_to_number")]
@@ -35,18 +34,42 @@ struct SonicTrade {
     #[serde(rename = "sz", deserialize_with = "de_string_to_number")]
     pub qty: f64,
     #[serde(rename = "side")]
-    pub is_sell: String,
+    pub side: &'a str,
 }
 
+#[derive(Deserialize)]
+struct StreamArg<'a> {
+    channel: &'a str,
+    #[serde(rename = "instId", default)]
+    inst_id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct TradeMessage<'a> {
+    #[serde(borrow)]
+    arg: StreamArg<'a>,
+    #[serde(borrow)]
+    data: Vec<SonicTrade<'a>>,
+}
+
+#[derive(Deserialize)]
 struct SonicDepth {
+    #[serde(rename = "seqId", default)]
     pub update_id: u64,
+    #[serde(rename = "ts", default, deserialize_with = "de_opt_string_to_number")]
+    pub time: Option<u64>,
+    #[serde(default)]
     pub bids: Vec<DeOrder>,
+    #[serde(default)]
     pub asks: Vec<DeOrder>,
 }
 
-enum StreamData {
-    Trade(String, Vec<SonicTrade>),
-    Depth(SonicDepth, String, u64),
+#[derive(Deserialize)]
+struct DepthMessage<'a> {
+    #[serde(borrow)]
+    arg: StreamArg<'a>,
+    action: &'a str,
+    data: Vec<SonicDepth>,
 }
 
 async fn connect_and_subscribe(
@@ -70,87 +93,6 @@ async fn connect_and_subscribe(
     Ok(websocket)
 }
 
-fn feed_de(slice: &[u8]) -> Result<StreamData, AdapterError> {
-    let v: Value =
-        serde_json::from_slice(slice).map_err(|e| AdapterError::ParseError(e.to_string()))?;
-
-    let mut channel = String::new();
-    let mut inst_id = String::new();
-    if let Some(arg) = v.get("arg")
-        && let Some(ch) = arg.get("channel").and_then(|c| c.as_str())
-    {
-        channel = ch.to_string();
-
-        if let Some(symbol) = arg.get("instId").and_then(|c| c.as_str()) {
-            inst_id = symbol.to_string();
-        }
-    }
-
-    if let Some(action) = v.get("action").and_then(|a| a.as_str())
-        && let Some(data_arr) = v.get("data")
-        && let Some(first) = data_arr.get(0)
-    {
-        let bids: Vec<DeOrder> = if let Some(b) = first.get("bids") {
-            serde_json::from_value(b.clone())
-                .map_err(|e| AdapterError::ParseError(e.to_string()))?
-        } else {
-            Vec::new()
-        };
-        let asks: Vec<DeOrder> = if let Some(a) = first.get("asks") {
-            serde_json::from_value(a.clone())
-                .map_err(|e| AdapterError::ParseError(e.to_string()))?
-        } else {
-            Vec::new()
-        };
-
-        let seq_id = first.get("seqId").and_then(|s| s.as_u64()).unwrap_or(0);
-
-        let time = first
-            .get("ts")
-            .and_then(serde_util::value_as_u64)
-            .unwrap_or(0);
-
-        let depth = SonicDepth {
-            update_id: seq_id,
-            bids,
-            asks,
-        };
-
-        match channel.as_str() {
-            "books" => {
-                let dtype = if action == "update" {
-                    "delta"
-                } else {
-                    "snapshot"
-                };
-                return Ok(StreamData::Depth(depth, dtype.to_string(), time));
-            }
-            _ => {
-                return Err(AdapterError::ParseError(
-                    "Depth message for non-depth subscription".to_string(),
-                ));
-            }
-        }
-    }
-
-    if let Some(data_arr) = v.get("data") {
-        let trades: Vec<SonicTrade> = serde_json::from_value(data_arr.clone())
-            .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-
-        if matches!(channel.as_str(), "trades" | "trade") {
-            if inst_id.is_empty() {
-                return Err(AdapterError::ParseError(
-                    "Missing instId for trade data".to_string(),
-                ));
-            }
-
-            return Ok(StreamData::Trade(inst_id, trades));
-        }
-    }
-
-    Err(AdapterError::ParseError("Unknown data".to_string()))
-}
-
 struct TradeAdapter {
     symbol_to_ticker: FxHashMap<String, Ticker>,
     buffer: TradeBuffer,
@@ -172,28 +114,31 @@ impl WsAdapter for TradeAdapter {
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
-        if let Ok(StreamData::Trade(inst_id, de_trade_vec)) = feed_de(payload) {
-            if let Some(ticker) = self.symbol_to_ticker.get(&inst_id)
+        if let Ok(msg) = sonic_rs::from_slice::<TradeMessage<'_>>(payload)
+            && matches!(msg.arg.channel, "trades" | "trade")
+            && !msg.arg.inst_id.is_empty()
+        {
+            if let Some(ticker) = self.symbol_to_ticker.get(msg.arg.inst_id)
                 && let Some((ticker_info, qty_norm)) = self.buffer.ticker_info(ticker)
             {
                 let ticker_info = *ticker_info;
                 let qty_norm = *qty_norm;
 
-                for de_trade in &de_trade_vec {
+                for de_trade in &msg.data {
                     let price =
                         Price::from_f64(de_trade.price).round_to_min_tick(ticker_info.min_ticksize);
                     let qty = qty_norm.normalize_qty(de_trade.qty, de_trade.price);
 
                     let trade = Trade {
                         time: de_trade.time.into(),
-                        is_sell: de_trade.is_sell == "sell" || de_trade.is_sell == "SELL",
+                        is_sell: de_trade.side.eq_ignore_ascii_case("sell"),
                         price,
                         qty,
                     };
                     self.buffer.push(*ticker, trade);
                 }
             } else {
-                log::error!("Ticker info not found for symbol: {}", inst_id);
+                log::error!("Ticker info not found for symbol: {}", msg.arg.inst_id);
             }
         }
 
@@ -300,35 +245,25 @@ impl WsAdapter for DepthAdapter {
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
-        if let Ok(StreamData::Depth(de_depth, data_type, time)) = feed_de(payload) {
+        if let Ok(msg) = sonic_rs::from_slice::<DepthMessage<'_>>(payload)
+            && msg.arg.channel == "books"
+            && let Some(de_depth) = msg.data.into_iter().next()
+        {
+            let time = de_depth.time.unwrap_or(0);
             let depth = DepthPayload {
                 last_update_id: de_depth.update_id,
                 time: time.into(),
-                bids: de_depth
-                    .bids
-                    .iter()
-                    .map(|x| DeOrder {
-                        price: x.price,
-                        qty: x.qty,
-                    })
-                    .collect(),
-                asks: de_depth
-                    .asks
-                    .iter()
-                    .map(|x| DeOrder {
-                        price: x.price,
-                        qty: x.qty,
-                    })
-                    .collect(),
+                bids: de_depth.bids,
+                asks: de_depth.asks,
             };
 
-            if (data_type == "snapshot") || (depth.last_update_id == 1) {
+            if msg.action != "update" || depth.last_update_id == 1 {
                 self.orderbook.update_with_qty_norm(
                     DepthUpdate::Snapshot(depth),
                     self.ticker_info.min_ticksize,
                     Some(self.qty_norm),
                 );
-            } else if data_type == "delta" {
+            } else {
                 self.orderbook.update_with_qty_norm(
                     DepthUpdate::Diff(depth),
                     self.ticker_info.min_ticksize,
