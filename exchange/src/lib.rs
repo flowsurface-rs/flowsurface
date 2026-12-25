@@ -51,6 +51,9 @@ impl std::fmt::Display for Timeframe {
                 Timeframe::MS300 => "300ms",
                 Timeframe::MS500 => "500ms",
                 Timeframe::MS1000 => "1s",
+                Timeframe::S5 => "5s",
+                Timeframe::S15 => "15s",
+                Timeframe::S30 => "30s",
                 Timeframe::M1 => "1m",
                 Timeframe::M3 => "3m",
                 Timeframe::M5 => "5m",
@@ -73,6 +76,9 @@ pub enum Timeframe {
     MS300,
     MS500,
     MS1000,
+    S5,
+    S15,
+    S30,
     M1,
     M3,
     M5,
@@ -99,12 +105,15 @@ impl Timeframe {
         Timeframe::D1,
     ];
 
-    pub const HEATMAP: [Timeframe; 5] = [
+    pub const HEATMAP: [Timeframe; 8] = [
         Timeframe::MS100,
         Timeframe::MS200,
         Timeframe::MS300,
         Timeframe::MS500,
         Timeframe::MS1000,
+        Timeframe::S5,
+        Timeframe::S15,
+        Timeframe::S30,
     ];
 
     /// # Panics
@@ -133,6 +142,9 @@ impl Timeframe {
             Timeframe::MS300 => 300,
             Timeframe::MS500 => 500,
             Timeframe::MS1000 => 1_000,
+            Timeframe::S5 => 5_000,
+            Timeframe::S15 => 15_000,
+            Timeframe::S30 => 30_000,
             _ => {
                 let minutes = self.to_minutes();
                 u64::from(minutes) * 60_000
@@ -163,6 +175,9 @@ impl TryFrom<u64> for Timeframe {
             300 => Ok(Timeframe::MS300),
             500 => Ok(Timeframe::MS500),
             1_000 => Ok(Timeframe::MS1000),
+            5_000 => Ok(Timeframe::S5),
+            15_000 => Ok(Timeframe::S15),
+            30_000 => Ok(Timeframe::S30),
             60_000 => Ok(Timeframe::M1),
             180_000 => Ok(Timeframe::M3),
             300_000 => Ok(Timeframe::M5),
@@ -725,5 +740,53 @@ impl TickMultiplier {
     pub fn multiply_with_min_tick_step(&self, ticker_info: TickerInfo) -> PriceStep {
         let min_step: PriceStep = ticker_info.min_ticksize.into();
         self.multiply_step(min_step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Timeframe;
+
+    #[test]
+    fn seconds_display() {
+        assert_eq!(Timeframe::S5.to_string(), "5s");
+        assert_eq!(Timeframe::S15.to_string(), "15s");
+        assert_eq!(Timeframe::S30.to_string(), "30s");
+    }
+
+    #[test]
+    fn seconds_to_milliseconds() {
+        assert_eq!(Timeframe::S5.to_milliseconds(), 5_000);
+        assert_eq!(Timeframe::S15.to_milliseconds(), 15_000);
+        assert_eq!(Timeframe::S30.to_milliseconds(), 30_000);
+    }
+
+    #[test]
+    fn seconds_round_trip() {
+        assert_eq!(Timeframe::try_from(5_000u64), Ok(Timeframe::S5));
+        assert_eq!(Timeframe::try_from(15_000u64), Ok(Timeframe::S15));
+        assert_eq!(Timeframe::try_from(30_000u64), Ok(Timeframe::S30));
+
+        for tf in [Timeframe::S5, Timeframe::S15, Timeframe::S30] {
+            assert_eq!(tf.to_milliseconds().try_into(), Ok(tf));
+        }
+    }
+
+    #[test]
+    fn heatmap_contains_seconds_and_ms() {
+        assert_eq!(Timeframe::HEATMAP.len(), 8);
+
+        for tf in [
+            Timeframe::MS100,
+            Timeframe::MS200,
+            Timeframe::MS300,
+            Timeframe::MS500,
+            Timeframe::MS1000,
+            Timeframe::S5,
+            Timeframe::S15,
+            Timeframe::S30,
+        ] {
+            assert!(Timeframe::HEATMAP.contains(&tf), "missing {:?}", tf);
+        }
     }
 }
