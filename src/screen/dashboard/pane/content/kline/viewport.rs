@@ -75,12 +75,14 @@ impl ViewportState {
         let axis = XAxis::for_series(basis, series)?;
         let data_bounds = axis.data_bounds(series)?;
         let plot_width = self.plot_width.unwrap_or(1.0);
-        if !axis.is_latest_right_of_viewport(
-            data_bounds,
-            output_offset,
-            self.horizontal_world,
-            plot_width,
-        ) {
+        if data.history_target().is_none()
+            && !axis.is_latest_right_of_viewport(
+                data_bounds,
+                output_offset,
+                self.horizontal_world,
+                plot_width,
+            )
+        {
             return None;
         }
 

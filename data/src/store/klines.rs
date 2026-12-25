@@ -49,8 +49,49 @@ struct StoredKline {
     source: CandleSource,
 }
 
+type Window = (UnixMs, UnixMs);
+
+#[derive(Debug, Default, Clone)]
+struct Coverage(Vec<Window>);
+
+impl Coverage {
+    fn include(&mut self, (mut from, mut to): Window) -> bool {
+        if from >= to {
+            return false;
+        }
+        let first = self.0.partition_point(|&(_, end)| end < from);
+        let last = self.0.partition_point(|&(start, _)| start <= to);
+        if first < last {
+            if self.0[first].0 <= from && self.0[first].1 >= to {
+                return false;
+            }
+            from = from.min(self.0[first].0);
+            to = to.max(self.0[last - 1].1);
+        }
+        self.0.splice(first..last, [(from, to)]);
+        true
+    }
+    fn containing(&self, target: UnixMs) -> Option<Window> {
+        self.0
+            .get(self.0.partition_point(|&(_, end)| end <= target))
+            .copied()
+            .filter(|&(start, _)| start <= target)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CandleSelection {
+    #[default]
+    Live,
+    Historical(UnixMs),
+    Within(UnixMs, UnixMs),
+}
+
 #[derive(Clone)]
 pub struct Candles {
+    selection: CandleSelection,
+    bounds: Window,
+    indices: std::ops::Range<usize>,
     pub generation: u64,
     pub revision: u64,
     corrected: u64,
@@ -60,8 +101,22 @@ pub struct Candles {
 }
 
 impl Candles {
+    pub fn bounds(&self) -> Window {
+        self.bounds
+    }
+    pub(crate) fn trade_bounds(&self) -> Window {
+        match self.selection {
+            CandleSelection::Live => (self.bounds.0, UnixMs::new(u64::MAX)),
+            _ => self.bounds,
+        }
+    }
+
+    fn history(&self) -> &[Kline] {
+        &self.history[self.indices.clone()]
+    }
+
     fn timestamps(&self) -> impl Iterator<Item = UnixMs> {
-        self.history
+        self.history()
             .iter()
             .chain([&self.latest])
             .map(|bar| bar.time)
@@ -70,16 +125,25 @@ impl Candles {
     fn change_from(&self, old: &Self) -> BarChange {
         use BarChange::*;
         let remap = || BarChange::from_ordered_keys(old.timestamps(), self.timestamps());
-        let last = old.history.len();
+        let last = old.history().len();
+        if self.bounds.0 >= old.bounds.1 || old.bounds.0 >= self.bounds.1 {
+            return Reset;
+        }
+        if self.generation != old.generation
+            && self.history() == old.history()
+            && self.latest == old.latest
+        {
+            return Unchanged;
+        }
         if self.generation != old.generation
             || self.get(last).is_none_or(|bar| bar.time != old.latest.time)
         {
             return remap();
         }
         // REST may replace synthesized history without moving any candle.
-        let mut corrected = self.corrected > old.revision;
+        let mut corrected = self.corrected > old.revision && self.history() != old.history();
         for i in old.direct_len.saturating_sub(1)..last {
-            let previous = &old.history[i];
+            let previous = &old.history()[i];
             let Some(current) = self.get(i) else {
                 return remap();
             };
@@ -90,6 +154,10 @@ impl Candles {
         }
         if corrected {
             return Corrected;
+        }
+        // Joining an older view to a cached run needs background replay.
+        if self.len() > old.len() + 1 && matches!(self.selection, CandleSelection::Historical(_)) {
+            return remap();
         }
         if self.len() > old.len() {
             Appended(last)
@@ -105,14 +173,14 @@ impl Candles {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.history.len() + 1
+        self.history().len() + 1
     }
 
     pub(crate) fn get(&self, i: usize) -> Option<&Kline> {
-        if i == self.history.len() {
+        if i == self.history().len() {
             Some(&self.latest)
         } else {
-            self.history.get(i)
+            self.history().get(i)
         }
     }
 
@@ -120,7 +188,7 @@ impl Candles {
         if self.latest.time < t {
             self.len()
         } else {
-            self.history.partition_point(|k| k.time < t)
+            self.history().partition_point(|k| k.time < t)
         }
     }
 
@@ -128,7 +196,7 @@ impl Candles {
         if self.latest.time <= t {
             self.len()
         } else {
-            self.history.partition_point(|k| k.time <= t)
+            self.history().partition_point(|k| k.time <= t)
         }
     }
 
@@ -139,6 +207,7 @@ impl Candles {
 
 #[derive(Debug)]
 struct DirectKlineSeries {
+    coverage: Coverage,
     bars: BTreeMap<UnixMs, StoredKline>,
     history: OnceLock<Arc<[Kline]>>,
     all_bars: OnceLock<Arc<[Kline]>>,
@@ -150,6 +219,7 @@ struct DirectKlineSeries {
 impl DirectKlineSeries {
     fn new(generation: u64) -> Self {
         Self {
+            coverage: Coverage::default(),
             bars: BTreeMap::new(),
             history: OnceLock::new(),
             all_bars: OnceLock::new(),
@@ -175,6 +245,9 @@ impl DirectKlineSeries {
                 .collect()
         });
         Some(Candles {
+            selection: CandleSelection::Live,
+            indices: 0..history.len(),
+            bounds: (UnixMs::ZERO, UnixMs::new(u64::MAX)),
             history: history.clone(),
             latest,
             generation: self.generation,
@@ -328,15 +401,21 @@ impl TickerStore {
         &self,
         ticker: TickerInfo,
         timeframe: Timeframe,
+        selection: CandleSelection,
         cached: &mut Option<Candles>,
     ) -> BarChange {
         let version = cached.as_ref().map(|bars| (bars.generation, bars.revision));
-        if self.kline_version(ticker, timeframe) == version {
+        if self.kline_version(ticker, timeframe) == version
+            && cached
+                .as_ref()
+                .is_none_or(|bars| bars.selection == selection)
+        {
             return BarChange::Unchanged;
         }
-        let current = self.candles(ticker, timeframe);
+        let current = self.candles(ticker, timeframe, selection);
         let change = match (&current, &*cached) {
             (Some(new), Some(old)) => new.change_from(old),
+            (None, None) => BarChange::Unchanged,
             _ => BarChange::Reset,
         };
         *cached = current;
@@ -369,8 +448,78 @@ impl TickerStore {
         (direct, tail)
     }
 
-    pub fn candles(&self, ticker: TickerInfo, timeframe: Timeframe) -> Option<Candles> {
-        let (tf_series, tail) = self.candle_sources(ticker, timeframe);
+    pub fn candles(
+        &self,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+        selection: CandleSelection,
+    ) -> Option<Candles> {
+        let (direct, tail) = self.candle_sources(ticker, timeframe);
+        let mut bars = Self::snapshot(direct, tail, timeframe)?;
+        let mut coverage = direct.map_or_else(
+            || std::borrow::Cow::Owned(Coverage::default()),
+            |s| std::borrow::Cow::Borrowed(&s.coverage),
+        );
+        for i in bars.direct_len..bars.len() {
+            let t = bars.get(i)?.time;
+            coverage
+                .to_mut()
+                .include((t, t.offset_by_timeframe(timeframe, 1)));
+        }
+        let (from, to) = match selection {
+            CandleSelection::Live => coverage.containing(bars.latest.time)?,
+            CandleSelection::Historical(t) => coverage.containing(t)?,
+            CandleSelection::Within(from, to) => (from, to),
+        };
+        let start = bars.before(from);
+        let end = bars.before(to);
+        if start >= end {
+            return None;
+        }
+        bars.latest = *bars.get(end - 1)?;
+        bars.indices = start..end - 1;
+        bars.direct_len = bars.direct_len.min(end).saturating_sub(start);
+        bars.bounds = (from, to);
+        bars.selection = selection;
+        Some(bars)
+    }
+
+    pub fn candle_in_window(
+        &self,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+        from: UnixMs,
+        to: UnixMs,
+    ) -> Option<UnixMs> {
+        let series = self.entries.get(&ticker)?.klines.0.get(&timeframe)?;
+        series.bars.range(from..to).next().map(|(&time, _)| time)
+    }
+
+    pub fn has_candle(&self, ticker: TickerInfo, timeframe: Timeframe, target: UnixMs) -> bool {
+        if self
+            .candle_in_window(
+                ticker,
+                timeframe,
+                target,
+                target.offset_by_timeframe(timeframe, 1),
+            )
+            .is_some()
+        {
+            return true;
+        }
+        // Historical jumps must survive the live tail being replaced by direct candles.
+        timeframe != Timeframe::M1
+            && target == UnixMs::now().floor_to(timeframe)
+            && self
+                .candles(ticker, timeframe, CandleSelection::Live)
+                .is_some_and(|bars| bars.latest.time == target)
+    }
+
+    fn snapshot(
+        tf_series: Option<&DirectKlineSeries>,
+        tail: Option<&DirectKlineSeries>,
+        timeframe: Timeframe,
+    ) -> Option<Candles> {
         let (generation, revision) = candle_version(tf_series, tail)?;
         let Some(m1) = tail else {
             return tf_series?.snapshot();
@@ -388,6 +537,9 @@ impl TickerStore {
                 revision,
                 corrected: 0,
                 direct_len: 0,
+                indices: 0..provisional.len(),
+                bounds: (UnixMs::ZERO, UnixMs::new(u64::MAX)),
+                selection: CandleSelection::Live,
                 history: Arc::from(provisional),
                 latest,
             });
@@ -405,6 +557,9 @@ impl TickerStore {
             generation,
             revision,
             corrected: tf.corrected,
+            indices: 0..history.len(),
+            bounds: (UnixMs::ZERO, UnixMs::new(u64::MAX)),
+            selection: CandleSelection::Live,
             direct_len: tf.bars.len(),
             history,
             latest,
@@ -504,16 +659,13 @@ impl TickerStore {
         )
     }
 
-    pub fn insert_kline_batch(
+    pub fn insert_kline_page(
         &mut self,
         ticker_info: TickerInfo,
         timeframe: Timeframe,
+        page: Window,
         klines: &[Kline],
     ) {
-        if klines.is_empty() {
-            return;
-        }
-
         let (entry, seq) = self.entry_mut(ticker_info);
 
         let series = entry
@@ -521,7 +673,13 @@ impl TickerStore {
             .0
             .entry(timeframe)
             .or_insert_with(|| DirectKlineSeries::new(seq));
+        if series.coverage.include(page) {
+            series.rev = seq;
+        }
         for &bar in klines {
+            if bar.time < page.0 || bar.time >= page.1 {
+                continue;
+            }
             series.write_kline(bar, CandleSource::RestClosed, seq);
         }
     }
@@ -552,12 +710,15 @@ impl TickerStore {
     ) {
         let (entry, seq) = self.entry_mut(ticker_info);
 
-        entry
+        let series = entry
             .klines
             .0
             .entry(timeframe)
-            .or_insert_with(|| DirectKlineSeries::new(seq))
-            .write_kline(kline, CandleSource::Live, seq);
+            .or_insert_with(|| DirectKlineSeries::new(seq));
+        series
+            .coverage
+            .include((kline.time, kline.time.offset_by_timeframe(timeframe, 1)));
+        series.write_kline(kline, CandleSource::Live, seq);
     }
 }
 
@@ -624,4 +785,176 @@ fn synthesize_trailing(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chart::{
+        Basis,
+        kline::{DataRequirements, KlineData},
+    };
+    use exchange::TickMultiplier;
+
+    fn ticker() -> TickerInfo {
+        TickerInfo::new(
+            exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+    }
+    fn time(n: u64) -> UnixMs {
+        UnixMs::new(n * 60_000)
+    }
+    fn bar(n: u64) -> exchange::Kline {
+        let price = 100. + (n % 100) as f64;
+        exchange::Kline::new(
+            time(n),
+            price,
+            price + 1.,
+            price - 1.,
+            price,
+            exchange::Volume::TotalOnly(exchange::unit::Qty::from_f64(1.)),
+            ticker().min_ticksize,
+        )
+    }
+
+    #[test]
+    fn only_completed_pages_connect_sparse_history() {
+        let mut store = TickerStore::default();
+        let tf = Timeframe::M1;
+        let mut view = None;
+        store.insert_kline_page(ticker(), tf, (time(60), time(90)), &[bar(61), bar(89)]);
+        store.refresh_candles(ticker(), tf, CandleSelection::Live, &mut view);
+        store.insert_kline_page(ticker(), tf, (time(0), time(20)), &[bar(0), bar(19)]);
+        assert_eq!(
+            store.refresh_candles(ticker(), tf, CandleSelection::Live, &mut view),
+            BarChange::Unchanged
+        );
+        store.insert_kline_page(ticker(), tf, (time(40), time(60)), &[]);
+        assert_eq!(
+            store
+                .candles(ticker(), tf, CandleSelection::Live)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store.refresh_candles(
+                ticker(),
+                tf,
+                CandleSelection::Historical(time(19)),
+                &mut view
+            ),
+            BarChange::Reset
+        );
+        assert_eq!(view.as_ref().unwrap().latest.time, time(19));
+        store.insert_kline_page(ticker(), tf, (time(20), time(41)), &[]);
+        assert_eq!(
+            store
+                .candles(ticker(), tf, CandleSelection::Live)
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(
+            !store
+                .missing_kline_ranges(ticker(), tf, time(20), time(40))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn synthesis_keeps_disconnected_minutes_separate() {
+        let mut store = TickerStore::default();
+        for n in [0, 600] {
+            store.insert_kline_page(
+                ticker(),
+                Timeframe::M1,
+                (time(n), time(n + 10)),
+                &(n..n + 10).map(bar).collect::<Vec<_>>(),
+            );
+        }
+        let tf = Timeframe::M5;
+        let live = store.candles(ticker(), tf, CandleSelection::Live).unwrap();
+        assert_eq!(live.len(), 2);
+        assert_eq!(live.get(0).unwrap().time, time(600));
+        let old = store
+            .candles(ticker(), tf, CandleSelection::Historical(time(0)))
+            .unwrap();
+        assert_eq!(old.latest.time, time(5));
+    }
+
+    #[test]
+    fn shared_fetch_keeps_live_replay_isolated_until_the_bridge_arrives() {
+        let mut store = TickerStore::default();
+        let tf = Timeframe::M1;
+        let basis = Basis::Time(tf);
+        let mut pane = KlineData::new(ticker(), TickMultiplier(1));
+        pane.add_ticker(ticker(), basis);
+        let page = |store: &mut TickerStore, from, to| {
+            store.insert_kline_page(
+                ticker(),
+                tf,
+                (time(from), time(to)),
+                &(from..to).map(bar).collect::<Vec<_>>(),
+            )
+        };
+        page(&mut store, 120, 130);
+        let refresh = |pane: &mut KlineData, store: &TickerStore| {
+            pane.refresh(store, basis, DataRequirements::default())
+        };
+        refresh(&mut pane, &store);
+        let live = pane.committed_indicator_frames(basis, false);
+        page(&mut store, 0, 10);
+        assert_eq!(
+            refresh(&mut pane, &store).base.candles,
+            BarChange::Unchanged
+        );
+        assert_eq!(pane.committed_indicator_frames(basis, false), live);
+        pane.select_history(Some(time(5)));
+        assert_eq!(refresh(&mut pane, &store).base.candles, BarChange::Reset);
+        assert_eq!(pane.committed_indicator_frames(basis, false)[0].time, 0);
+        store.upsert_live_kline(ticker(), tf, bar(130));
+        assert_eq!(
+            refresh(&mut pane, &store).base.candles,
+            BarChange::Unchanged
+        );
+        page(&mut store, 10, 120);
+        assert!(refresh(&mut pane, &store).base.candles.historical());
+        let joined = pane.committed_indicator_frames(basis, false);
+        let mut complete = TickerStore::default();
+        page(&mut complete, 0, 131);
+        pane.select_history(None);
+        refresh(&mut pane, &complete);
+        let expected = pane.committed_indicator_frames(basis, false);
+        assert_eq!(joined.len(), 130);
+        assert_eq!(joined, expected);
+        let script=indicator_engine::compile(r#"language(1)
+indicator("Replay", id = "test.replay", max_bars_back = 5)
+format(precision = "base_ticker_min_tick")
+state total = 0.0
+total := total + chart.close
+plot(total, id = "sum")
+plot(ta.sma(chart.close, 3), id = "rolling")
+plot(ta.avwap(chart.close, chart.volume, "Week"), id = "anchor")
+if bar_index == 0 {
+    region(id = "zone", key = 1, left_index = 0, right_index = 0, upper = chart.high, lower = chart.low, persistent = true, extend_right = true)
+}"#,"replay.ind").unwrap();
+        let run = |frames: &[indicator_engine::IndicatorFrame]| {
+            let mut runtime = script
+                .instantiate_with_limits(
+                    Default::default(),
+                    indicator_engine::RuntimeLimits::untrusted(),
+                )
+                .unwrap();
+            frames
+                .iter()
+                .map(|frame| runtime.evaluate_closed(frame.clone()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&joined), run(&expected));
+        assert_ne!(run(&live)[0].region_updates, run(&joined)[0].region_updates);
+    }
 }

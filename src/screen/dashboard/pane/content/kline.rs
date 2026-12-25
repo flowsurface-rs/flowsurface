@@ -54,7 +54,7 @@ use data::chart::kline::{
 };
 
 use exchange::adapter::StreamKind;
-use exchange::{TickMultiplier, TickerInfo, UnixMs};
+use exchange::{TickMultiplier, TickerInfo, Timeframe, UnixMs};
 
 use std::time::Instant;
 
@@ -148,6 +148,7 @@ pub struct KlineChart {
     viewport: ViewportState,
     options: ChartOptions,
     manual_history: ManualHistory,
+    trade_request: uuid::Uuid,
     jump_state: JumpState,
     viewport_demands: Vec<FetchDemand>,
     data: KlineData,
@@ -255,6 +256,7 @@ impl KlineChart {
             viewport: ViewportState::default(),
             options: ChartOptions::default(),
             manual_history: ManualHistory::Idle,
+            trade_request: uuid::Uuid::new_v4(),
             jump_state: JumpState::Idle,
             viewport_demands: Vec::new(),
             data: KlineData::new(base_ticker, tick_multiplier),
@@ -354,10 +356,12 @@ impl KlineChart {
                 return ChartUpdate::action(Action::OpenNetworkSettings);
             }
             Message::SetTradeHistory(mode) => {
+                self.trade_request = uuid::Uuid::new_v4();
                 self.options.trade_history = mode;
                 self.manual_history = ManualHistory::Idle;
             }
             Message::LoadTradeDates(from, to) => {
+                self.trade_request = uuid::Uuid::new_v4();
                 self.manual_history = ManualHistory::load((from, to), Vec::new());
             }
             Message::JumpToDate(target) => {
@@ -633,15 +637,7 @@ impl KlineChart {
                         );
                     }
                     KlineWidgetEvent::TickerRemove(_ticker) => {}
-                    KlineWidgetEvent::XAxisDoubleClick => {
-                        self.jump_state = JumpState::Idle;
-                        let world = HorizontalWorld::new(
-                            DEFAULT_HORIZONTAL_SPACING_PX,
-                            DEFAULT_HORIZONTAL_OFFSET_UNITS,
-                        );
-                        self.viewport.horizontal_world = world;
-                        self.render_invalidation.invalidate();
-                    }
+                    KlineWidgetEvent::XAxisDoubleClick => self.return_to_live(ticker_store),
                     KlineWidgetEvent::DeletePressed => {
                         let update = self.drawings.update(
                             drawing::Event::Tools(DrawingMessage::DeleteSelectedDrawing),
@@ -797,6 +793,12 @@ impl KlineChart {
     }
 
     fn refresh(&mut self, ticker_store: &data::TickerStore, mode: Refresh) {
+        let recenter = (mode == Refresh::Market)
+            .then(|| self.panned_destination(ticker_store))
+            .flatten();
+        if let Some((tf, target, _)) = recenter {
+            self.select_destination(ticker_store, tf, target);
+        }
         let requirements = self.data_requirements();
         let paused_head = (mode == Refresh::Market)
             .then(|| {
@@ -809,10 +811,14 @@ impl KlineChart {
             .flatten();
 
         let changes = self.data.refresh(ticker_store, self.basis, requirements);
-        let viewport_compensated = paused_head.is_some_and(|head| {
-            self.viewport
-                .compensate_paused_head(head, self.basis, &self.data)
-        });
+        let viewport_compensated = if let Some((_, _, center)) = recenter {
+            self.apply_jump_position(center)
+        } else {
+            paused_head.is_some_and(|head| {
+                self.viewport
+                    .compensate_paused_head(head, self.basis, &self.data)
+            })
+        };
         if mode != Refresh::Market {
             self.reconcile_indicator_layout(mode == Refresh::Restore, ticker_store);
             self.prune_stale_indicator_y_ranges();
@@ -936,7 +942,11 @@ impl KlineChart {
             {
                 let ticker = self.data.base_ticker();
                 let active_fetch = match (self.options.trade_history, &self.manual_history) {
-                    (TradeHistoryMode::Automatic, _) => fetcher.trade_fetch_progress(ticker, None),
+                    (TradeHistoryMode::Automatic, _)
+                        if fetcher.owns_trade_fetch(ticker, self.trade_request) =>
+                    {
+                        fetcher.trade_fetch_progress(ticker, None)
+                    }
                     (TradeHistoryMode::Manual, ManualHistory::Loading { windows, .. }) => {
                         fetcher.trade_fetch_progress(ticker, Some(windows))
                     }
@@ -1161,11 +1171,17 @@ impl KlineChart {
         offset: f32,
     ) -> persisted::IndicatorHistoryRequirement {
         let reference_time = match self.basis {
-            Basis::Time(timeframe) => {
-                visible_window(self.data.series(), offset, timeframe, visible_points)
-                    .map(|(start, _)| start)
-                    .unwrap_or_else(UnixMs::now)
-            }
+            Basis::Time(timeframe) => self
+                .data
+                .base_series()
+                .filter(|series| !series.is_empty())
+                .and_then(|_| visible_window(self.data.series(), offset, timeframe, visible_points))
+                .map(|(start, _)| start)
+                .unwrap_or_else(|| {
+                    UnixMs::now()
+                        .floor_to(timeframe)
+                        .saturating_sub(visible_points.saturating_mul(timeframe.to_milliseconds()))
+                }),
             Basis::Tick(_) => UnixMs::now(),
         };
         self.indicators
@@ -1367,6 +1383,9 @@ impl KlineChart {
         }
 
         let ticker = self.data.base_ticker();
+        if let JumpState::Queued(demand) | JumpState::Pending(demand) = self.jump_state {
+            keys.insert(demand.key);
+        }
         if let Basis::Time(timeframe) = self.basis {
             for series in self.data.series() {
                 insert_kline(keys, series.ticker_info, timeframe, true);
@@ -1389,7 +1408,11 @@ impl KlineChart {
             ticker: self.data.base_ticker(),
         };
         match (self.options.trade_history, &self.manual_history) {
-            (TradeHistoryMode::Automatic, _) => fetcher.pending_activity(key, None),
+            (TradeHistoryMode::Automatic, _)
+                if fetcher.owns_trade_fetch(key.ticker(), self.trade_request) =>
+            {
+                fetcher.pending_activity(key, None)
+            }
             (_, ManualHistory::Loading { windows, .. }) => {
                 fetcher.pending_activity(key, Some(windows))
             }
@@ -1473,64 +1496,185 @@ impl KlineChart {
                     Ok(gaps) => demands.trade_gaps.extend(gaps),
                 }
             }
-            demands.active_trade_tickers.insert(ticker);
+            demands
+                .trade_interests
+                .push(crate::connector::fetcher::TradeInterest {
+                    pane: self.trade_request,
+                    ticker,
+                    windows: windows.clone(),
+                });
             return;
         }
 
-        demands.active_trade_tickers.insert(ticker);
-        if !visible {
-            return;
-        }
-        if let Some((from, to)) = self.fetch_plan_input(store).trade_demand(ticker) {
-            demands.trade_gaps.push(FetchDemand { key, from, to });
-        }
-        let Some((start, end)) = self.visible_time_window(timeframe) else {
-            return;
-        };
-        let bounds = (
-            start.floor_to(timeframe),
-            end.floor_to(timeframe).offset_by_timeframe(timeframe, 1),
-        );
-        let now = UnixMs::now();
-        for (from, end) in self.studies.bounded_trade_windows(bounds) {
-            let to = end.min(now);
-            if from < to {
-                demands.trade_gaps.push(FetchDemand { key, from, to });
+        let mut windows = Vec::new();
+        if visible {
+            windows.extend(self.fetch_plan_input(store).trade_demand(ticker));
+            if let Some((start, end)) = self.visible_time_window(timeframe) {
+                let bounds = (
+                    start.floor_to(timeframe),
+                    end.floor_to(timeframe).offset_by_timeframe(timeframe, 1),
+                );
+                let now = UnixMs::now();
+                for (from, end) in self.studies.bounded_trade_windows(bounds) {
+                    let to = end.min(now);
+                    if from < to {
+                        windows.push((from, to));
+                    }
+                }
             }
+        }
+        demands.trade_gaps.extend(
+            windows
+                .iter()
+                .map(|&(from, to)| FetchDemand { key, from, to }),
+        );
+        demands
+            .trade_interests
+            .push(crate::connector::fetcher::TradeInterest {
+                pane: self.trade_request,
+                ticker,
+                windows,
+            });
+    }
+
+    pub(in crate::screen::dashboard) fn cancel_jump(&mut self) {
+        self.jump_state = JumpState::Idle;
+    }
+
+    fn panned_destination(&self, store: &data::TickerStore) -> Option<(Timeframe, UnixMs, UnixMs)> {
+        let Basis::Time(tf) = self.basis else {
+            return None;
+        };
+        let (start, end) = self.data.candle_bounds()?;
+        let (left, right) = self.visible_time_window(tf)?;
+        if right >= start && left < end {
+            return None;
+        }
+        let target = store.candle_in_window(
+            self.data.base_ticker(),
+            tf,
+            left.floor_to(tf),
+            right.floor_to(tf).offset_by_timeframe(tf, 1),
+        )?;
+        Some((tf, target, self.visible_center_time()?))
+    }
+
+    fn return_to_live(&mut self, store: &data::TickerStore) {
+        if self.options.trade_history == TradeHistoryMode::Automatic {
+            self.trade_request = uuid::Uuid::new_v4();
+        }
+        self.cancel_jump();
+        self.data.select_history(None);
+        self.viewport.horizontal_world = HorizontalWorld::new(
+            DEFAULT_HORIZONTAL_SPACING_PX,
+            DEFAULT_HORIZONTAL_OFFSET_UNITS,
+        );
+        self.refresh(store, Refresh::Configure);
+        self.render_invalidation.invalidate();
+    }
+
+    fn queue_jump(&mut self, store: &data::TickerStore, timeframe: Timeframe, time: UnixMs) {
+        let target = time.floor_to(timeframe);
+        let ticker = self.data.base_ticker();
+        if target == UnixMs::now().floor_to(timeframe) && self.basis == Basis::Time(timeframe) {
+            self.return_to_live(store);
+        } else if store.has_candle(ticker, timeframe, target) {
+            self.show_destination(store, timeframe, target);
+        } else {
+            self.jump_state = JumpState::Queued(FetchDemand {
+                key: FetchKey::Kline { ticker, timeframe },
+                from: target,
+                to: target.offset_by_timeframe(timeframe, 1),
+            });
         }
     }
 
-    fn has_target_candle(&self, target: UnixMs) -> bool {
-        let Basis::Time(timeframe) = self.basis else {
-            return false;
-        };
-        let aligned = target.floor_to(timeframe);
-        self.data
-            .base_series()
-            .is_some_and(|series| series.has_candle_at(aligned))
+    fn show_destination(
+        &mut self,
+        store: &data::TickerStore,
+        timeframe: Timeframe,
+        target: UnixMs,
+    ) {
+        if self.options.trade_history == TradeHistoryMode::Automatic {
+            self.trade_request = uuid::Uuid::new_v4();
+        }
+        if self.basis != Basis::Time(timeframe) {
+            self.set_basis(Basis::Time(timeframe));
+        }
+        self.select_destination(store, timeframe, target);
+        self.refresh(store, Refresh::Configure);
+        self.apply_jump_position(target);
+        self.jump_state = JumpState::Idle;
+    }
+
+    fn select_destination(
+        &mut self,
+        store: &data::TickerStore,
+        timeframe: Timeframe,
+        target: UnixMs,
+    ) {
+        let live = store
+            .candles(
+                self.data.base_ticker(),
+                timeframe,
+                data::store::CandleSelection::Live,
+            )
+            .is_some_and(|bars| {
+                bars.bounds().0 <= target
+                    && target < bars.bounds().1
+                    && bars.bounds().1 >= UnixMs::now().floor_to(timeframe)
+            });
+        self.data.select_history((!live).then_some(target));
+    }
+
+    fn jump_window(&self, timeframe: Timeframe, target: UnixMs) -> (UnixMs, UnixMs) {
+        let count = self.visible_points().max(2);
+        let dt = timeframe.to_milliseconds();
+        let span = dt.saturating_mul(count);
+        let left = target.saturating_sub(dt.saturating_mul(count / 2));
+        let history = self.indicators.history_requirement(
+            &self.selected_indicators(),
+            Basis::Time(timeframe),
+            left,
+        );
+        let start = left.saturating_sub(span.max(history.warmup_bars().saturating_mul(dt)));
+        let from = history
+            .history_start()
+            .map_or(start, |anchor| start.min(anchor.floor_to(timeframe)));
+        (
+            from,
+            target.offset_by_timeframe(timeframe, (count.div_ceil(2)) as i64),
+        )
     }
 
     fn visible_center_time(&self) -> Option<UnixMs> {
         let Basis::Time(timeframe) = self.basis else {
             return None;
         };
-        let (start, end) = self.visible_time_window(timeframe)?;
-        let mid = start.as_u64() / 2 + end.as_u64() / 2;
-        Some(UnixMs::new(mid).floor_to(timeframe))
+        let axis = XAxis::for_series(self.basis, self.data.series())?;
+        let (_, end) = axis.data_bounds(self.data.series())?;
+        let center =
+            end.saturating_add((self.visible_offset() - self.center_offset()).round() as i64);
+        Some(axis.time_from_unit(center)?.floor_to(timeframe))
     }
 
-    fn horizontal_offset_for_center(&self, target: UnixMs) -> Option<f32> {
-        let axis = XAxis::for_series(self.basis, self.data.series())?;
-        let data_bounds = axis.data_bounds(self.data.series())?;
-        let output_offset = self.indicators.instances.max_positive_output_offset();
+    fn center_offset(&self) -> f32 {
         let spacing = self.viewport.horizontal_world.spacing();
         let visible_units = self.viewport.plot_width.map_or_else(
             || self.visible_points() as f32,
             |w| (w.max(1.0) / spacing).max(1.0),
         );
-        let target_unit = axis.unit_from_time(target);
-        let effective_max = data_bounds.1.saturating_add(output_offset);
-        Some((target_unit.saturating_sub(effective_max)) as f32 + (visible_units - 1.0) / 2.0)
+        (visible_units - 1.0) / 2.0
+    }
+
+    fn horizontal_offset_for_center(&self, target: UnixMs) -> Option<f32> {
+        let axis = XAxis::for_series(self.basis, self.data.series())?;
+        let (_, end) = axis.data_bounds(self.data.series())?;
+        let effective_max =
+            end.saturating_add(self.indicators.instances.max_positive_output_offset());
+        Some(
+            axis.unit_from_time(target).saturating_sub(effective_max) as f32 + self.center_offset(),
+        )
     }
 
     fn apply_jump_position(&mut self, target: UnixMs) -> bool {
@@ -1550,45 +1694,33 @@ impl KlineChart {
         tasks: &mut Vec<iced::Task<crate::connector::fetcher::FetchEvent>>,
     ) {
         use crate::connector::fetcher::KlineRangeStatus;
-        let Basis::Time(timeframe) = self.basis else {
-            return;
-        };
-        let ticker = self.data.base_ticker();
         let (JumpState::Queued(demand) | JumpState::Pending(demand)) = self.jump_state else {
             return;
         };
-        let target = demand.from;
-        if !self.has_target_candle(target) {
-            self.refresh_market(store, Instant::now());
-        }
-        if self.has_target_candle(target) {
-            self.apply_jump_position(target);
-            self.jump_state = JumpState::Idle;
+        let FetchKey::Kline { ticker, timeframe } = demand.key else {
+            return;
+        };
+        if ticker != self.data.base_ticker() {
+            self.cancel_jump();
             return;
         }
-
+        let target = demand.from;
+        if store.has_candle(ticker, timeframe, target) {
+            self.show_destination(store, timeframe, target);
+            return;
+        }
         if matches!(self.jump_state, JumpState::Queued(_))
             && fetcher.kline_range_status(ticker, timeframe, target) == KlineRangeStatus::Idle
         {
-            let Some(offset) = self.horizontal_offset_for_center(target) else {
-                self.jump_state = JumpState::Failed("Chart data is not ready yet.");
-                return;
-            };
-            let input = self.fetch_plan_at(store, self.effective_offset(offset));
-            let mut demands = self.batches_to_demands(
-                input
-                    .desired_fetch_batches()
-                    .into_iter()
-                    .map(|b| (b.range, b.tickers)),
-            );
-            // The viewport planner can exclude a missing candle newer than the last cached bar.
-            if !demands
-                .iter()
-                .any(|d| d.key == demand.key && d.from <= target && target < d.to)
-            {
-                demands.push(demand);
-            }
-            tasks.push(fetcher.dispatch(store, demands));
+            let (from, to) = self.jump_window(timeframe, target);
+            tasks.push(fetcher.dispatch(
+                store,
+                [FetchDemand {
+                    key: demand.key,
+                    from,
+                    to,
+                }],
+            ));
         }
 
         self.jump_state = match fetcher.kline_range_status(ticker, timeframe, target) {
@@ -1617,6 +1749,7 @@ impl KlineChart {
         FetchPlanInput {
             basis: self.basis,
             horizontal_offset,
+            historical: self.data.history_target().is_some(),
             base_ticker,
             series: self.data.series(),
             ticker_store: store,
@@ -1879,27 +2012,32 @@ impl KlineChart {
 
         let policy = match command {
             ChartCommand::JumpToDate(raw_target) => {
-                let Basis::Time(timeframe) = self.basis else {
-                    return ChartUpdate::default();
-                };
-                let target = raw_target.floor_to(timeframe);
-                if self.has_target_candle(target) {
-                    self.apply_jump_position(target);
-                    self.jump_state = JumpState::Idle;
-                    return ChartUpdate::default();
+                if let Basis::Time(timeframe) = self.basis {
+                    self.queue_jump(ticker_store, timeframe, raw_target);
                 }
-
-                self.jump_state = JumpState::Queued(FetchDemand {
-                    key: FetchKey::Kline {
-                        ticker: base,
-                        timeframe,
-                    },
-                    from: target,
-                    to: target.offset_by_timeframe(timeframe, 1),
-                });
                 return ChartUpdate::default();
             }
             ChartCommand::SetBasis(basis) => {
+                if let (Basis::Time(_), Basis::Time(tf)) = (self.basis, basis)
+                    && (self.data.history_target().is_some()
+                        || self
+                            .viewport
+                            .capture_paused_head(
+                                self.basis,
+                                &self.data,
+                                self.indicators.instances.max_positive_output_offset(),
+                            )
+                            .is_some())
+                    && let Some(center) = self.visible_center_time()
+                {
+                    self.queue_jump(ticker_store, tf, center);
+                    return ChartUpdate::default();
+                }
+                self.data.select_history(None);
+                self.viewport.horizontal_world = self
+                    .viewport
+                    .horizontal_world
+                    .with_offset(DEFAULT_HORIZONTAL_OFFSET_UNITS);
                 self.set_basis(basis);
                 request_fetch = true;
                 Some(UpdatePolicy::ImmediateReconfigure)
@@ -2666,5 +2804,133 @@ impl ChartCommand {
 
     fn indicator_style(command: IndicatorStyleCommand) -> Self {
         Self::Indicator(IndicatorCommand::StyleChanged(command))
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    fn ticker() -> TickerInfo {
+        TickerInfo::new(
+            exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+    }
+    fn time(n: u64) -> UnixMs {
+        UnixMs::new(n * 60_000)
+    }
+    fn bar(n: u64) -> exchange::Kline {
+        let price = 100. + (n % 100) as f64;
+        exchange::Kline::new(
+            time(n),
+            price,
+            price + 1.,
+            price - 1.,
+            price,
+            exchange::Volume::TotalOnly(exchange::unit::Qty::from_f64(1.)),
+            ticker().min_ticksize,
+        )
+    }
+
+    #[test]
+    fn distant_jumps_and_timeframe_changes_keep_the_destination() {
+        let mut store = data::TickerStore::default();
+        let current = UnixMs::now().floor_to(Timeframe::M1).as_u64() / 60_000;
+        let target = (current - 2 * 365 * 1440) / 60 * 60;
+        let m1 = Basis::Time(Timeframe::M1);
+        store.upsert_live_kline(ticker(), Timeframe::M1, bar(current));
+        let mut chart = KlineChart::new(m1, &[ticker()], &store);
+        chart.viewport.plot_width = Some(900.);
+        let (from, to) = chart.jump_window(Timeframe::M1, time(target));
+        assert!(from <= time(target) && to > time(target));
+        assert!(to.saturating_diff(from) <= chart.visible_points() * 3 * 60_000);
+        chart.queue_jump(&store, Timeframe::M1, time(target - 100));
+        chart.queue_jump(&store, Timeframe::M1, time(target));
+        assert!(matches!(chart.jump_state,JumpState::Queued(d) if d.from==time(target)));
+        store.insert_kline_page(ticker(), Timeframe::M1, (from, to), &[bar(target)]);
+        chart.queue_jump(&store, Timeframe::M1, time(target));
+        assert_eq!(chart.visible_center_time(), Some(time(target)));
+        assert_eq!(chart.data.history_target(), Some(time(target)));
+        chart.apply_command(ChartCommand::SetBasis(Basis::Time(Timeframe::H1)), &store);
+        assert_eq!(chart.basis, m1);
+        assert!(matches!(chart.jump_state,JumpState::Queued(d) if d.from==time(target)));
+        store.insert_kline_page(
+            ticker(),
+            Timeframe::H1,
+            (time(target), time(target + 60)),
+            &[bar(target)],
+        );
+        chart.queue_jump(&store, Timeframe::H1, time(target));
+        assert_eq!(chart.visible_center_time(), Some(time(target)));
+        store.upsert_live_kline(ticker(), Timeframe::H1, bar(current / 60 * 60));
+        chart.refresh(&store, Refresh::Market);
+        assert_eq!(chart.visible_center_time(), Some(time(target)));
+        chart.apply_command(ChartCommand::SetBasis(m1), &store);
+        assert_eq!(chart.visible_center_time(), Some(time(target)));
+        chart.queue_jump(&store, Timeframe::M1, time(current));
+        assert_eq!(chart.data.history_target(), None);
+        assert_eq!(
+            chart.data.base_series().unwrap().first_time(),
+            Some(time(current))
+        );
+    }
+
+    #[test]
+    fn failed_and_superseded_requests_never_move_the_chart() {
+        let handles =
+            exchange::adapter::AdapterHandles::spawn_venues(&reqwest::Client::new(), [], None);
+        let mut fetcher = FetchCoordinator::new(handles, None);
+        let mut tasks = Vec::new();
+        let mut store = data::TickerStore::default();
+        let basis = Basis::Time(Timeframe::M1);
+        store.upsert_live_kline(ticker(), Timeframe::M1, bar(50000));
+        let mut chart = KlineChart::new(basis, &[ticker()], &store);
+        chart.viewport.plot_width = Some(700.);
+        chart.queue_jump(&store, Timeframe::H1, time(1200));
+        let JumpState::Queued(demand) = chart.jump_state else {
+            panic!("expected uncached destination");
+        };
+        fetcher.defer_ranges(demand.key, vec![(demand.from, demand.to)]);
+        chart.maintain_jump(&store, &mut fetcher, &mut tasks);
+        assert!(matches!(chart.jump_state, JumpState::Failed(_)));
+        assert_eq!(chart.basis, basis);
+        chart.queue_jump(&store, Timeframe::M1, time(100));
+        chart.maintain_jump(&store, &mut fetcher, &mut tasks);
+        assert!(matches!(chart.jump_state, JumpState::Pending(_)));
+        chart.return_to_live(&store);
+        store.insert_kline_page(ticker(), Timeframe::M1, (time(100), time(101)), &[bar(100)]);
+        chart.maintain_jump(&store, &mut fetcher, &mut tasks);
+        chart.refresh(&store, Refresh::Market);
+        assert_eq!(
+            chart.data.base_series().unwrap().first_time(),
+            Some(time(50000))
+        );
+        assert_eq!(chart.data.history_target(), None);
+    }
+
+    #[test]
+    fn navigation_releases_automatic_trade_request_only() {
+        let mut store = data::TickerStore::default();
+        store.insert_kline_page(ticker(), Timeframe::M1, (time(100), time(101)), &[bar(100)]);
+        store.upsert_live_kline(ticker(), Timeframe::M1, bar(50_000));
+        let mut chart = KlineChart::new(Basis::Time(Timeframe::M1), &[ticker()], &store);
+
+        chart.options.trade_history = TradeHistoryMode::Automatic;
+        let initial = chart.trade_request;
+        chart.show_destination(&store, Timeframe::M1, time(100));
+        let after_jump = chart.trade_request;
+        assert_ne!(after_jump, initial);
+        chart.return_to_live(&store);
+        let after_live = chart.trade_request;
+        assert_ne!(after_live, after_jump);
+
+        chart.options.trade_history = TradeHistoryMode::Manual;
+        let manual = chart.trade_request;
+        chart.show_destination(&store, Timeframe::M1, time(100));
+        assert_eq!(chart.trade_request, manual);
+        chart.return_to_live(&store);
+        assert_eq!(chart.trade_request, manual);
     }
 }

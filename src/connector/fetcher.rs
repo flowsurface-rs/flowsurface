@@ -108,6 +108,7 @@ pub enum FetchEvent {
         id: Uuid,
         ticker: TickerInfo,
         timeframe: Timeframe,
+        page: (UnixMs, UnixMs),
         bars: Vec<Kline>,
     },
     KlinesFinished {
@@ -199,6 +200,37 @@ impl FetchEvent {
     }
 }
 
+pub struct TradeInterest {
+    pub pane: Uuid,
+    pub ticker: TickerInfo,
+    pub windows: Vec<(UnixMs, UnixMs)>,
+}
+
+impl TradeInterest {
+    fn owner(
+        interests: &[Self],
+        ticker: TickerInfo,
+        previous: Option<Uuid>,
+        remaining: &[(UnixMs, UnixMs)],
+    ) -> Option<Uuid> {
+        let mut matching = interests.iter().filter(|i| i.ticker == ticker);
+        if let Some(owner) = previous
+            && matching.clone().any(|i| i.pane == owner)
+        {
+            return Some(owner);
+        }
+        matching
+            .find(|i| {
+                remaining.iter().all(|&(from, to)| {
+                    i.windows
+                        .iter()
+                        .any(|&(start, end)| start <= from && to <= end)
+                })
+            })
+            .map(|i| i.pane)
+    }
+}
+
 enum RangeState {
     Pending {
         id: Uuid,
@@ -206,6 +238,7 @@ enum RangeState {
         started_from: Option<UnixMs>,
         visible_ranges: Option<Vec<(UnixMs, UnixMs)>>,
         _handle: Handle,
+        trade_owner: Option<Uuid>,
         received_trades: usize,
     },
     NoData {
@@ -313,23 +346,32 @@ impl FetchCoordinator {
     pub fn maintain_trades(
         &mut self,
         store: &TickerStore,
-        active_tickers: &FxHashSet<TickerInfo>,
+        interests: &[TradeInterest],
         gaps: impl IntoIterator<Item = FetchDemand>,
     ) -> Task<FetchEvent> {
         let fetch_enabled = is_trade_fetch_enabled();
+        let tasks = if fetch_enabled {
+            self.dispatch(store, gaps)
+        } else {
+            Task::none()
+        };
         for (key, states) in &mut self.entries {
             if let FetchKey::Trades { ticker } = key {
-                states.retain(|state| match state {
-                    RangeState::Pending { .. } => fetch_enabled && active_tickers.contains(ticker),
+                states.retain_mut(|state| match state {
+                    RangeState::Pending {
+                        ranges,
+                        trade_owner,
+                        ..
+                    } => {
+                        *trade_owner =
+                            TradeInterest::owner(interests, *ticker, *trade_owner, ranges);
+                        fetch_enabled && trade_owner.is_some()
+                    }
                     _ => true,
                 });
             }
         }
-        if fetch_enabled {
-            self.dispatch(store, gaps)
-        } else {
-            Task::none()
-        }
+        tasks
     }
 
     fn record_empty(states: &mut Vec<RangeState>, mut from: UnixMs, mut to: UnixMs) {
@@ -481,6 +523,16 @@ impl FetchCoordinator {
         self.pending_activity(key, None).is_some()
     }
 
+    pub fn owns_trade_fetch(&self, ticker: TickerInfo, pane: Uuid) -> bool {
+        self.entries
+            .get(&FetchKey::Trades { ticker })
+            .is_some_and(|states| {
+                states.iter().any(
+                    |s| matches!(s,RangeState::Pending{trade_owner:Some(owner),..} if *owner==pane),
+                )
+            })
+    }
+
     pub fn trade_fetch_progress(
         &self,
         ticker: TickerInfo,
@@ -580,6 +632,7 @@ impl FetchCoordinator {
                 started_from,
                 visible_ranges,
                 _handle: handle.abort_on_drop(),
+                trade_owner: None,
                 received_trades: 0,
             });
     }
@@ -690,7 +743,8 @@ impl FetchCoordinator {
         let (task, handle) = Task::sip(
             fetch_klines_ranges(handles, ticker, timeframe, ranges),
             move |progress| match progress {
-                KlineRangeProgress::Page(bars) => FetchEvent::KlineBatch {
+                KlineRangeProgress::Page(page, bars) => FetchEvent::KlineBatch {
+                    page,
                     id,
                     ticker,
                     timeframe,
@@ -967,7 +1021,7 @@ impl FetchCoordinator {
 }
 
 enum KlineRangeProgress {
-    Page(Vec<Kline>),
+    Page((UnixMs, UnixMs), Vec<Kline>),
     RangeFinished {
         from: UnixMs,
         to: UnixMs,
@@ -998,10 +1052,10 @@ fn fetch_klines_ranges(
                         "Kline page did not cover the requested interval".to_string(),
                     ));
                 }
-                if !page.data.is_empty() {
-                    range_has_data = true;
-                    progress.send(KlineRangeProgress::Page(page.data)).await;
-                }
+                range_has_data |= !page.data.is_empty();
+                progress
+                    .send(KlineRangeProgress::Page((start, end), page.data))
+                    .await;
                 end = start;
             }
 
@@ -1093,4 +1147,32 @@ fn fetch_trades_paged(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trade_ownership_survives_panning_but_not_unrelated_demand() {
+        let ticker = TickerInfo::new(
+            exchange::Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        let pane = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let range = (UnixMs::new(10), UnixMs::new(50));
+        let interest = |pane, from, to| TradeInterest {
+            ticker,
+            pane,
+            windows: vec![(UnixMs::new(from), UnixMs::new(to))],
+        };
+        let owner =
+            |active: &[TradeInterest]| TradeInterest::owner(active, ticker, Some(pane), &[range]);
+        assert_eq!(owner(&[interest(pane, 60, 90)]), Some(pane));
+        assert_eq!(owner(&[interest(other, 60, 90)]), None);
+        assert_eq!(owner(&[interest(other, 20, 40)]), None);
+        assert_eq!(owner(&[interest(other, 0, 60)]), Some(other));
+    }
 }

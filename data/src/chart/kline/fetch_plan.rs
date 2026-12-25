@@ -46,6 +46,7 @@ pub struct FetchBatch {
 pub struct FetchPlanInput<'a> {
     pub basis: Basis,
     pub horizontal_offset: f32,
+    pub historical: bool,
     pub base_ticker: TickerInfo,
     pub series: &'a [KlineSeries],
     pub ticker_store: &'a TickerStore,
@@ -87,7 +88,29 @@ impl FetchPlanInput<'_> {
         let mut batches = Vec::new();
         let now_aligned = self.now.floor_to(timeframe);
         let initial_window = now_aligned.saturating_sub(visible_points.saturating_mul(dt));
+        let window = visible_window(
+            self.series,
+            self.horizontal_offset,
+            timeframe,
+            self.visible_points,
+        );
         for series in self.series.iter().filter(|series| series.is_empty()) {
+            if let Some((left, right)) = window
+                && series.ticker_info != self.base_ticker
+            {
+                let start = left.floor_to(timeframe);
+                let end = right
+                    .floor_to(timeframe)
+                    .offset_by_timeframe(timeframe, 1)
+                    .min(now_aligned);
+                if start < end {
+                    batches.push(FetchBatch {
+                        range: FetchRange::Kline(start, end),
+                        tickers: vec![series.ticker_info],
+                    });
+                }
+                continue;
+            }
             let span = page_span(series.ticker_info);
             let default_start = now_aligned.saturating_sub(span);
             let start = if series.ticker_info == self.base_ticker {
@@ -105,12 +128,7 @@ impl FetchPlanInput<'_> {
             }
         }
 
-        if let Some((window_min, window_max)) = visible_window(
-            self.series,
-            self.horizontal_offset,
-            timeframe,
-            self.visible_points,
-        ) {
+        if let Some((window_min, window_max)) = window {
             let window_start = window_min.floor_to(timeframe);
             let rolling_start = window_start.saturating_sub(warmup_span);
             let warmup_start = anchor_start.map_or(rolling_start, |start| start.min(rolling_start));
@@ -183,7 +201,11 @@ impl FetchPlanInput<'_> {
                     prefetch_earliest
                 };
                 let check_start = start.max(earliest).floor_to(timeframe);
-                let check_end = window_end.min(series_latest.floor_to(timeframe));
+                let check_end = if self.historical || ticker != self.base_ticker {
+                    window_end
+                } else {
+                    window_end.min(series_latest.floor_to(timeframe))
+                };
 
                 for (from, to) in self.ticker_store.missing_kline_ranges(
                     ticker,

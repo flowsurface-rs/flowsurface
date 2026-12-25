@@ -221,6 +221,12 @@ impl State {
             modifier.update_kind_with_basis(basis);
         }
         if current == basis {
+            if let Content::Kline {
+                chart: Some(chart), ..
+            } = &mut self.content
+            {
+                chart.cancel_jump();
+            }
             return ChartDataUpdate::default();
         }
         self.settings.selected_basis = Some(basis);
@@ -258,10 +264,19 @@ impl State {
             return ChartDataUpdate::default();
         };
         let update = chart.apply_command(ChartCommand::SetBasis(basis), store);
+        let applied = chart.basis();
         ChartDataUpdate {
             demands: update.demands,
-            streams_changed: self.sync_kline_streams(),
+            streams_changed: self.finish_basis_jump(applied),
         }
+    }
+
+    pub(in crate::screen::dashboard) fn finish_basis_jump(&mut self, basis: Basis) -> bool {
+        self.settings.selected_basis = Some(basis);
+        if let Some(Modal::StreamModifier(modifier)) = &mut self.modal {
+            modifier.update_kind_with_basis(basis);
+        }
+        self.sync_kline_streams()
     }
 
     fn sync_kline_streams(&mut self) -> bool {

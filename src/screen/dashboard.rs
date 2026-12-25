@@ -843,6 +843,7 @@ impl Dashboard {
         store: &data::TickerStore,
         fetcher: &mut fetcher::FetchCoordinator,
         main_window: window::Id,
+        basis_changed: &mut bool,
     ) -> crate::connector::market::MaintenanceDemands {
         let maximized = self.panes.maximized();
         let mut demands = crate::connector::market::MaintenanceDemands {
@@ -855,8 +856,14 @@ impl Dashboard {
             } = &mut state.content
             {
                 let visible = window != main_window || maximized.is_none_or(|id| id == pane);
+                let previous = chart.basis();
                 chart.maintain_jump(store, fetcher, &mut demands.jumps);
                 chart.collect_trade_history(store, fetcher, visible, &mut demands);
+                let current = chart.basis();
+                if previous != current {
+                    state.finish_basis_jump(current);
+                    *basis_changed = true;
+                }
             }
         }
         demands

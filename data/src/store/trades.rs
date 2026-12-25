@@ -507,6 +507,22 @@ impl TickerStore {
             })
     }
 
+    pub fn chart_trade_slices(
+        &self,
+        ticker: TickerInfo,
+        from: TradeAnchor,
+        bounds: Option<(UnixMs, UnixMs)>,
+    ) -> impl Iterator<Item = &[Trade]> {
+        let (start, end) = bounds.unwrap_or_default();
+        let anchor = from.max(TradeAnchor {
+            time: start,
+            offset_in_ms: 0,
+        });
+        self.trade_slices_from(ticker, anchor)
+            .take_while(move |rows| rows[0].time < end)
+            .map(move |rows| &rows[..rows.partition_point(|row| row.time < end)])
+    }
+
     pub fn trade_revision(&self, ticker: TickerInfo) -> TradeRevision {
         self.entries
             .get(&ticker)

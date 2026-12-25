@@ -38,7 +38,7 @@ impl MarketPolicy {
 #[derive(Default)]
 pub struct MaintenanceDemands {
     pub jumps: Vec<Task<FetchEvent>>,
-    pub active_trade_tickers: FxHashSet<TickerInfo>,
+    pub trade_interests: Vec<super::fetcher::TradeInterest>,
     pub trade_gaps: Vec<FetchDemand>,
     pub kline_timeframes: FxHashMap<TickerInfo, FxHashSet<Timeframe>>,
 }
@@ -160,9 +160,10 @@ impl MarketData {
                 ticker,
                 timeframe,
                 bars,
+                page,
                 ..
             } => {
-                self.store.insert_kline_batch(ticker, timeframe, &bars);
+                self.store.insert_kline_page(ticker, timeframe, page, &bars);
             }
             FetchEvent::Failed { error, .. } => return Some(error),
             _ => {}
@@ -207,7 +208,7 @@ impl MarketData {
         let mut tasks = demands.jumps;
         tasks.push(self.fetcher.maintain_trades(
             &self.store,
-            &demands.active_trade_tickers,
+            &demands.trade_interests,
             demands.trade_gaps,
         ));
 
