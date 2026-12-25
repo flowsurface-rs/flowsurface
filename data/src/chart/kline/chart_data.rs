@@ -1,3 +1,4 @@
+use super::BarChange;
 use super::indicators::{IndicatorHost, IndicatorInputCoverage};
 use super::series::{KlineSeries, SeriesChanges};
 use super::{
@@ -6,7 +7,6 @@ use super::{
 };
 use crate::TickerStore;
 use crate::chart::Basis;
-use crate::store::CandleChange;
 use exchange::{TickMultiplier, TickerInfo, Timeframe, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
@@ -418,7 +418,7 @@ impl KlineData {
                 Basis::Tick(_) => series.refresh_ticks(store),
             };
             if ticker == self.base_ticker {
-                clear |= update.candles == CandleChange::Reindexed;
+                clear |= update.candles == BarChange::Reset;
                 changes.base = update;
             } else if !changes.comparisons.historical() && update != SeriesChanges::default() {
                 changes.comparisons = update;
@@ -426,6 +426,9 @@ impl KlineData {
         }
         if clear {
             self.clear_indicator_outputs();
+        } else if let BarChange::Remapped(mapping) = &changes.base.candles {
+            self.indicator_host.remap_outputs(mapping);
+            self.output_generation = self.output_generation.wrapping_add(1);
         }
         changes
     }

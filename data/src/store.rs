@@ -6,7 +6,7 @@ pub use depth::{
     DepthChanges, DepthCursor, DepthHistorySnapshot, DepthHistoryView, DepthProjection,
     DepthReplay, DepthRetention, DepthSubscription, DepthUpdate,
 };
-pub use klines::{CandleChange, Candles};
+pub use klines::Candles;
 pub(crate) use trades::TradeChange;
 pub use trades::{LiveTradeCursor, TickSessionCursor, TradeAnchor, TradeRetention, TradeRevision};
 

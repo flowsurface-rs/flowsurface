@@ -787,11 +787,13 @@ impl IndicatorState {
             );
         }
         let reason = IndicatorRebuildReason::HistoricalDataChanged;
-        use data::store::CandleChange;
-        if matches!(
-            changes.base.candles,
-            CandleChange::Corrected | CandleChange::Reindexed
-        ) {
+        use data::chart::kline::BarChange;
+        match &changes.base.candles {
+            BarChange::Remapped(mapping) => self.input_coverage.remap(mapping),
+            BarChange::Reset => self.input_coverage = IndicatorInputCoverage::default(),
+            _ => {}
+        }
+        if changes.base.candles.historical() {
             self.mark_rebuild_pending(reason);
         } else if changes.base.trades == data::chart::kline::series::TradeUpdate::Historical {
             let roots = self
@@ -802,7 +804,7 @@ impl IndicatorState {
             self.mark_with_dependents(data, &roots, reason);
         }
         let committed_from = match changes.base.candles {
-            CandleChange::Appended(start) => Some(start),
+            BarChange::Appended(start) => Some(start),
             _ => None,
         };
         let frames =

@@ -1,7 +1,7 @@
 use data::TickerStore;
 use data::chart::kline::OpenInterestSeries;
 use data::chart::kline::fetch_plan::supports_open_interest;
-use exchange::adapter::{AdapterError, AdapterHandles, Exchange, KlinePage, TradePage};
+use exchange::adapter::{AdapterError, AdapterHandles, Exchange, TradePage};
 use exchange::{Kline, TickerInfo, Timeframe, UnixMs};
 use iced::{
     Task,
@@ -924,20 +924,27 @@ fn fetch_klines_ranges(
     ranges: Vec<(UnixMs, UnixMs)>,
 ) -> impl Straw<(), KlineRangeProgress, AdapterError> {
     sipper(async move |mut progress| {
+        let page_span = timeframe.to_milliseconds() * ticker_info.exchange().max_kline_fetch_bars();
         for (from_time, to_time) in ranges {
-            let mut cursor = from_time;
+            // Extend recent history backwards so each page prepends instead of opening a gap.
+            let mut end = to_time;
             let mut range_has_data = false;
 
-            while cursor < to_time {
+            while from_time < end {
+                let start = end.saturating_sub(page_span).max(from_time);
                 let page = handles
-                    .fetch_klines_page(ticker_info, timeframe, cursor, to_time)
+                    .fetch_klines_page(ticker_info, timeframe, start, end)
                     .await?;
-                let next_cursor = advance_kline_page(cursor, to_time, &page)?;
+                if page.next_from != end {
+                    return Err(AdapterError::ParseError(
+                        "Kline page did not cover the requested interval".to_string(),
+                    ));
+                }
                 if !page.data.is_empty() {
                     range_has_data = true;
                     progress.send(KlineRangeProgress::Page(page.data)).await;
                 }
-                cursor = next_cursor;
+                end = start;
             }
 
             progress
@@ -951,24 +958,6 @@ fn fetch_klines_ranges(
 
         Ok(())
     })
-}
-
-fn advance_kline_page(
-    cursor: UnixMs,
-    end: UnixMs,
-    page: &KlinePage,
-) -> Result<UnixMs, AdapterError> {
-    if page.next_from <= cursor {
-        return Err(AdapterError::ParseError(
-            "Kline paging range did not advance".to_string(),
-        ));
-    }
-    if page.next_from > end {
-        return Err(AdapterError::ParseError(
-            "Kline paging cursor exceeded requested end".to_string(),
-        ));
-    }
-    Ok(page.next_from)
 }
 
 /// Publish bursts together, retaining each page boundary for live-trade race checks.
