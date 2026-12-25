@@ -168,7 +168,14 @@ impl ProfileState {
             return false;
         };
         let previous_latest = self.source.bars().map(|bars| bars.latest.time);
-        let change = self.source.refresh(ticker_store, ticker, timeframe);
+        let selection = data
+            .candle_bounds()
+            .map_or(data::store::CandleSelection::Live, |(from, to)| {
+                data::store::CandleSelection::Within(from, to)
+            });
+        let change = self
+            .source
+            .refresh(ticker_store, ticker, timeframe, selection);
         if change == BarChange::Unchanged {
             return false;
         }

@@ -859,6 +859,7 @@ impl IndicatorState {
                 instances: std::sync::Arc::new(self.instances.clone()),
                 basis: data.base_series().map(|series| series.basis()),
                 base_ticker: data.base_ticker(),
+                history_target: data.history_target(),
             });
         }
         self.rebuild.launch()
@@ -1007,8 +1008,15 @@ impl IndicatorState {
         };
         let base_ticker = data.base_ticker();
 
+        let bounds = data.candle_bounds();
+        let pending = |key| {
+            fetch
+                .pending_activity(key, bounds.as_ref().map(std::slice::from_ref))
+                .is_some()
+        };
+
         let trades_block = if let Basis::Time(timeframe) = basis {
-            if fetch.is_pending(FetchKey::Kline {
+            if pending(FetchKey::Kline {
                 ticker: base_ticker,
                 timeframe,
             }) {
@@ -1016,7 +1024,7 @@ impl IndicatorState {
             }
             let definition = instance.kind.definition();
             if definition.uses(IndicatorInputSource::OpenInterest)
-                && fetch.is_pending(FetchKey::OpenInterest {
+                && pending(FetchKey::OpenInterest {
                     ticker: base_ticker,
                     timeframe,
                 })
@@ -1030,7 +1038,7 @@ impl IndicatorState {
         };
 
         trades_block
-            && fetch.is_pending(FetchKey::Trades {
+            && pending(FetchKey::Trades {
                 ticker: base_ticker,
             })
     }

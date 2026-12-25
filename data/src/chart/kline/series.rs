@@ -656,7 +656,7 @@ impl KlineSeries {
         self.data.tick_size()
     }
 
-    fn candles(&self) -> Option<&Candles> {
+    pub(super) fn candles(&self) -> Option<&Candles> {
         match &self.data {
             KlinePlotData::TimeBased(series) => series.candles.as_ref(),
             KlinePlotData::TickBased(_) => None,
@@ -696,6 +696,11 @@ impl KlineSeries {
         self.candles()
             .map_or(0..0, |bars| bars.before(earliest)..bars.through(latest))
     }
+
+    pub fn trade_bounds(&self) -> Option<(UnixMs, UnixMs)> {
+        self.candles().map(Candles::trade_bounds)
+    }
+
     pub fn points(&self) -> KlineSeriesPoints<'_> {
         KlineSeriesPoints {
             series: self,
@@ -962,19 +967,30 @@ impl KlineSeries {
         (visual_index < self.point_count()).then_some(visual_index)
     }
 
-    pub(super) fn refresh_time(&mut self, store: &TickerStore, enabled: bool) -> SeriesChanges {
+    pub(super) fn refresh_time(
+        &mut self,
+        store: &TickerStore,
+        enabled: bool,
+        selection: crate::store::CandleSelection,
+    ) -> SeriesChanges {
         let KlinePlotData::TimeBased(series) = &mut self.data else {
             return SeriesChanges::default();
         };
         let ticker = self.ticker_info;
         let interval = series.interval;
+        let old_bounds = series.candles.as_ref().map(Candles::trade_bounds);
         let old = series.candles.as_ref().map(|c| c.latest);
         let start = series.candles.as_ref().map_or(0, |c| c.len() - 1);
-        let candles = store.refresh_candles(ticker, interval, &mut series.candles);
+        let candles = store.refresh_candles(ticker, interval, selection, &mut series.candles);
 
+        let bounds = series.candles.as_ref().map(Candles::trade_bounds);
         let revision = enabled.then(|| store.trade_revision(ticker));
         let delta = TradeChange::between(series.applied_trade_revision, revision);
-        if candles == BarChange::Unchanged && matches!(delta, TradeChange::Unchanged) {
+
+        if old_bounds == bounds
+            && candles == BarChange::Unchanged
+            && matches!(delta, TradeChange::Unchanged)
+        {
             return SeriesChanges::default();
         }
 
@@ -998,8 +1014,10 @@ impl KlineSeries {
             self.visible_profile_cache = None;
         }
         if let TradeChange::Appended(from) = delta {
-            trades = TradeUpdate::Live;
-            for rows in store.trade_slices_from(ticker, from) {
+            for rows in store.chart_trade_slices(ticker, from, bounds) {
+                if trades == TradeUpdate::Unchanged {
+                    trades = TradeUpdate::Live;
+                }
                 if old.is_some_and(|bar| rows[0].time < bar.time) {
                     trades = TradeUpdate::Historical;
                 }
@@ -1031,6 +1049,8 @@ impl KlineSeries {
         series.applied_trade_revision = revision;
         if rebuild {
             trades = TradeUpdate::Historical;
+        }
+        if rebuild || old_bounds != bounds {
             self.rebuild_trade_study_caches(store, ticker, interval, enabled);
         }
         let changes = SeriesChanges { candles, trades };
@@ -1147,7 +1167,9 @@ impl KlineSeries {
         }
         if enabled && (!self.recurring_profile_caches.is_empty() || self.big_trades_cache.is_some())
         {
-            for trades in store.trade_slices_from(ticker, TradeAnchor::default()) {
+            for trades in
+                store.chart_trade_slices(ticker, TradeAnchor::default(), self.trade_bounds())
+            {
                 for cache in self.recurring_profile_caches.values_mut() {
                     cache.push_slice(trades);
                 }
@@ -1483,8 +1505,12 @@ fn stream_series_trades(
     f: impl FnMut(&[Trade]),
 ) {
     match data {
-        KlinePlotData::TimeBased(_) => store
-            .trade_slices_from(ticker, TradeAnchor::default())
+        KlinePlotData::TimeBased(series) => store
+            .chart_trade_slices(
+                ticker,
+                TradeAnchor::default(),
+                series.candles.as_ref().map(Candles::trade_bounds),
+            )
             .for_each(f),
         KlinePlotData::TickBased(tick) => {
             if let Some(session) = tick.session {

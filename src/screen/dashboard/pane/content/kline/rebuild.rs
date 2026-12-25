@@ -16,6 +16,7 @@ pub(super) struct RebuildSnapshot {
     pub(super) instances: Arc<IndicatorInstanceStore>,
     pub(super) basis: Option<Basis>,
     pub(super) base_ticker: TickerInfo,
+    pub(super) history_target: Option<exchange::UnixMs>,
 }
 
 impl RebuildSnapshot {
@@ -26,6 +27,7 @@ impl RebuildSnapshot {
         active: &[IndicatorInstanceId],
     ) -> bool {
         self.base_ticker == data.base_ticker()
+            && self.history_target == data.history_target()
             && self.basis == data.base_series().map(|series| series.basis())
             && self.active_ids == active
             && self.plan.replay_ids.iter().all(|id| {

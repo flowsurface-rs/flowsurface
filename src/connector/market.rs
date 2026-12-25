@@ -9,7 +9,7 @@ use exchange::{TickerInfo, Timeframe, Trade, UnixMs};
 use iced::Task;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::fetcher::{FetchCoordinator, FetchDemand, FetchEvent, FetchKey, TradeInterest};
+use super::fetcher::{FetchCoordinator, FetchDemand, FetchEvent, FetchKey};
 use super::server::ServerClient;
 
 /// Minimum interval between store maintenance passes (budget enforcement,
@@ -19,6 +19,7 @@ const STORE_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Default)]
 pub struct MarketPolicy {
     pub pinned_tickers: FxHashSet<TickerInfo>,
+    pub kline_streams: FxHashSet<(TickerInfo, Timeframe)>,
     pub trade_streams: FxHashMap<TickerInfo, data::store::TradeRetention>,
     pub historical_trade_tickers: FxHashSet<TickerInfo>,
     pub active_fetch_keys: FxHashSet<FetchKey>,
@@ -37,7 +38,8 @@ impl MarketPolicy {
 
 #[derive(Default)]
 pub struct MaintenanceDemands {
-    pub trade_interests: Vec<TradeInterest>,
+    pub jumps: Vec<Task<FetchEvent>>,
+    pub trade_interests: Vec<super::fetcher::TradeInterest>,
     pub trade_gaps: Vec<FetchDemand>,
     pub kline_timeframes: FxHashMap<TickerInfo, FxHashSet<Timeframe>>,
 }
@@ -159,9 +161,10 @@ impl MarketData {
                 ticker,
                 timeframe,
                 bars,
+                page,
                 ..
             } => {
-                self.store.insert_kline_batch(ticker, timeframe, &bars);
+                self.store.insert_kline_page(ticker, timeframe, page, &bars);
             }
             FetchEvent::Failed { error, .. } => return Some(error),
             _ => {}
@@ -177,6 +180,7 @@ impl MarketData {
     pub fn apply_policy(&mut self, policy: MarketPolicy) {
         self.fetcher.reconcile(&policy.active_fetch_keys);
 
+        self.store.retain_live_kline_streams(&policy.kline_streams);
         self.store.set_trade_streams(policy.trade_streams);
         self.store.set_pinned(policy.pinned_tickers);
         self.store.set_depth_subscriptions(policy.depths);
@@ -190,7 +194,7 @@ impl MarketData {
     pub fn maintain_if_due(
         &mut self,
         now: Instant,
-        collect: impl FnOnce(&TickerStore) -> MaintenanceDemands,
+        collect: impl FnOnce(&TickerStore, &mut FetchCoordinator) -> MaintenanceDemands,
     ) -> Task<FetchEvent> {
         if self
             .last_maintenance
@@ -202,12 +206,13 @@ impl MarketData {
 
         self.store.enforce_budget(None);
 
-        let demands = collect(&self.store);
-        let mut tasks = vec![self.fetcher.dispatch_trade_interests(
+        let demands = collect(&self.store, &mut self.fetcher);
+        let mut tasks = demands.jumps;
+        tasks.push(self.fetcher.maintain_trades(
             &self.store,
             &demands.trade_interests,
             demands.trade_gaps,
-        )];
+        ));
 
         let now_ms = UnixMs::now();
         let mut kline_demands = Vec::new();

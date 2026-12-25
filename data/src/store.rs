@@ -6,7 +6,7 @@ pub use depth::{
     DepthChanges, DepthCursor, DepthHistorySnapshot, DepthHistoryView, DepthProjection,
     DepthReplay, DepthRetention, DepthSubscription, DepthUpdate,
 };
-pub use klines::Candles;
+pub use klines::{CandleSelection, Candles};
 pub(crate) use trades::TradeChange;
 pub use trades::{LiveTradeCursor, TickSessionCursor, TradeAnchor, TradeRetention, TradeRevision};
 
@@ -49,6 +49,12 @@ impl TickerStore {
     pub fn stream_disconnected(&mut self, stream: &StreamKind) {
         if let StreamKind::Trades { ticker_info } = *stream {
             self.break_live_trade_coverage(ticker_info);
+        } else if let StreamKind::Kline {
+            ticker_info,
+            timeframe,
+        } = *stream
+        {
+            self.break_live_kline_coverage(ticker_info, timeframe);
         } else if let Some(subscription) = DepthSubscription::from_stream(stream) {
             self.break_depth_coverage(subscription);
         }

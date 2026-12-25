@@ -31,11 +31,14 @@ impl ProfileKlineSource {
         store: &data::TickerStore,
         ticker: TickerInfo,
         timeframe: Timeframe,
+        selection: data::store::CandleSelection,
     ) -> BarChange {
         let change = match &mut self.applied {
-            Some((old, bars)) if *old == ticker => store.refresh_candles(ticker, timeframe, bars),
+            Some((old, bars)) if *old == ticker => {
+                store.refresh_candles(ticker, timeframe, selection, bars)
+            }
             _ => {
-                self.applied = Some((ticker, store.candles(ticker, timeframe)));
+                self.applied = Some((ticker, store.candles(ticker, timeframe, selection)));
                 BarChange::Reset
             }
         };

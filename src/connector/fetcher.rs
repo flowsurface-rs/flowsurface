@@ -17,40 +17,6 @@ use super::server::ServerClient;
 pub use data::TradeFetchMode;
 pub use data::chart::kline::FetchRange;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TradeInterest {
-    pub ticker: TickerInfo,
-    pub range: (UnixMs, UnixMs),
-}
-
-impl TradeInterest {
-    fn overlaps(&self, ticker: TickerInfo, from: UnixMs, to: UnixMs) -> bool {
-        self.ticker == ticker
-            && from < to
-            && self.range.0 < self.range.1
-            && self.range.0 < to
-            && from < self.range.1
-    }
-
-    pub fn merge(mut interests: Vec<Self>) -> Vec<Self> {
-        interests.retain(|interest| interest.range.0 < interest.range.1);
-        interests.sort_unstable();
-        let mut merged: Vec<TradeInterest> = Vec::new();
-        for interest in interests {
-            if let Some(previous) = merged.last_mut()
-                && previous.ticker == interest.ticker
-                && interest.range.0 <= previous.range.1
-            {
-                previous.range.1 = previous.range.1.max(interest.range.1);
-            } else {
-                merged.push(interest);
-            }
-        }
-
-        merged
-    }
-}
-
 static TRADE_FETCH_MODE: RwLock<TradeFetchMode> = RwLock::new(TradeFetchMode::Off);
 
 const ARROW_LIMIT: usize = 400_000;
@@ -110,12 +76,39 @@ pub struct FetchDemand {
     pub to: UnixMs,
 }
 
+impl FetchDemand {
+    pub fn with_live_tail(self, now: UnixMs) -> impl Iterator<Item = Self> {
+        std::iter::once(self).chain(self.live_tail(now))
+    }
+
+    fn live_tail(self, now: UnixMs) -> Option<Self> {
+        let FetchKey::Kline { ticker, timeframe } = self.key else {
+            return None;
+        };
+        if timeframe == Timeframe::M1 || self.to.floor_to(timeframe) < now.floor_to(timeframe) {
+            return None;
+        }
+        let settled = now.saturating_sub(FetchCoordinator::KLINE_SETTLE_MS);
+        let from = settled.floor_to(timeframe);
+        let to = settled.floor_to(Timeframe::M1);
+        (from < to).then_some(Self {
+            key: FetchKey::Kline {
+                ticker,
+                timeframe: Timeframe::M1,
+            },
+            from,
+            to,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum FetchEvent {
     KlineBatch {
         id: Uuid,
         ticker: TickerInfo,
         timeframe: Timeframe,
+        page: (UnixMs, UnixMs),
         bars: Vec<Kline>,
     },
     KlinesFinished {
@@ -207,12 +200,45 @@ impl FetchEvent {
     }
 }
 
+pub struct TradeInterest {
+    pub pane: Uuid,
+    pub ticker: TickerInfo,
+    pub windows: Vec<(UnixMs, UnixMs)>,
+}
+
+impl TradeInterest {
+    fn owner(
+        interests: &[Self],
+        ticker: TickerInfo,
+        previous: Option<Uuid>,
+        remaining: &[(UnixMs, UnixMs)],
+    ) -> Option<Uuid> {
+        let mut matching = interests.iter().filter(|i| i.ticker == ticker);
+        if let Some(owner) = previous
+            && matching.clone().any(|i| i.pane == owner)
+        {
+            return Some(owner);
+        }
+        matching
+            .find(|i| {
+                remaining.iter().all(|&(from, to)| {
+                    i.windows
+                        .iter()
+                        .any(|&(start, end)| start <= from && to <= end)
+                })
+            })
+            .map(|i| i.pane)
+    }
+}
+
 enum RangeState {
     Pending {
         id: Uuid,
         ranges: Vec<(UnixMs, UnixMs)>,
+        started_from: Option<UnixMs>,
         visible_ranges: Option<Vec<(UnixMs, UnixMs)>>,
         _handle: Handle,
+        trade_owner: Option<Uuid>,
         received_trades: usize,
     },
     NoData {
@@ -224,6 +250,20 @@ enum RangeState {
         to: UnixMs,
         failed_at: UnixMs,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KlineRangeStatus {
+    Pending,
+    Failed,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TradeFetchProgress {
+    pub from: UnixMs,
+    pub to: UnixMs,
+    pub pct: u8,
 }
 
 fn ranges_overlap(ranges: &[(UnixMs, UnixMs)], windows: &[(UnixMs, UnixMs)]) -> bool {
@@ -270,7 +310,7 @@ impl FetchCoordinator {
         let mut tasks = Vec::new();
         let now = UnixMs::now();
 
-        for demand in demands {
+        for demand in demands.into_iter().flat_map(|d| d.with_live_tail(now)) {
             match demand.key {
                 FetchKey::Kline { ticker, timeframe } => {
                     self.dispatch_kline(
@@ -303,46 +343,40 @@ impl FetchCoordinator {
         Task::batch(tasks)
     }
 
-    pub fn dispatch_trade_interests(
+    fn retain_trade_owners(&mut self, interests: &[TradeInterest], fetch_enabled: bool) {
+        for (key, states) in &mut self.entries {
+            if let FetchKey::Trades { ticker } = key {
+                states.retain_mut(|state| match state {
+                    RangeState::Pending {
+                        ranges,
+                        trade_owner,
+                        ..
+                    } => {
+                        *trade_owner =
+                            TradeInterest::owner(interests, *ticker, *trade_owner, ranges);
+                        fetch_enabled && trade_owner.is_some()
+                    }
+                    _ => true,
+                });
+            }
+        }
+    }
+
+    pub fn maintain_trades(
         &mut self,
         store: &TickerStore,
         interests: &[TradeInterest],
         gaps: impl IntoIterator<Item = FetchDemand>,
     ) -> Task<FetchEvent> {
         let fetch_enabled = is_trade_fetch_enabled();
-        let interests = if fetch_enabled { interests } else { &[] };
-        for (key, states) in &mut self.entries {
-            if let FetchKey::Trades { ticker } = key {
-                states.retain(|state| match state {
-                    RangeState::Pending { ranges, .. } => interests.iter().any(|interest| {
-                        ranges
-                            .iter()
-                            .any(|&(from, to)| interest.overlaps(*ticker, from, to))
-                    }),
-                    _ => true,
-                });
-            }
+        self.retain_trade_owners(interests, fetch_enabled);
+        if !fetch_enabled {
+            return Task::none();
         }
-        if fetch_enabled {
-            let clipped: Vec<FetchDemand> = gaps
-                .into_iter()
-                .flat_map(|demand| {
-                    let ticker = demand.key.ticker();
-                    interests.iter().filter_map(move |interest| {
-                        interest
-                            .overlaps(ticker, demand.from, demand.to)
-                            .then_some(FetchDemand {
-                                key: demand.key,
-                                from: demand.from.max(interest.range.0),
-                                to: demand.to.min(interest.range.1),
-                            })
-                    })
-                })
-                .collect();
-            self.dispatch(store, clipped)
-        } else {
-            Task::none()
-        }
+
+        let tasks = self.dispatch(store, gaps);
+        self.retain_trade_owners(interests, true);
+        tasks
     }
 
     fn record_empty(states: &mut Vec<RangeState>, mut from: UnixMs, mut to: UnixMs) {
@@ -494,6 +528,89 @@ impl FetchCoordinator {
         self.pending_activity(key, None).is_some()
     }
 
+    pub fn owns_trade_fetch(&self, ticker: TickerInfo, pane: Uuid) -> bool {
+        self.entries
+            .get(&FetchKey::Trades { ticker })
+            .is_some_and(|states| {
+                states.iter().any(
+                    |s| matches!(s,RangeState::Pending{trade_owner:Some(owner),..} if *owner==pane),
+                )
+            })
+    }
+
+    pub fn trade_fetch_progress(
+        &self,
+        ticker: TickerInfo,
+        windows: Option<&[(UnixMs, UnixMs)]>,
+    ) -> Option<TradeFetchProgress> {
+        let states = self.entries.get(&FetchKey::Trades { ticker })?;
+        states.iter().find_map(|s| match s {
+            RangeState::Pending {
+                ranges,
+                started_from,
+                ..
+            } => {
+                let &(cursor, end) = ranges.first()?;
+                let active = match windows {
+                    Some(windows) => ranges_overlap(ranges, windows),
+                    None => cursor < end,
+                };
+                if !active {
+                    return None;
+                }
+
+                let started = (*started_from)?;
+                let total = end.saturating_diff(started);
+                (total > 0).then(|| {
+                    let done = cursor.saturating_diff(started);
+                    let pct = ((u128::from(done) * 100) / u128::from(total)).min(99) as u8;
+                    TradeFetchProgress {
+                        from: started,
+                        to: end,
+                        pct,
+                    }
+                })
+            }
+            _ => None,
+        })
+    }
+
+    pub fn is_kline_settled(timeframe: Timeframe, target: UnixMs, now: UnixMs) -> bool {
+        target.offset_by_timeframe(timeframe, 1) <= now.saturating_sub(Self::KLINE_SETTLE_MS)
+    }
+
+    pub fn kline_range_status(
+        &self,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+        target: UnixMs,
+    ) -> KlineRangeStatus {
+        let end = target.offset_by_timeframe(timeframe, 1);
+        let now = UnixMs::now();
+        let mut status = KlineRangeStatus::Idle;
+        let tail = timeframe != Timeframe::M1 && end > now.saturating_sub(Self::KLINE_SETTLE_MS);
+
+        for timeframe in [timeframe].into_iter().chain(tail.then_some(Timeframe::M1)) {
+            let key = FetchKey::Kline { ticker, timeframe };
+            for state in self.entries.get(&key).into_iter().flatten() {
+                match state {
+                    RangeState::Pending { ranges, .. }
+                        if ranges_overlap(ranges, &[(target, end)]) =>
+                    {
+                        return KlineRangeStatus::Pending;
+                    }
+                    RangeState::Failed { from, to, .. }
+                        if *from < end && *to > target && !Self::is_expired_failed(state, now) =>
+                    {
+                        status = KlineRangeStatus::Failed
+                    }
+                    _ => {}
+                }
+            }
+        }
+        status
+    }
+
     pub fn defer_ranges(&mut self, key: FetchKey, ranges: Vec<(UnixMs, UnixMs)>) {
         if !ranges.is_empty() {
             let failed_at = UnixMs::now();
@@ -516,14 +633,17 @@ impl FetchCoordinator {
         visible_ranges: Option<Vec<(UnixMs, UnixMs)>>,
         handle: Handle,
     ) {
+        let started_from = ranges.first().map(|&(from, _)| from);
         self.entries
             .entry(key)
             .or_default()
             .push(RangeState::Pending {
                 id,
                 ranges,
+                started_from,
                 visible_ranges,
                 _handle: handle.abort_on_drop(),
+                trade_owner: None,
                 received_trades: 0,
             });
     }
@@ -548,6 +668,27 @@ impl FetchCoordinator {
         }
     }
 
+    fn subtract_interval(
+        remaining: Vec<(UnixMs, UnixMs)>,
+        b_from: UnixMs,
+        b_to: UnixMs,
+    ) -> Vec<(UnixMs, UnixMs)> {
+        let mut next = Vec::with_capacity(remaining.len());
+        for (r_from, r_to) in remaining {
+            if r_to <= b_from || r_from >= b_to {
+                next.push((r_from, r_to));
+            } else {
+                if r_from < b_from {
+                    next.push((r_from, b_from));
+                }
+                if r_to > b_to {
+                    next.push((b_to, r_to));
+                }
+            }
+        }
+        next
+    }
+
     fn subtract_tracked(
         &mut self,
         key: FetchKey,
@@ -570,23 +711,87 @@ impl FetchCoordinator {
                 }
             };
             for &(b_from, b_to) in tracked {
-                let mut next = Vec::with_capacity(remaining.len());
-                for (r_from, r_to) in remaining {
-                    if r_to <= b_from || r_from >= b_to {
-                        next.push((r_from, r_to));
-                    } else {
-                        if r_from < b_from {
-                            next.push((r_from, b_from));
-                        }
-                        if r_to > b_to {
-                            next.push((b_to, r_to));
-                        }
-                    }
-                }
-                remaining = next;
+                remaining = Self::subtract_interval(remaining, b_from, b_to);
             }
         }
         remaining
+    }
+
+    fn unsupported_trade_fetch(&self, ticker: TickerInfo) -> Option<UnsupportedTradeFetch> {
+        if self.server.is_some() {
+            return None;
+        }
+
+        let is_binance = matches!(
+            ticker.exchange(),
+            Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
+        );
+        if trade_fetch_mode() == TradeFetchMode::Server {
+            Some(UnsupportedTradeFetch::MissingServer)
+        } else if !is_binance {
+            Some(UnsupportedTradeFetch::UnsupportedExchange(
+                ticker.exchange(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn supports_trade_fetch(&self, ticker: TickerInfo) -> bool {
+        self.unsupported_trade_fetch(ticker).is_none()
+    }
+
+    pub fn unfulfilled_trade_gap(
+        &self,
+        store: &TickerStore,
+        ticker: TickerInfo,
+        windows: &[(UnixMs, UnixMs)],
+    ) -> Option<(UnixMs, UnixMs)> {
+        if !self.supports_trade_fetch(ticker) {
+            return None;
+        }
+
+        let now = UnixMs::now();
+        let ceiling = Self::trade_ceiling(store, ticker, now);
+        let states = self.entries.get(&FetchKey::Trades { ticker });
+
+        for &(from, to) in windows {
+            let to = to.min(ceiling);
+            if from >= to {
+                continue;
+            }
+
+            let mut remaining = vec![(from, to)];
+            if let Some(states) = states {
+                for state in states {
+                    match *state {
+                        RangeState::NoData {
+                            from: b_from,
+                            to: b_to,
+                        } => {
+                            remaining = Self::subtract_interval(remaining, b_from, b_to);
+                        }
+                        RangeState::Failed {
+                            from: b_from,
+                            to: b_to,
+                            ..
+                        } if !Self::is_expired_failed(state, now) => {
+                            remaining = Self::subtract_interval(remaining, b_from, b_to);
+                        }
+                        RangeState::Pending { .. } | RangeState::Failed { .. } => {}
+                    }
+                }
+            }
+
+            for (r_from, r_to) in remaining {
+                if let Some((g_from, g_to)) = store.first_fetchable_trade_gap(ticker, r_from, r_to)
+                    && g_from < g_to
+                {
+                    return Some((g_from, g_to));
+                }
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -612,51 +817,6 @@ impl FetchCoordinator {
                 self.spawn_kline_ranges(store, ticker, timeframe, to_fetch, tasks);
             }
         }
-
-        let tail = self.missing_live_1m_tail(store, ticker, timeframe, raw_to, now, settled);
-        self.dispatch_m1_tail(store, ticker, tail, now, tasks);
-    }
-
-    fn missing_live_1m_tail(
-        &self,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        timeframe: Timeframe,
-        to: UnixMs,
-        now: UnixMs,
-        settled: UnixMs,
-    ) -> Vec<(UnixMs, UnixMs)> {
-        if timeframe == Timeframe::M1 {
-            return Vec::new();
-        }
-
-        let current_bucket = now.floor_to(timeframe);
-        let bucket_start = settled.floor_to(timeframe);
-        let settled_1m = settled.floor_to(Timeframe::M1);
-        if to.floor_to(timeframe) < current_bucket || bucket_start >= settled_1m {
-            return Vec::new();
-        }
-
-        store.missing_kline_ranges(ticker, Timeframe::M1, bucket_start, settled_1m)
-    }
-
-    fn dispatch_m1_tail(
-        &mut self,
-        store: &TickerStore,
-        ticker: TickerInfo,
-        missing: Vec<(UnixMs, UnixMs)>,
-        now: UnixMs,
-        tasks: &mut Vec<Task<FetchEvent>>,
-    ) {
-        if missing.is_empty() {
-            return;
-        }
-        let timeframe = Timeframe::M1;
-        let key = FetchKey::Kline { ticker, timeframe };
-        let ranges = self.subtract_tracked(key, missing, now);
-        if !ranges.is_empty() {
-            self.spawn_kline_ranges(store, ticker, timeframe, ranges, tasks);
-        }
     }
 
     fn spawn_kline_ranges(
@@ -679,7 +839,8 @@ impl FetchCoordinator {
         let (task, handle) = Task::sip(
             fetch_klines_ranges(handles, ticker, timeframe, ranges),
             move |progress| match progress {
-                KlineRangeProgress::Page(bars) => FetchEvent::KlineBatch {
+                KlineRangeProgress::Page(page, bars) => FetchEvent::KlineBatch {
+                    page,
                     id,
                     ticker,
                     timeframe,
@@ -797,6 +958,61 @@ impl FetchCoordinator {
         tasks.push(task);
     }
 
+    fn trade_ceiling(store: &TickerStore, ticker: TickerInfo, now: UnixMs) -> UnixMs {
+        if store.has_live_trade_coverage(ticker) {
+            now
+        } else {
+            now.saturating_sub(Self::TRADE_SETTLE_MS)
+                .floor_to(Timeframe::M1)
+        }
+    }
+
+    pub fn manual_trade_gaps(
+        &mut self,
+        store: &TickerStore,
+        ticker: TickerInfo,
+        windows: &[(UnixMs, UnixMs)],
+        requested_at: UnixMs,
+    ) -> Result<Vec<FetchDemand>, &'static str> {
+        let key = FetchKey::Trades { ticker };
+        let ceiling = Self::trade_ceiling(store, ticker, requested_at);
+        let gaps: Vec<_> = windows
+            .iter()
+            .filter_map(|&(from, to)| {
+                let (from, to) = store.first_fetchable_trade_gap(ticker, from, to.min(ceiling))?;
+                Some(FetchDemand { key, from, to })
+            })
+            .collect();
+        if gaps.is_empty() {
+            return Ok(gaps);
+        }
+
+        if !self.check_trade_fetch_support(ticker) {
+            return Err("Trade history unavailable. Check Network settings.");
+        }
+
+        if let Some(states) = self.entries.get_mut(&key) {
+            for state in states.iter() {
+                if let RangeState::Failed {
+                    from,
+                    to,
+                    failed_at,
+                } = state
+                    && ranges_overlap(&[(*from, *to)], windows)
+                    && *failed_at >= requested_at
+                {
+                    return Err("Trade fetch failed. Load again to retry.");
+                }
+            }
+            // A new manual request can retry before the automatic backoff expires.
+            states.retain(|state| match state {
+                RangeState::Failed { from, to, .. } => !ranges_overlap(&[(*from, *to)], windows),
+                _ => true,
+            });
+        }
+        Ok(gaps)
+    }
+
     fn dispatch_trades(
         &mut self,
         store: &TickerStore,
@@ -806,13 +1022,7 @@ impl FetchCoordinator {
         now: UnixMs,
         tasks: &mut Vec<Task<FetchEvent>>,
     ) {
-        let ceiling = if store.has_live_trade_coverage(ticker) {
-            now
-        } else {
-            now.saturating_sub(Self::TRADE_SETTLE_MS)
-                .floor_to(Timeframe::M1)
-        };
-        let to = to.min(ceiling);
+        let to = to.min(Self::trade_ceiling(store, ticker, now));
         if from >= to {
             return;
         }
@@ -830,7 +1040,7 @@ impl FetchCoordinator {
             return;
         };
 
-        if !self.check_trade_fetch_support(ticker, self.server.is_some()) {
+        if !self.check_trade_fetch_support(ticker) {
             return;
         }
 
@@ -872,28 +1082,15 @@ impl FetchCoordinator {
         tasks.push(task);
     }
 
-    fn check_trade_fetch_support(&mut self, ticker: TickerInfo, has_server: bool) -> bool {
-        if has_server {
-            self.warned_unsupported_trades
-                .remove(&UnsupportedTradeFetch::MissingServer);
-            return true;
-        }
-        let is_binance = matches!(
-            ticker.exchange(),
-            Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
-        );
-        let reason = if trade_fetch_mode() == TradeFetchMode::Server {
-            Some(UnsupportedTradeFetch::MissingServer)
-        } else if !is_binance {
-            Some(UnsupportedTradeFetch::UnsupportedExchange(
-                ticker.exchange(),
-            ))
-        } else {
-            None
-        };
-        let Some(reason) = reason else {
+    fn check_trade_fetch_support(&mut self, ticker: TickerInfo) -> bool {
+        let Some(reason) = self.unsupported_trade_fetch(ticker) else {
+            if self.server.is_some() {
+                self.warned_unsupported_trades
+                    .remove(&UnsupportedTradeFetch::MissingServer);
+            }
             return true;
         };
+
         if self.warned_unsupported_trades.insert(reason) {
             match reason {
                 UnsupportedTradeFetch::MissingServer => log::error!(
@@ -909,7 +1106,7 @@ impl FetchCoordinator {
 }
 
 enum KlineRangeProgress {
-    Page(Vec<Kline>),
+    Page((UnixMs, UnixMs), Vec<Kline>),
     RangeFinished {
         from: UnixMs,
         to: UnixMs,
@@ -940,10 +1137,10 @@ fn fetch_klines_ranges(
                         "Kline page did not cover the requested interval".to_string(),
                     ));
                 }
-                if !page.data.is_empty() {
-                    range_has_data = true;
-                    progress.send(KlineRangeProgress::Page(page.data)).await;
-                }
+                range_has_data |= !page.data.is_empty();
+                progress
+                    .send(KlineRangeProgress::Page((start, end), page.data))
+                    .await;
                 end = start;
             }
 

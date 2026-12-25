@@ -286,12 +286,6 @@ impl Dashboard {
                         .unwrap_or_else(Task::none);
                     return (task, None);
                 }
-                pane::Message::SyncKlineSettings(pane) => {
-                    return (
-                        self.sync_kline_settings(main_window.id, window, pane, ticker_store),
-                        None,
-                    );
-                }
                 pane::Message::PaneEvent(pane, event) => {
                     use crate::widget::chart::heatmap::Message as HeatmapMessage;
 
@@ -822,6 +816,13 @@ impl Dashboard {
         for (_, _, pane) in self.iter_all_panes(main_window) {
             for stream in pane.streams.ready_iter().into_iter().flatten() {
                 policy.pinned_tickers.insert(stream.ticker_info());
+                if let StreamKind::Kline {
+                    ticker_info,
+                    timeframe,
+                } = *stream
+                {
+                    policy.kline_streams.insert((ticker_info, timeframe));
+                }
                 if let StreamKind::Trades { ticker_info } = *stream {
                     let retention = policy.trade_streams.entry(ticker_info).or_default();
                     if matches!(pane.content, pane::Content::Kline { .. }) {
@@ -845,56 +846,34 @@ impl Dashboard {
     }
 
     pub fn maintenance_demands(
-        &self,
+        &mut self,
         store: &data::TickerStore,
+        fetcher: &mut fetcher::FetchCoordinator,
         main_window: window::Id,
+        basis_changed: &mut bool,
     ) -> crate::connector::market::MaintenanceDemands {
-        crate::connector::market::MaintenanceDemands {
-            trade_interests: self.trade_fetch_interests(main_window),
-            trade_gaps: self.trade_fetch_demands(
-                store,
-                main_window,
-                fetcher::is_trade_fetch_enabled(),
-            ),
-            kline_timeframes: self.all_active_kline_timeframes(main_window),
-        }
-    }
-
-    fn trade_fetch_interests(&self, main_window: window::Id) -> Vec<fetcher::TradeInterest> {
-        fetcher::TradeInterest::merge(
-            self.iter_all_panes(main_window)
-                .flat_map(|(_, _, state)| match &state.content {
-                    pane::Content::Kline {
-                        chart: Some(chart), ..
-                    } => chart.trade_fetch_interests(),
-                    _ => Vec::new(),
-                })
-                .collect(),
-        )
-    }
-
-    fn trade_fetch_demands(
-        &self,
-        store: &data::TickerStore,
-        main_window: window::Id,
-        fetch_enabled: bool,
-    ) -> Vec<FetchDemand> {
-        if !fetch_enabled {
-            return Vec::new();
-        }
         let maximized = self.panes.maximized();
-        self.iter_all_panes(main_window)
-            .filter(|(window, pane, _)| {
-                *window != main_window || maximized.is_none_or(|visible| *pane == visible)
-            })
-            .filter_map(|(_, _, state)| match &state.content {
-                pane::Content::Kline {
-                    chart: Some(chart), ..
-                } => Some(chart),
-                _ => None,
-            })
-            .flat_map(|chart| chart.trade_fetch_demands(store))
-            .collect()
+        let mut demands = crate::connector::market::MaintenanceDemands {
+            kline_timeframes: self.all_active_kline_timeframes(main_window),
+            ..Default::default()
+        };
+        for (window, pane, state) in self.iter_all_panes_mut(main_window) {
+            if let pane::Content::Kline {
+                chart: Some(chart), ..
+            } = &mut state.content
+            {
+                let visible = window != main_window || maximized.is_none_or(|id| id == pane);
+                let previous = chart.basis();
+                chart.maintain_jump(store, fetcher, &mut demands.jumps);
+                chart.collect_trade_history(store, fetcher, visible, &mut demands);
+                let current = chart.basis();
+                if previous != current {
+                    state.finish_basis_jump(current);
+                    *basis_changed = true;
+                }
+            }
+        }
+        demands
     }
 
     fn active_fetch_keys(&self, main_window: window::Id) -> rustc_hash::FxHashSet<FetchKey> {
@@ -1295,6 +1274,15 @@ impl Dashboard {
                 None,
             ),
             Some(pane::Effect::FocusWidget(id)) => (iced::widget::operation::focus(id), None),
+            Some(pane::Effect::ScrollWidgets(targets)) => (
+                Task::batch(targets.into_iter().map(|(id, y)| {
+                    iced::widget::operation::scroll_to(
+                        id,
+                        iced::widget::operation::AbsoluteOffset { x: 0.0, y },
+                    )
+                })),
+                None,
+            ),
             Some(pane::Effect::OpenNetworkSettings) => {
                 (Task::none(), Some(Event::OpenNetworkSettings))
             }
@@ -1314,29 +1302,6 @@ impl Dashboard {
             },
             None => (Task::none(), None),
         }
-    }
-
-    fn sync_kline_settings(
-        &mut self,
-        main_window: window::Id,
-        source_window: window::Id,
-        source_pane: pane_grid::Pane,
-        ticker_store: &data::TickerStore,
-    ) -> Task<Message> {
-        let Some(source) = self.get_pane(main_window, source_window, source_pane) else {
-            return Task::none();
-        };
-        let Some(snapshot) = source.settings_snapshot() else {
-            return Task::none();
-        };
-
-        let update = self.apply_settings_snapshot_where(
-            main_window,
-            &snapshot,
-            ticker_store,
-            |_, _, state| matches!(state.content, pane::Content::Kline { chart: Some(_), .. }),
-        );
-        self.refresh_chart_data(main_window, update)
     }
 
     pub(crate) fn refresh_streams(&mut self, main_window: window::Id) -> Task<Message> {

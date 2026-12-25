@@ -17,6 +17,7 @@ pub(super) enum TpoSourceIdentity {
     Trades {
         revision: Option<TradeRevision>,
         session: Option<TickSessionCursor>,
+        bounds: Option<(UnixMs, UnixMs)>,
     },
 }
 
@@ -26,6 +27,7 @@ impl TpoSourceIdentity {
         Self::Trades {
             revision: series.and_then(|s| s.trade_revision()),
             session: series.and_then(|s| s.tick_cursor()),
+            bounds: series.and_then(|s| s.trade_bounds()),
         }
     }
 }
@@ -45,13 +47,15 @@ fn identity_forces_full(previous: &TpoSourceIdentity, next: &TpoSourceIdentity) 
         (
             TpoSourceIdentity::Trades {
                 revision: Some(a),
+                bounds: old,
                 session: None,
             },
             TpoSourceIdentity::Trades {
                 revision: Some(b),
+                bounds: new,
                 session: None,
             },
-        ) => !a.is_same_generation(*b),
+        ) => old != new || !a.is_same_generation(*b),
         (
             TpoSourceIdentity::Trades {
                 session: Some(a), ..
@@ -267,7 +271,9 @@ impl TpoState {
                     cache.append(slice);
                 }
             } else if revision.is_some() {
-                for slice in store.trade_slices_from(ticker, Default::default()) {
+                for slice in
+                    store.chart_trade_slices(ticker, Default::default(), series.trade_bounds())
+                {
                     cache.append(slice);
                 }
             }
@@ -288,7 +294,7 @@ impl TpoState {
             && previous.and_then(TradeRevision::tail) != revision.and_then(TradeRevision::tail)
         {
             let from = previous.and_then(TradeRevision::tail).unwrap_or_default();
-            for rows in store.trade_slices_from(ticker, from) {
+            for rows in store.chart_trade_slices(ticker, from, series.trade_bounds()) {
                 self.append_trades(rows);
             }
         }

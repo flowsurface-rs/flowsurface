@@ -61,6 +61,7 @@ pub enum Effect {
     CrosshairMoved(Option<LinkedCrosshair>),
     SwitchTickersInGroup(TickerInfo),
     FocusWidget(iced::widget::Id),
+    ScrollWidgets(Vec<(iced::widget::Id, f32)>),
     OpenUrl(String),
     OpenNetworkSettings,
     SharedChartResources(Box<ChartResourcesMessage>),
@@ -117,7 +118,6 @@ pub enum Message {
     SwitchLinkGroup(pane_grid::Pane, Option<LinkGroup>),
     VisualConfigChanged(pane_grid::Pane, VisualConfig, bool),
     ToggleInspector(pane_grid::Pane, InspectorPage),
-    SyncKlineSettings(pane_grid::Pane),
     CrosshairMoved(pane_grid::Pane, Option<LinkedCrosshair>),
     PaneEvent(pane_grid::Pane, Event),
 }
@@ -221,6 +221,12 @@ impl State {
             modifier.update_kind_with_basis(basis);
         }
         if current == basis {
+            if let Content::Kline {
+                chart: Some(chart), ..
+            } = &mut self.content
+            {
+                chart.cancel_jump();
+            }
             return ChartDataUpdate::default();
         }
         self.settings.selected_basis = Some(basis);
@@ -258,10 +264,19 @@ impl State {
             return ChartDataUpdate::default();
         };
         let update = chart.apply_command(ChartCommand::SetBasis(basis), store);
+        let applied = chart.basis();
         ChartDataUpdate {
             demands: update.demands,
-            streams_changed: self.sync_kline_streams(),
+            streams_changed: self.finish_basis_jump(applied),
         }
+    }
+
+    pub(in crate::screen::dashboard) fn finish_basis_jump(&mut self, basis: Basis) -> bool {
+        self.settings.selected_basis = Some(basis);
+        if let Some(Modal::StreamModifier(modifier)) = &mut self.modal {
+            modifier.update_kind_with_basis(basis);
+        }
+        self.sync_kline_streams()
     }
 
     fn sync_kline_streams(&mut self) -> bool {
@@ -790,7 +805,7 @@ impl State {
             id,
             compact_controls,
             tickers_table,
-            chart_resources,
+            self.inspector_view(id, chart_resources, timezone, fetch_coordinator),
             link_settings,
         );
 
@@ -1187,6 +1202,8 @@ impl State {
         &'a self,
         pane: pane_grid::Pane,
         chart_resources: &'a SharedChartResources,
+        timezone: UserTimezone,
+        fetcher: &'a fetcher::FetchCoordinator,
     ) -> Option<Element<'a, Message>> {
         let page = self.inspector?;
         if !self.supports_inspector(page) {
@@ -1215,8 +1232,15 @@ impl State {
                 header,
                 rule::horizontal(1.0).style(style::split_ruler),
                 responsive(move |size| {
-                    self.inspector_body_view(pane, page, size.height, chart_resources)
-                        .unwrap_or_else(|| column![].into())
+                    self.inspector_body_view(
+                        pane,
+                        page,
+                        size.height,
+                        chart_resources,
+                        timezone,
+                        fetcher,
+                    )
+                    .unwrap_or_else(|| column![].into())
                 }),
             ])
             .width(240)
@@ -1233,10 +1257,12 @@ impl State {
         page: InspectorPage,
         available_height: f32,
         chart_resources: &'a SharedChartResources,
+        timezone: UserTimezone,
+        fetcher: &'a fetcher::FetchCoordinator,
     ) -> Option<Element<'a, Message>> {
         match page {
             InspectorPage::PaneSettings => Some(
-                self.pane_settings_content(pane, chart_resources)?
+                self.pane_settings_content(pane, chart_resources, timezone, fetcher)?
                     .into_page(available_height),
             ),
             InspectorPage::Indicators => self
@@ -1351,10 +1377,10 @@ impl State {
         pane: pane_grid::Pane,
         compact_controls: Option<Element<'a, Message>>,
         tickers_table: &'a TickersTable,
-        chart_resources: &'a SharedChartResources,
+        inspector: Option<Element<'a, Message>>,
         link_settings: LinkSettings,
     ) -> Element<'a, Message> {
-        let base = if let Some(inspector) = self.inspector_view(pane, chart_resources) {
+        let base = if let Some(inspector) = inspector {
             row![
                 base,
                 rule::vertical(1.0).style(style::split_ruler),
@@ -1495,11 +1521,15 @@ impl State {
         &'a self,
         pane: pane_grid::Pane,
         chart_resources: &'a SharedChartResources,
+        timezone: UserTimezone,
+        fetcher: &'a fetcher::FetchCoordinator,
     ) -> Option<InspectorContent<'a, Message>> {
         let mut content = self.content.pane_settings_content(
             pane,
             self.stream_pair(),
             self.settings.selected_basis,
+            timezone,
+            fetcher,
         )?;
         if let Content::Kline {
             chart: Some(chart), ..
@@ -1590,6 +1620,7 @@ impl State {
             KlineAction::OpenNetworkSettings => Effect::OpenNetworkSettings,
             KlineAction::OpenUrl(url) => Effect::OpenUrl(url),
             KlineAction::FocusWidget(id) => Effect::FocusWidget(id),
+            KlineAction::ScrollWidgets(targets) => Effect::ScrollWidgets(targets),
             KlineAction::SharedChartResources(message) => Effect::SharedChartResources(message),
         });
         let streams_changed = self.sync_kline_streams();

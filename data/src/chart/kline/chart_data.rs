@@ -5,8 +5,8 @@ use super::{
     IndicatorInstanceId, IndicatorInstanceStore, KlineStudy, LineStrokeStyle, MIN_LINE_WIDTH,
     SeriesColor, StudyDataSource, ThemeAccent,
 };
-use crate::TickerStore;
 use crate::chart::Basis;
+use crate::{TickerStore, store::CandleSelection};
 use exchange::{TickMultiplier, TickerInfo, Timeframe, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
@@ -43,6 +43,7 @@ pub struct DataRequirements {
 }
 
 pub struct KlineData {
+    selection: CandleSelection,
     series: Vec<KlineSeries>,
     oi: Option<crate::store::DirectOiSeries>,
     indicator_host: IndicatorHost,
@@ -55,6 +56,7 @@ pub struct KlineData {
 impl KlineData {
     pub fn new(base_ticker: TickerInfo, tick_multiplier: TickMultiplier) -> Self {
         Self {
+            selection: CandleSelection::Live,
             series: Vec::new(),
             oi: None,
             indicator_host: IndicatorHost::default(),
@@ -379,13 +381,30 @@ impl KlineData {
             .expect("indicator frame requires a base series");
         // Open interest is an as-of input; plot offsets are presentation metadata.
         let open_interest = match basis {
-            Basis::Time(_) => self
-                .oi
-                .as_ref()
-                .and_then(|oi| oi.values.range(..=time).next_back().map(|(_, v)| *v)),
+            Basis::Time(_) => self.oi.as_ref().and_then(|oi| {
+                oi.values
+                    .range(self.candle_bounds()?.0..=time)
+                    .next_back()
+                    .map(|(_, v)| *v)
+            }),
             Basis::Tick(_) => None,
         };
         base_series.indicator_frame(index, time, open_interest, trade_data_enabled)
+    }
+
+    pub fn select_history(&mut self, target: Option<UnixMs>) {
+        self.selection = target.map_or(CandleSelection::Live, CandleSelection::Historical);
+    }
+
+    pub fn history_target(&self) -> Option<UnixMs> {
+        match self.selection {
+            CandleSelection::Historical(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn candle_bounds(&self) -> Option<(UnixMs, UnixMs)> {
+        self.base_series()?.candles().map(|bars| bars.bounds())
     }
 
     pub fn refresh(
@@ -403,8 +422,15 @@ impl KlineData {
         };
         changes.oi = self.oi.as_ref().map(|v| v.rev) != oi.as_ref().map(|v| v.rev);
         self.oi = oi;
+
         let mut clear = false;
-        for series in &mut self.series {
+        let mut selection = self.selection;
+        let base = self.series_index.get(&self.base_ticker).copied();
+        for index in base
+            .into_iter()
+            .chain((0..self.series.len()).filter(|i| Some(*i) != base))
+        {
+            let series = &mut self.series[index];
             let ticker = series.ticker_info;
             if series.basis() != basis {
                 series.set_aggregation_basis(basis, store);
@@ -412,18 +438,25 @@ impl KlineData {
             }
             series.set_tick_size(self.tick_multiplier.multiply_with_min_tick_step(ticker));
             let update = match basis {
-                Basis::Time(_) => {
-                    series.refresh_time(store, ticker == self.base_ticker && requirements.trades)
-                }
+                Basis::Time(_) => series.refresh_time(
+                    store,
+                    ticker == self.base_ticker && requirements.trades,
+                    selection,
+                ),
                 Basis::Tick(_) => series.refresh_ticks(store),
             };
             if ticker == self.base_ticker {
+                if let Some(bars) = series.candles() {
+                    let (from, to) = bars.bounds();
+                    selection = CandleSelection::Within(from, to);
+                }
                 clear |= update.candles == BarChange::Reset;
                 changes.base = update;
             } else if !changes.comparisons.historical() && update != SeriesChanges::default() {
                 changes.comparisons = update;
             }
         }
+
         if clear {
             self.clear_indicator_outputs();
         } else if let BarChange::Remapped(mapping) = &changes.base.candles {

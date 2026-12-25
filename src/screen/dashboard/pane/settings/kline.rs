@@ -1,11 +1,13 @@
 use crate::screen::dashboard::pane::content::kline::{Message, SettingsMessage};
+use crate::style::{self, Icon, icon_text};
 use crate::tooltip;
 use crate::widget::inspector::{InspectorContent, InspectorSection};
 use data::chart::kline::LegendVisibility;
 use iced::{
-    Length,
+    Alignment, Length,
     widget::{
-        button, checkbox, column, container, pick_list, text, tooltip::Position as TooltipPosition,
+        button, checkbox, column, container, pick_list, row, space, text,
+        tooltip::Position as TooltipPosition,
     },
 };
 
@@ -13,6 +15,8 @@ pub fn kline_cfg_view(
     trade_data_enabled: bool,
     legend_visibility: LegendVisibility,
     trade_data_lock_reason: Option<&'static str>,
+    jump_to_date: Option<iced::Element<'static, Message>>,
+    history: Option<iced::Element<'static, Message>>,
 ) -> InspectorContent<'static, Message> {
     let trade_data_enabled_checkbox = {
         let cb = checkbox(trade_data_enabled)
@@ -30,15 +34,43 @@ pub fn kline_cfg_view(
             TooltipPosition::Left,
         )
     };
-    let mut trade_data_setting = column![trade_data_enabled_checkbox].spacing(4);
-    if trade_data_enabled {
-        trade_data_setting = trade_data_setting
-            .push(
-                text("Live trade data is enabled.\n\nHistorical trade data depends on your network settings.")
-                    .size(crate::style::text_size::SMALL),
-            )
-            .push(button("Open Network settings").on_press(Message::OpenNetworkSettings));
+    let network_settings_button = tooltip(
+        button(icon_text(Icon::Cog, 12))
+            .padding([3, 4])
+            .style(|theme, status| style::button::transparent(theme, status, false))
+            .on_press(Message::OpenNetworkSettings),
+        Some("Network settings"),
+        TooltipPosition::Left,
+    );
+    let trade_data_header = row![
+        trade_data_enabled_checkbox,
+        space::horizontal(),
+        network_settings_button,
+    ]
+    .width(Length::Fill)
+    .align_y(Alignment::Center);
+
+    let card = |content: iced::Element<'static, Message>| {
+        container(content)
+            .width(Length::Fill)
+            .padding(8)
+            .style(style::inspector_control)
+    };
+    let mut data_section = column![].spacing(8);
+    if let Some(jump) = jump_to_date {
+        data_section = data_section.push(card(jump));
     }
+
+    let mut trade_data_setting = column![trade_data_header].spacing(10);
+    if trade_data_enabled {
+        let history = history.unwrap_or_else(|| {
+            text("Live trade data is enabled.\n\nHistorical trade data depends on your network settings.")
+                .size(style::text_size::SMALL)
+                .into()
+        });
+        trade_data_setting = trade_data_setting.push(history);
+    }
+    data_section = data_section.push(card(trade_data_setting.into()));
 
     let legend_picklist = tooltip(
         pick_list(
@@ -52,14 +84,7 @@ pub fn kline_cfg_view(
     );
 
     InspectorContent::new(vec![
-        InspectorSection::titled(
-            "Data",
-            container(trade_data_setting)
-                .width(Length::Fill)
-                .padding(8)
-                .style(crate::style::inspector_control),
-        )
-        .with_modal_container(),
+        InspectorSection::titled("Data", data_section).with_modal_container(),
         InspectorSection::titled("Legend visibility", legend_picklist).with_modal_container(),
     ])
 }
