@@ -1805,6 +1805,7 @@ impl InspectorState {
     pub(super) fn has_open_picker(&self) -> bool {
         self.data.pickers.has_active_interaction()
     }
+
     pub(super) fn contextual_title(&self, context: SettingsContext<'_>) -> Option<String> {
         self.target.contextual_title(context)
     }
@@ -2376,7 +2377,6 @@ impl DataSettingsState {
         trade_status: Option<super::TradeFetchStatus>,
     ) -> Element<'static, ChartMessage> {
         use super::{ManualHistory, TradeHistoryMode};
-        use iced::widget::{radio, space};
 
         let zone_label = match zone {
             data::UserTimezone::Utc => "UTC",

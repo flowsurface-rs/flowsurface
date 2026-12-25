@@ -87,7 +87,6 @@ enum PickerStage {
     CalendarMonths { year: i32 },
     CalendarYears { start_year: i32 },
     Time,
-    Editing,
 }
 
 impl PickerStage {
@@ -217,9 +216,6 @@ impl<F: Copy + PartialEq> PickerState<F> {
     }
 
     pub fn clear_draft(&mut self, field: F) {
-        if self.active_stage(field) == Some(PickerStage::Editing) {
-            self.active = None;
-        }
         self.drafts.retain(|(f, _)| *f != field);
     }
 
@@ -234,7 +230,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
     fn set_draft(&mut self, field: F, draft: TimeDraft) {
         self.clear_draft(field);
         self.drafts.push((field, draft));
-        self.active = Some((field, PickerStage::Editing));
+        self.active = None;
     }
 
     fn active_stage(&self, field: F) -> Option<PickerStage> {
@@ -262,6 +258,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
     ) -> PickerUpdate {
         let timeframe = effective_timeframe(timeframe);
         let mut update = PickerUpdate::default();
+
         match msg {
             Message::ToggleDate => {
                 self.clear_all_drafts();
@@ -286,12 +283,14 @@ impl<F: Copy + PartialEq> PickerState<F> {
                     return update;
                 }
                 self.clear_all_drafts();
+
                 if self.active_stage(field) == Some(PickerStage::Time) {
                     self.active = None;
                 } else {
                     self.active = Some((field, PickerStage::Time));
                     let date = bounds.anchor_date(current, zone);
                     let choices = TimeChoices::new(date, timeframe, zone, current);
+
                     if uses_hour_minute_columns(timeframe) {
                         update
                             .scroll_to
@@ -370,6 +369,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 } else {
                     return update;
                 };
+
                 let date = bounds.anchor_date(current, zone);
                 let raw = text.trim();
                 let feedback = if !submit && is_incomplete_time(raw) {
@@ -384,9 +384,6 @@ impl<F: Copy + PartialEq> PickerState<F> {
                                 ))
                             } else if submit || (snapped == ts && raw == text) {
                                 self.clear_draft(field);
-                                if submit && self.active_stage(field).is_some() {
-                                    self.close_panel();
-                                }
                                 update.committed = Some(snapped);
                                 return update;
                             } else {
@@ -399,9 +396,11 @@ impl<F: Copy + PartialEq> PickerState<F> {
                         Err(err) => Some(DraftFeedback::Error(err.to_owned())),
                     }
                 };
+
                 self.set_draft(field, TimeDraft { text, feedback });
             }
         }
+
         update
     }
 
@@ -574,7 +573,6 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 PickerStage::CalendarYears { start_year } => {
                     calendar_years_view(start_year, current, timeframe, zone, bounds, on_message)
                 }
-                PickerStage::Editing => return col.into(),
                 PickerStage::Time => {
                     self.time_picker_view(current, timeframe, zone, bounds, on_message)
                 }
@@ -616,6 +614,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
         let date = bounds.anchor_date(current, zone);
         let choices = TimeChoices::new(date, timeframe, zone, current);
         let split = uses_hour_minute_columns(timeframe);
+
         let items: Vec<_> = choices
             .times(choices.hour)
             .map(|b| {
@@ -636,11 +635,13 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 )
             })
             .collect();
+
         let height = column_height(items.len().max(choices.hours.len()));
         let times = scrollable_column(self.minute_scroll_id.clone(), items, height);
         if !split {
             return times;
         }
+
         let hours = choices
             .hours
             .iter()
@@ -654,6 +655,7 @@ impl<F: Copy + PartialEq> PickerState<F> {
                 )
             })
             .collect();
+
         row![
             scrollable_column(self.hour_scroll_id.clone(), hours, height),
             rule::vertical(1.0).style(style::split_ruler),
@@ -681,6 +683,7 @@ impl TimeChoices {
     ) -> Self {
         let boundaries = day_candle_boundaries(date, timeframe, zone);
         let selected = current.map(|ts| ts.floor_to(timeframe));
+
         let hours = if uses_hour_minute_columns(timeframe) {
             unique_hours(&boundaries)
         } else {
@@ -692,6 +695,7 @@ impl TimeChoices {
             .map(|b| b.hour)
             .filter(|_| !hours.is_empty())
             .or_else(|| hours.first().copied());
+
         Self {
             boundaries,
             hours,
@@ -857,7 +861,7 @@ fn calendar_days_view<'a, M: Clone + 'a>(
         .map(|d| d.format("%B %Y").to_string())
         .unwrap_or_default();
 
-    let header = nav_header(month_name, can_prev, can_next, on_message);
+    let header = nav_header(month_name, can_prev, can_next, true, on_message);
 
     let weekday_row = WEEKDAYS.into_iter().fold(row![].spacing(1), |r, label| {
         r.push(
@@ -936,7 +940,7 @@ fn calendar_months_view<'a, M: Clone + 'a>(
     let can_prev = stage.step_page(-1, zone, bounds).is_some();
     let can_next = stage.step_page(1, zone, bounds).is_some();
 
-    let header = nav_header(year.to_string(), can_prev, can_next, on_message);
+    let header = nav_header(year.to_string(), can_prev, can_next, true, on_message);
 
     let cells: Vec<Element<'a, M>> = (1u32..=12)
         .map(|month| {
@@ -989,18 +993,7 @@ fn calendar_years_view<'a, M: Clone + 'a>(
     let can_next = stage.step_page(1, zone, bounds).is_some();
 
     let title = format!("{start_year}-{}", start_year + 11);
-    let header = row![
-        nav_arrow("‹", can_prev.then(|| on_message(Message::PrevPage))),
-        container(
-            text(title)
-                .size(style::text_size::BODY)
-                .align_x(Alignment::Center),
-        )
-        .center_x(Length::Fill),
-        nav_arrow("›", can_next.then(|| on_message(Message::NextPage))),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(2);
+    let header = nav_header(title, can_prev, can_next, false, on_message);
 
     let cells: Vec<Element<'a, M>> = (start_year..start_year + 12)
         .map(|year| {
@@ -1042,20 +1035,26 @@ fn nav_header<'a, M: Clone + 'a>(
     title: String,
     can_prev: bool,
     can_next: bool,
+    can_zoom_out: bool,
     on_message: impl Fn(Message) -> M + Copy + 'a,
 ) -> Element<'a, M> {
+    let label = text(title)
+        .size(style::text_size::BODY)
+        .align_x(Alignment::Center);
+    let center: Element<'a, M> = if can_zoom_out {
+        button(label.width(Length::Fill))
+            .width(Length::Fill)
+            .padding([2, 4])
+            .style(|theme, status| style::button::transparent(theme, status, false))
+            .on_press(on_message(Message::ZoomOut))
+            .into()
+    } else {
+        container(label).center_x(Length::Fill).into()
+    };
+
     row![
         nav_arrow("‹", can_prev.then(|| on_message(Message::PrevPage))),
-        button(
-            text(title)
-                .size(style::text_size::BODY)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .padding([2, 4])
-        .style(|theme, status| style::button::transparent(theme, status, false))
-        .on_press(on_message(Message::ZoomOut)),
+        center,
         nav_arrow("›", can_next.then(|| on_message(Message::NextPage))),
     ]
     .align_y(Alignment::Center)
