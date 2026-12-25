@@ -73,6 +73,7 @@ impl Coverage {
         self.0.splice(first..last, [(from, to)]);
         true
     }
+
     fn containing(&self, target: UnixMs) -> Option<Window> {
         self.0
             .get(self.0.partition_point(|&(_, end)| end <= target))
@@ -113,6 +114,7 @@ impl Candles {
     pub fn bounds(&self) -> Window {
         self.bounds
     }
+
     pub(crate) fn trade_bounds(&self) -> Window {
         match self.selection {
             CandleSelection::Live => (self.bounds.0, UnixMs::new(u64::MAX)),
@@ -138,6 +140,7 @@ impl Candles {
         if self.bounds.0 >= old.bounds.1 || old.bounds.0 >= self.bounds.1 {
             return Reset;
         }
+
         if self.generation != old.generation
             && self.history() == old.history()
             && self.latest == old.latest
@@ -149,6 +152,7 @@ impl Candles {
         {
             return remap();
         }
+
         // REST may replace synthesized history without moving any candle.
         let mut corrected = self.corrected > old.revision && self.history() != old.history();
         for i in old.direct_len.saturating_sub(1)..last {
@@ -506,6 +510,7 @@ impl TickerStore {
             coverage.to_mut().include((from, end));
             prev_tail = Some((t, end));
         }
+
         let (from, to) = match selection {
             CandleSelection::Live => coverage.containing(bars.latest.time)?,
             CandleSelection::Historical(t) => coverage.containing(t)?,
@@ -516,6 +521,7 @@ impl TickerStore {
         if start >= end {
             return None;
         }
+
         bars.latest = *bars.get(end - 1)?;
         bars.indices = start..end - 1;
         bars.direct_len = bars.direct_len.min(end).saturating_sub(start);
@@ -710,6 +716,7 @@ impl TickerStore {
         if changed {
             series.rev = seq;
         }
+
         for &bar in klines {
             if bar.time < page.0 || bar.time >= page.1 {
                 continue;
@@ -762,6 +769,7 @@ impl TickerStore {
         } else {
             kline.time
         };
+
         series.coverage.include((from, end));
         series.live_end = Some(bridged_live.map_or(end, |prev| prev.max(end)));
         series.write_kline(kline, CandleSource::Live, seq);
@@ -873,9 +881,11 @@ mod tests {
             None,
         )
     }
+
     fn time(n: u64) -> UnixMs {
         UnixMs::new(n * 60_000)
     }
+
     fn bar(n: u64) -> exchange::Kline {
         let price = 100. + (n % 100) as f64;
         exchange::Kline::new(

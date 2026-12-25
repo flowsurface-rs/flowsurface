@@ -700,6 +700,7 @@ impl KlineSeries {
     pub fn trade_bounds(&self) -> Option<(UnixMs, UnixMs)> {
         self.candles().map(Candles::trade_bounds)
     }
+
     pub fn points(&self) -> KlineSeriesPoints<'_> {
         KlineSeriesPoints {
             series: self,
@@ -985,6 +986,7 @@ impl KlineSeries {
         let bounds = series.candles.as_ref().map(Candles::trade_bounds);
         let revision = enabled.then(|| store.trade_revision(ticker));
         let delta = TradeChange::between(series.applied_trade_revision, revision);
+
         if old_bounds == bounds
             && candles == BarChange::Unchanged
             && matches!(delta, TradeChange::Unchanged)

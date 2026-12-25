@@ -43,6 +43,7 @@ pub(super) struct SettingsContext<'a> {
     pub(super) indicators: &'a IndicatorState,
     pub(super) studies: &'a StudyState,
     pub(super) trade_data_enabled: bool,
+    pub(super) visible_center_time: Option<UnixMs>,
 }
 
 impl<'a> SettingsContext<'a> {
@@ -53,6 +54,7 @@ impl<'a> SettingsContext<'a> {
         indicators: &'a IndicatorState,
         studies: &'a StudyState,
         trade_data_enabled: bool,
+        visible_center_time: Option<UnixMs>,
     ) -> Self {
         Self {
             basis,
@@ -61,6 +63,7 @@ impl<'a> SettingsContext<'a> {
             indicators,
             studies,
             trade_data_enabled,
+            visible_center_time,
         }
     }
 
@@ -2142,9 +2145,10 @@ impl InspectorState {
                 return InspectorEffect::Command(ChartCommand::SetFootprintPocConfig { config });
             }
             Message::ToggleJumpToDate => {
-                self.data.jump_expanded = !self.data.jump_expanded;
-                if !self.data.jump_expanded {
-                    self.data.pickers.close_panel();
+                if self.data.jump_expanded {
+                    self.data.collapse_jump();
+                } else {
+                    self.data.open_jump(context.visible_center_time);
                 }
             }
             Message::Picker(field, zone, message) => {
@@ -2258,10 +2262,6 @@ impl DataSettingsState {
     pub(super) fn collapse_jump(&mut self) {
         self.jump_expanded = false;
         self.pickers.close_panel();
-    }
-
-    pub(super) fn jump_expanded(&self) -> bool {
-        self.jump_expanded
     }
 
     fn field_value(

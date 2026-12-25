@@ -422,6 +422,7 @@ impl KlineData {
         };
         changes.oi = self.oi.as_ref().map(|v| v.rev) != oi.as_ref().map(|v| v.rev);
         self.oi = oi;
+
         let mut clear = false;
         let mut selection = self.selection;
         let base = self.series_index.get(&self.base_ticker).copied();
@@ -455,6 +456,7 @@ impl KlineData {
                 changes.comparisons = update;
             }
         }
+
         if clear {
             self.clear_indicator_outputs();
         } else if let BarChange::Remapped(mapping) = &changes.base.candles {

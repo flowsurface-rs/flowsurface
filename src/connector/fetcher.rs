@@ -343,18 +343,7 @@ impl FetchCoordinator {
         Task::batch(tasks)
     }
 
-    pub fn maintain_trades(
-        &mut self,
-        store: &TickerStore,
-        interests: &[TradeInterest],
-        gaps: impl IntoIterator<Item = FetchDemand>,
-    ) -> Task<FetchEvent> {
-        let fetch_enabled = is_trade_fetch_enabled();
-        let tasks = if fetch_enabled {
-            self.dispatch(store, gaps)
-        } else {
-            Task::none()
-        };
+    fn retain_trade_owners(&mut self, interests: &[TradeInterest], fetch_enabled: bool) {
         for (key, states) in &mut self.entries {
             if let FetchKey::Trades { ticker } = key {
                 states.retain_mut(|state| match state {
@@ -371,6 +360,22 @@ impl FetchCoordinator {
                 });
             }
         }
+    }
+
+    pub fn maintain_trades(
+        &mut self,
+        store: &TickerStore,
+        interests: &[TradeInterest],
+        gaps: impl IntoIterator<Item = FetchDemand>,
+    ) -> Task<FetchEvent> {
+        let fetch_enabled = is_trade_fetch_enabled();
+        self.retain_trade_owners(interests, fetch_enabled);
+        if !fetch_enabled {
+            return Task::none();
+        }
+
+        let tasks = self.dispatch(store, gaps);
+        self.retain_trade_owners(interests, true);
         tasks
     }
 
@@ -553,6 +558,7 @@ impl FetchCoordinator {
                 if !active {
                     return None;
                 }
+
                 let started = (*started_from)?;
                 let total = end.saturating_diff(started);
                 (total > 0).then(|| {
@@ -583,6 +589,7 @@ impl FetchCoordinator {
         let now = UnixMs::now();
         let mut status = KlineRangeStatus::Idle;
         let tail = timeframe != Timeframe::M1 && end > now.saturating_sub(Self::KLINE_SETTLE_MS);
+
         for timeframe in [timeframe].into_iter().chain(tail.then_some(Timeframe::M1)) {
             let key = FetchKey::Kline { ticker, timeframe };
             for state in self.entries.get(&key).into_iter().flatten() {
@@ -710,13 +717,28 @@ impl FetchCoordinator {
         remaining
     }
 
+    fn unsupported_trade_fetch(&self, ticker: TickerInfo) -> Option<UnsupportedTradeFetch> {
+        if self.server.is_some() {
+            return None;
+        }
+
+        let is_binance = matches!(
+            ticker.exchange(),
+            Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
+        );
+        if trade_fetch_mode() == TradeFetchMode::Server {
+            Some(UnsupportedTradeFetch::MissingServer)
+        } else if !is_binance {
+            Some(UnsupportedTradeFetch::UnsupportedExchange(
+                ticker.exchange(),
+            ))
+        } else {
+            None
+        }
+    }
+
     fn supports_trade_fetch(&self, ticker: TickerInfo) -> bool {
-        self.server.is_some()
-            || (trade_fetch_mode() != TradeFetchMode::Server
-                && matches!(
-                    ticker.exchange(),
-                    Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
-                ))
+        self.unsupported_trade_fetch(ticker).is_none()
     }
 
     pub fn unfulfilled_trade_gap(
@@ -728,14 +750,17 @@ impl FetchCoordinator {
         if !self.supports_trade_fetch(ticker) {
             return None;
         }
+
         let now = UnixMs::now();
         let ceiling = Self::trade_ceiling(store, ticker, now);
         let states = self.entries.get(&FetchKey::Trades { ticker });
+
         for &(from, to) in windows {
             let to = to.min(ceiling);
             if from >= to {
                 continue;
             }
+
             let mut remaining = vec![(from, to)];
             if let Some(states) = states {
                 for state in states {
@@ -757,6 +782,7 @@ impl FetchCoordinator {
                     }
                 }
             }
+
             for (r_from, r_to) in remaining {
                 if let Some((g_from, g_to)) = store.first_fetchable_trade_gap(ticker, r_from, r_to)
                     && g_from < g_to
@@ -960,9 +986,11 @@ impl FetchCoordinator {
         if gaps.is_empty() {
             return Ok(gaps);
         }
-        if !self.check_trade_fetch_support(ticker, self.server.is_some()) {
+
+        if !self.check_trade_fetch_support(ticker) {
             return Err("Trade history unavailable. Check Network settings.");
         }
+
         if let Some(states) = self.entries.get_mut(&key) {
             for state in states.iter() {
                 if let RangeState::Failed {
@@ -1012,7 +1040,7 @@ impl FetchCoordinator {
             return;
         };
 
-        if !self.check_trade_fetch_support(ticker, self.server.is_some()) {
+        if !self.check_trade_fetch_support(ticker) {
             return;
         }
 
@@ -1054,28 +1082,15 @@ impl FetchCoordinator {
         tasks.push(task);
     }
 
-    fn check_trade_fetch_support(&mut self, ticker: TickerInfo, has_server: bool) -> bool {
-        if has_server {
-            self.warned_unsupported_trades
-                .remove(&UnsupportedTradeFetch::MissingServer);
-            return true;
-        }
-        let is_binance = matches!(
-            ticker.exchange(),
-            Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
-        );
-        let reason = if trade_fetch_mode() == TradeFetchMode::Server {
-            Some(UnsupportedTradeFetch::MissingServer)
-        } else if !is_binance {
-            Some(UnsupportedTradeFetch::UnsupportedExchange(
-                ticker.exchange(),
-            ))
-        } else {
-            None
-        };
-        let Some(reason) = reason else {
+    fn check_trade_fetch_support(&mut self, ticker: TickerInfo) -> bool {
+        let Some(reason) = self.unsupported_trade_fetch(ticker) else {
+            if self.server.is_some() {
+                self.warned_unsupported_trades
+                    .remove(&UnsupportedTradeFetch::MissingServer);
+            }
             return true;
         };
+
         if self.warned_unsupported_trades.insert(reason) {
             match reason {
                 UnsupportedTradeFetch::MissingServer => log::error!(

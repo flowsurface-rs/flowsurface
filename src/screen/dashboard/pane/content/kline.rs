@@ -379,15 +379,11 @@ impl KlineChart {
                 return self.apply_command(ChartCommand::JumpToDate(target), ticker_store);
             }
             Message::Settings(message) => {
-                if matches!(message, SettingsMessage::ToggleJumpToDate)
-                    && !self.inspector.data.jump_expanded()
-                {
-                    self.inspector.data.open_jump(self.visible_center_time());
-                    if matches!(self.jump_state, JumpState::Failed(_)) {
-                        self.jump_state = JumpState::Idle;
-                    }
-                    self.reconcile_settings_target(ticker_store);
-                    return ChartUpdate::default();
+                if matches!(
+                    (&message, self.jump_state),
+                    (SettingsMessage::ToggleJumpToDate, JumpState::Failed(_))
+                ) {
+                    self.jump_state = JumpState::Idle;
                 }
                 let effect = self
                     .with_settings_context(|inspector, context| inspector.update(message, context));
@@ -809,6 +805,7 @@ impl KlineChart {
         if let Some((tf, target, _)) = recenter {
             self.select_destination(ticker_store, tf, target);
         }
+
         let requirements = self.data_requirements();
         let paused_head = (mode == Refresh::Market)
             .then(|| {
@@ -829,6 +826,7 @@ impl KlineChart {
                     .compensate_paused_head(head, self.basis, &self.data)
             })
         };
+
         if mode != Refresh::Market {
             self.reconcile_indicator_layout(mode == Refresh::Restore, ticker_store);
             self.prune_stale_indicator_y_ranges();
@@ -1252,6 +1250,7 @@ impl KlineChart {
             indicators: &self.indicators,
             studies: &self.studies,
             trade_data_enabled: self.trade_data_enabled(),
+            visible_center_time: self.visible_center_time(),
         }
     }
 
@@ -1260,6 +1259,7 @@ impl KlineChart {
         update: impl for<'a> FnOnce(&mut InspectorState, &SettingsContext<'a>) -> R,
     ) -> R {
         let trade_data_enabled = self.trade_data_enabled();
+        let visible_center_time = self.visible_center_time();
         let context = SettingsContext::new(
             self.basis,
             &self.options,
@@ -1267,6 +1267,7 @@ impl KlineChart {
             &self.indicators,
             &self.studies,
             trade_data_enabled,
+            visible_center_time,
         );
         update(&mut self.inspector, &context)
     }
@@ -1407,6 +1408,7 @@ impl KlineChart {
         }
         let ticker = self.data.base_ticker();
         let key = FetchKey::Trades { ticker };
+
         match (self.options.trade_history, &self.manual_history) {
             (TradeHistoryMode::Automatic, _) => {
                 if fetcher.owns_trade_fetch(ticker, self.trade_request) {
@@ -1464,6 +1466,7 @@ impl KlineChart {
         let now = UnixMs::now();
         let mut has_klines = false;
         let mut has_oi = false;
+
         for demand in self
             .viewport_demands
             .iter()
@@ -1522,8 +1525,10 @@ impl KlineChart {
             self.manual_history = ManualHistory::Idle;
             return;
         }
+
         let ticker = self.data.base_ticker();
         let key = FetchKey::Trades { ticker };
+
         if self.options.trade_history == TradeHistoryMode::Manual {
             let ManualHistory::Loading {
                 window,
@@ -1574,6 +1579,7 @@ impl KlineChart {
             }
             self.auto_trade_gap = fetcher.unfulfilled_trade_gap(store, ticker, &windows);
         }
+
         demands.trade_gaps.extend(
             windows
                 .iter()
@@ -1767,6 +1773,7 @@ impl KlineChart {
             self.show_destination(store, timeframe, target);
             return;
         }
+
         let now = UnixMs::now();
         if !FetchCoordinator::is_kline_settled(timeframe, target, now) {
             if target >= now.floor_to(timeframe) {
@@ -1777,6 +1784,7 @@ impl KlineChart {
             }
             return;
         }
+
         if matches!(self.jump_state, JumpState::Queued(_))
             && fetcher.kline_range_status(ticker, timeframe, target) == KlineRangeStatus::Idle
         {
