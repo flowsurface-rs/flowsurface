@@ -11,6 +11,11 @@ fn default_fetch_bars(exchange: Exchange) -> u64 {
     exchange.max_kline_fetch_bars().min(MAX_DEFAULT_FETCH_BARS)
 }
 
+fn floor_to_span(time: UnixMs, span: u64) -> UnixMs {
+    let span = span.max(1);
+    UnixMs::from_millis((time.as_u64() / span) * span)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchRange {
     Kline(UnixMs, UnixMs),
@@ -62,23 +67,36 @@ impl FetchPlanInput<'_> {
         let visible_points = self.visible_points.max(2);
 
         let indicator_warmup_bars = self.history_requirement.warmup_bars();
-
-        let required_history_bars =
-            indicator_warmup_bars.max(self.history_requirement.history_bars());
-        let base_default_bars = default_fetch_bars(self.base_ticker.exchange());
-        let base_fetch_bars = base_default_bars.max(visible_points + required_history_bars);
-        let base_span = base_fetch_bars.saturating_mul(dt);
-        let default_span = |exchange: Exchange| {
-            default_fetch_bars(exchange)
-                .max(visible_points)
-                .saturating_mul(dt)
+        let anchor_start = self
+            .history_requirement
+            .history_start()
+            .map(|start| start.floor_to(timeframe));
+        let page_span =
+            |ticker: TickerInfo| default_fetch_bars(ticker.exchange()).saturating_mul(dt);
+        let warmup_span = indicator_warmup_bars.saturating_mul(dt);
+        let history_start = |window_start: UnixMs, end: UnixMs| {
+            let rolling_start = window_start.saturating_sub(warmup_span);
+            let start = if rolling_start < end {
+                floor_to_span(rolling_start, page_span(self.base_ticker))
+            } else {
+                end
+            };
+            anchor_start.map_or(start, |anchor| anchor.min(start))
         };
 
         let mut batches = Vec::new();
         let now_aligned = self.now.floor_to(timeframe);
+        let initial_window = now_aligned.saturating_sub(visible_points.saturating_mul(dt));
         for series in self.series.iter().filter(|series| series.is_empty()) {
-            let span = default_span(series.ticker_info.exchange());
-            let start = now_aligned.saturating_sub(span).floor_to(timeframe);
+            let span = page_span(series.ticker_info);
+            let default_start = now_aligned.saturating_sub(span);
+            let start = if series.ticker_info == self.base_ticker {
+                history_start(initial_window, default_start)
+            } else if initial_window < default_start {
+                floor_to_span(initial_window, span)
+            } else {
+                default_start
+            };
             if start < now_aligned {
                 batches.push(FetchBatch {
                     range: FetchRange::Kline(start, now_aligned),
@@ -93,41 +111,30 @@ impl FetchPlanInput<'_> {
             timeframe,
             self.visible_points,
         ) {
-            let indicator_warmup_start = if indicator_warmup_bars > 0 {
-                window_min
-                    .saturating_sub(indicator_warmup_bars.saturating_mul(dt))
-                    .floor_to(timeframe)
-            } else {
-                window_min
-            };
-            let warmup_start = self
-                .history_requirement
-                .history_start()
-                .map(|start| start.min(indicator_warmup_start))
-                .unwrap_or(indicator_warmup_start);
+            let window_start = window_min.floor_to(timeframe);
+            let rolling_start = window_start.saturating_sub(warmup_span);
+            let warmup_start = anchor_start.map_or(rolling_start, |start| start.min(rolling_start));
 
             for series in self.series {
                 let Some(series_min) = series.first_time() else {
                     continue;
                 };
 
-                let series_span = default_span(series.ticker_info.exchange());
-                let (target_min, fetch_span) =
-                    if series.ticker_info == self.base_ticker && window_min >= series_min {
-                        (warmup_start, base_span)
-                    } else {
-                        (window_min, series_span)
-                    };
+                let series_end = series_min.floor_to(timeframe);
+                let start = if series.ticker_info == self.base_ticker && window_start >= series_end
+                {
+                    history_start(window_start, series_end)
+                } else if window_start < series_end {
+                    floor_to_span(window_start, page_span(series.ticker_info))
+                } else {
+                    continue;
+                };
 
-                if target_min < series_min {
-                    let end = series_min.floor_to(timeframe);
-                    let start = end.saturating_sub(fetch_span).floor_to(timeframe);
-                    if start < end {
-                        batches.push(FetchBatch {
-                            range: FetchRange::Kline(start, end),
-                            tickers: vec![series.ticker_info],
-                        });
-                    }
+                if start < series_end {
+                    batches.push(FetchBatch {
+                        range: FetchRange::Kline(start, series_end),
+                        tickers: vec![series.ticker_info],
+                    });
                 }
             }
 
