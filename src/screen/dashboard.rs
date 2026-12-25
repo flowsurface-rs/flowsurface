@@ -816,6 +816,13 @@ impl Dashboard {
         for (_, _, pane) in self.iter_all_panes(main_window) {
             for stream in pane.streams.ready_iter().into_iter().flatten() {
                 policy.pinned_tickers.insert(stream.ticker_info());
+                if let StreamKind::Kline {
+                    ticker_info,
+                    timeframe,
+                } = *stream
+                {
+                    policy.kline_streams.insert((ticker_info, timeframe));
+                }
                 if let StreamKind::Trades { ticker_info } = *stream {
                     let retention = policy.trade_streams.entry(ticker_info).or_default();
                     if matches!(pane.content, pane::Content::Kline { .. }) {

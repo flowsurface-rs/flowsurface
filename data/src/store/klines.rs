@@ -5,6 +5,8 @@ use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::{Arc, OnceLock};
 
+const LIVE_BRIDGE_BARS: i64 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CandleSource {
     RestClosed,
@@ -469,7 +471,7 @@ impl TickerStore {
             || std::borrow::Cow::Owned(Coverage::default()),
             |s| std::borrow::Cow::Borrowed(&s.coverage),
         );
-        let mut prev_tail_end = None;
+        let mut prev_tail: Option<(UnixMs, UnixMs)> = None;
         for i in bars.direct_len..bars.len() {
             let t = bars.get(i)?.time;
             let end = t.offset_by_timeframe(timeframe, 1);
@@ -477,10 +479,12 @@ impl TickerStore {
                 if let Some(series) = direct {
                     if let Some(prev) = series.live_end
                         && prev < t
+                        && prev.offset_by_timeframe(timeframe, LIVE_BRIDGE_BARS) >= t
                     {
                         prev
                     } else if series.live_end.is_none()
                         && let Some((_, prev_end)) = coverage.last_before(t)
+                        && prev_end < t
                         && prev_end.offset_by_timeframe(timeframe, 1) >= t
                     {
                         prev_end
@@ -490,16 +494,17 @@ impl TickerStore {
                 } else {
                     t
                 }
-            } else if let Some(prev) = prev_tail_end
-                && prev < t
-                && tail.is_some_and(|m1| m1.live_end.is_some())
+            } else if let Some((prev_t, prev_end)) = prev_tail
+                && prev_end < t
+                && tail
+                    .is_some_and(|m1| m1.coverage.containing(prev_t) == m1.coverage.containing(t))
             {
-                prev
+                prev_end
             } else {
                 t
             };
             coverage.to_mut().include((from, end));
-            prev_tail_end = Some(end);
+            prev_tail = Some((t, end));
         }
         let (from, to) = match selection {
             CandleSelection::Live => coverage.containing(bars.latest.time)?,
@@ -760,7 +765,10 @@ impl TickerStore {
             .entry(timeframe)
             .or_insert_with(|| DirectKlineSeries::new(seq));
         let end = kline.time.offset_by_timeframe(timeframe, 1);
-        let from = if let Some(prev) = series.live_end {
+        let bridged_live = series
+            .live_end
+            .filter(|&prev| prev.offset_by_timeframe(timeframe, LIVE_BRIDGE_BARS) >= kline.time);
+        let from = if let Some(prev) = bridged_live {
             if prev < kline.time { prev } else { kline.time }
         } else if let Some((_, prev_end)) = series.coverage.last_before(kline.time)
             && prev_end.offset_by_timeframe(timeframe, 1) >= kline.time
@@ -770,8 +778,31 @@ impl TickerStore {
             kline.time
         };
         series.coverage.include((from, end));
-        series.live_end = Some(series.live_end.map_or(end, |prev| prev.max(end)));
+        series.live_end = Some(bridged_live.map_or(end, |prev| prev.max(end)));
         series.write_kline(kline, CandleSource::Live, seq);
+    }
+
+    pub(super) fn break_live_kline_coverage(&mut self, ticker: TickerInfo, timeframe: Timeframe) {
+        if let Some(series) = self
+            .entries
+            .get_mut(&ticker)
+            .and_then(|entry| entry.klines.0.get_mut(&timeframe))
+        {
+            series.live_end = None;
+        }
+    }
+
+    pub fn retain_live_kline_streams(
+        &mut self,
+        active: &rustc_hash::FxHashSet<(TickerInfo, Timeframe)>,
+    ) {
+        for (&ticker, entry) in &mut self.entries {
+            for (&timeframe, series) in &mut entry.klines.0 {
+                if !active.contains(&(ticker, timeframe)) {
+                    series.live_end = None;
+                }
+            }
+        }
     }
 }
 
