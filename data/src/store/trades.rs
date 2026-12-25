@@ -93,7 +93,6 @@ enum LiveTradeSession {
 pub(super) struct StoredTrades {
     pub(super) live: LiveTradeBuffer,
     pub(super) history: TradeHistory,
-    retain_history: bool,
 }
 
 impl StoredTrades {
@@ -120,12 +119,32 @@ pub(super) struct TradeHistory {
 }
 
 impl TradeHistory {
-    fn initialize(&mut self, generation: u64) {
-        // A recreated ticker must invalidate cursors from its previous lifetime.
-        if self.revision.generation == 0 {
-            self.revision.generation = generation;
-            self.initial_generation = generation;
+    fn from_live(live: &LiveTradeBuffer, generation: u64) -> Self {
+        let mut history = Self {
+            initial_generation: generation,
+            ..Self::default()
+        };
+
+        // Retained executions don't establish continuous coverage across reconnects.
+        for (seq, rows) in live.replay_batches() {
+            for group in rows
+                .chunk_by(|a, b| a.time.floor_to(Timeframe::M1) == b.time.floor_to(Timeframe::M1))
+            {
+                let minute = group[0].time.floor_to(Timeframe::M1);
+                let block = history.minutes.entry(minute).or_default();
+                block.rows.extend_from_slice(group);
+                block.last_live_seq = seq;
+            }
         }
+        for block in history.minutes.values_mut() {
+            block.rows.sort_by_key(|row| row.time);
+        }
+        history.reset_revision(generation);
+        history
+    }
+
+    fn is_active(&self) -> bool {
+        self.initial_generation != 0
     }
 
     fn reset_revision(&mut self, generation: u64) {
@@ -389,19 +408,15 @@ fn subtract_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) {
 }
 
 impl TickerStore {
-    pub fn set_historical_trade_tickers(&mut self, tickers: FxHashSet<TickerInfo>) {
+    pub fn set_historical_trade_tickers(&mut self, mut tickers: FxHashSet<TickerInfo>) {
         for (ticker, entry) in &mut self.entries {
-            if entry.trades.retain_history && !tickers.contains(ticker) {
-                entry.trades.retain_history = false;
+            if entry.trades.history.is_active() && !tickers.remove(ticker) {
                 entry.trades.history = TradeHistory::default();
             }
         }
         for ticker in tickers {
-            self.entries
-                .entry(ticker)
-                .or_default()
-                .trades
-                .retain_history = true;
+            let (entry, generation) = self.entry_mut(ticker);
+            entry.trades.history = TradeHistory::from_live(&entry.trades.live, generation);
         }
     }
 
@@ -441,7 +456,7 @@ impl TickerStore {
 
     pub(super) fn begin_live_trade_session(&mut self, ticker: TickerInfo, now: UnixMs) {
         if let Some(entry) = self.entries.get_mut(&ticker)
-            && entry.trades.retain_history
+            && entry.trades.history.is_active()
         {
             entry.trades.history.break_live_coverage();
             entry.trades.history.session = LiveTradeSession::AwaitingFirstTrade { since: now };
@@ -461,7 +476,7 @@ impl TickerStore {
     ) -> Option<impl Iterator<Item = UnixMs> + '_> {
         let history = &self.entries.get(&ticker)?.trades.history;
         let tail = previous.tail?.time.floor_to(Timeframe::M1);
-        if history.initial_generation == 0 || previous.generation < history.initial_generation {
+        if !history.is_active() || previous.generation < history.initial_generation {
             return None;
         }
         // The same refresh can observe both a backfill and new live executions.
@@ -600,7 +615,7 @@ impl TickerStore {
         let Some(entry) = self
             .entries
             .get(&ticker)
-            .filter(|entry| entry.trades.retain_history)
+            .filter(|entry| entry.trades.history.is_active())
         else {
             return;
         };
@@ -634,7 +649,6 @@ impl TickerStore {
         }
         if from < to {
             let (entry, generation) = self.entry_mut(ticker);
-            entry.trades.history.initialize(generation);
             entry
                 .trades
                 .history
@@ -655,8 +669,7 @@ impl TickerStore {
         let pinned = self.pinned.contains(&ticker);
         let (entry, seq) = self.entry_mut(ticker);
         let trades = &mut entry.trades;
-        if trades.retain_history {
-            trades.history.initialize(seq);
+        if trades.history.is_active() {
             trades.history.append_trades(seq, batch.iter().copied());
         }
         trades.live.push(seq, batch.into(), pinned);

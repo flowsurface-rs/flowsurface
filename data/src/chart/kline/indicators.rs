@@ -6,6 +6,7 @@ pub mod manifest;
 mod registry;
 pub mod scripting;
 
+use super::BarIndexMap;
 use super::composition::{
     AxisBinding, LayerDataKind, MarkKind, PanelScaleMode, PanelValueLabelPolicy,
     PanelValuePrecision,
@@ -88,82 +89,41 @@ pub enum IndicatorInputCoverageState {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndicatorInputCoverage {
-    by_runtime_index: Arc<Vec<IndicatorInputAvailability>>,
-    prefix_offset: usize,
+    by_index: Arc<Vec<IndicatorInputAvailability>>,
 }
 
 impl IndicatorInputCoverage {
-    pub fn remap(&mut self, previous_indices: &[Option<usize>]) {
-        let by_runtime_index = previous_indices
-            .iter()
-            .map(|index| {
-                index
-                    .and_then(|index| self.at_index(index))
-                    .unwrap_or_default()
-            })
-            .collect();
-        self.by_runtime_index = Arc::new(by_runtime_index);
-        self.prefix_offset = 0;
-    }
-
-    pub fn remap_prefix(&mut self, prefix: usize) {
-        self.prefix_offset = self.prefix_offset.saturating_add(prefix);
-    }
-
-    fn at_index(&self, runtime_index: usize) -> Option<IndicatorInputAvailability> {
-        runtime_index
-            .checked_sub(self.prefix_offset)
-            .and_then(|index| self.by_runtime_index.get(index))
-            .copied()
+    pub fn remap(&mut self, mapping: &BarIndexMap) {
+        self.by_index = Arc::new(mapping.remap_values(&self.by_index));
     }
 
     pub fn from_frames(frames: &[IndicatorFrame]) -> Self {
-        let mut by_runtime_index = vec![
-            IndicatorInputAvailability::default();
-            frames
-                .iter()
-                .map(|frame| frame.index)
-                .max()
-                .map_or(0, |index| index.saturating_add(1))
-        ];
-        for frame in frames {
-            by_runtime_index[frame.index] = IndicatorInputAvailability::from_frame(frame);
-        }
-
-        Self {
-            by_runtime_index: Arc::new(by_runtime_index),
-            prefix_offset: 0,
-        }
+        let mut coverage = Self::default();
+        coverage.update_frames(frames);
+        coverage
     }
 
     pub fn update_frames(&mut self, frames: &[IndicatorFrame]) {
-        let Some(max_index) = frames
-            .iter()
-            .filter_map(|frame| frame.index.checked_sub(self.prefix_offset))
-            .max()
-        else {
+        let Some(max_index) = frames.iter().map(|frame| frame.index).max() else {
             return;
         };
 
-        let by_runtime_index = Arc::make_mut(&mut self.by_runtime_index);
-        by_runtime_index.resize(
-            by_runtime_index.len().max(max_index.saturating_add(1)),
+        let by_index = Arc::make_mut(&mut self.by_index);
+        by_index.resize(
+            by_index.len().max(max_index.saturating_add(1)),
             Default::default(),
         );
         for frame in frames {
-            let Some(index) = frame.index.checked_sub(self.prefix_offset) else {
-                continue;
-            };
-            by_runtime_index[index] = IndicatorInputAvailability::from_frame(frame);
+            by_index[frame.index] = IndicatorInputAvailability::from_frame(frame);
         }
     }
 
     pub fn state(&self, source: IndicatorInputSource) -> IndicatorInputCoverageState {
-        if self.by_runtime_index.is_empty() {
+        if self.by_index.is_empty() {
             return IndicatorInputCoverageState::Unknown;
         }
         if self
-            .by_runtime_index
+            .by_index
             .iter()
             .copied()
             .any(|availability| availability.contains(source))
@@ -174,8 +134,9 @@ impl IndicatorInputCoverage {
         }
     }
 
-    pub fn at(&self, source: IndicatorInputSource, runtime_index: usize) -> bool {
-        self.at_index(runtime_index)
+    pub fn at(&self, source: IndicatorInputSource, index: usize) -> bool {
+        self.by_index
+            .get(index)
             .is_some_and(|availability| availability.contains(source))
     }
 }

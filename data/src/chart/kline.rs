@@ -1,3 +1,4 @@
+mod bar_index;
 pub mod chart_data;
 pub mod composition;
 pub mod drawing;
@@ -17,6 +18,7 @@ use crate::config::theme::ThemeColor;
 use crate::config::theme::ThemeColorRole;
 use crate::config::theme::ThemeColorShade;
 
+pub use bar_index::{BarChange, BarIndexMap};
 pub use chart_data::{ChartChanges, DataRequirements, IndicatorCapture, KlineData};
 use composition::{
     LayerSource as DomainLayerSource, LayerSpec, PanelSpec,

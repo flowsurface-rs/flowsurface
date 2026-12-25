@@ -1,4 +1,4 @@
-use data::store::CandleChange;
+use data::chart::kline::BarChange;
 use exchange::{TickerInfo, Timeframe, UnixMs};
 
 const PROFILE_KLINE_RETAINED_SPANS: u64 = 8;
@@ -31,15 +31,15 @@ impl ProfileKlineSource {
         store: &data::TickerStore,
         ticker: TickerInfo,
         timeframe: Timeframe,
-    ) -> CandleChange {
+    ) -> BarChange {
         let change = match &mut self.applied {
             Some((old, bars)) if *old == ticker => store.refresh_candles(ticker, timeframe, bars),
             _ => {
                 self.applied = Some((ticker, store.candles(ticker, timeframe)));
-                CandleChange::Reindexed
+                BarChange::Reset
             }
         };
-        if change != CandleChange::Unchanged {
+        if change != BarChange::Unchanged {
             self.revision = self.revision.wrapping_add(1);
         }
         change

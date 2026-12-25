@@ -1,5 +1,5 @@
 use super::TickerStore;
-use crate::chart::kline::OpenInterestSeries;
+use crate::chart::kline::{BarChange, OpenInterestSeries};
 use exchange::{Kline, TickerInfo, Timeframe, UnixMs, Volume};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -9,16 +9,6 @@ use std::sync::{Arc, OnceLock};
 enum CandleSource {
     RestClosed,
     Live,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum CandleChange {
-    #[default]
-    Unchanged,
-    Open,
-    Appended(usize),
-    Corrected,
-    Reindexed,
 }
 
 #[derive(Debug, Default)]
@@ -70,24 +60,31 @@ pub struct Candles {
 }
 
 impl Candles {
-    fn change_from(&self, old: &Self) -> CandleChange {
-        use CandleChange::*;
-        if self.generation != old.generation {
-            return Reindexed;
-        }
+    fn timestamps(&self) -> impl Iterator<Item = UnixMs> {
+        self.history
+            .iter()
+            .chain([&self.latest])
+            .map(|bar| bar.time)
+    }
+
+    fn change_from(&self, old: &Self) -> BarChange {
+        use BarChange::*;
+        let remap = || BarChange::from_ordered_keys(old.timestamps(), self.timestamps());
         let last = old.history.len();
-        if self.get(last).is_none_or(|bar| bar.time != old.latest.time) {
-            return Reindexed;
+        if self.generation != old.generation
+            || self.get(last).is_none_or(|bar| bar.time != old.latest.time)
+        {
+            return remap();
         }
         // REST may replace synthesized history without moving any candle.
         let mut corrected = self.corrected > old.revision;
         for i in old.direct_len.saturating_sub(1)..last {
             let previous = &old.history[i];
             let Some(current) = self.get(i) else {
-                return Reindexed;
+                return remap();
             };
             if current.time != previous.time {
-                return Reindexed;
+                return remap();
             }
             corrected |= current != previous;
         }
@@ -332,15 +329,15 @@ impl TickerStore {
         ticker: TickerInfo,
         timeframe: Timeframe,
         cached: &mut Option<Candles>,
-    ) -> CandleChange {
+    ) -> BarChange {
         let version = cached.as_ref().map(|bars| (bars.generation, bars.revision));
         if self.kline_version(ticker, timeframe) == version {
-            return CandleChange::Unchanged;
+            return BarChange::Unchanged;
         }
         let current = self.candles(ticker, timeframe);
         let change = match (&current, &*cached) {
             (Some(new), Some(old)) => new.change_from(old),
-            _ => CandleChange::Reindexed,
+            _ => BarChange::Reset,
         };
         *cached = current;
         change

@@ -295,11 +295,18 @@ pub(super) async fn fetch_historical_oi(
     range: Option<(UnixMs, UnixMs)>,
     period: Timeframe,
 ) -> Result<Vec<OpenInterest>, AdapterError> {
-    let ticker_str = ticker_info
-        .ticker
-        .to_full_symbol_and_type()
-        .0
-        .to_uppercase();
+    let (symbol_str, market_type) = ticker_info.ticker.to_full_symbol_and_type();
+    let ticker_str = symbol_str.to_uppercase();
+    let category = match market_type {
+        MarketKind::LinearPerps => "linear",
+        MarketKind::InversePerps => "inverse",
+        MarketKind::Spot => {
+            return Err(AdapterError::InvalidRequest(format!(
+                "Unsupported market type for open interest: {market_type:?}"
+            )));
+        }
+    };
+
     let period_str = match period {
         Timeframe::M5 => "5min",
         Timeframe::M15 => "15min",
@@ -315,7 +322,7 @@ pub(super) async fn fetch_historical_oi(
     };
 
     let mut url = format!(
-        "{FETCH_DOMAIN}/v5/market/open-interest?category=linear&symbol={ticker_str}&intervalTime={period_str}",
+        "{FETCH_DOMAIN}/v5/market/open-interest?category={category}&symbol={ticker_str}&intervalTime={period_str}",
     );
 
     if let Some((start, end)) = range {

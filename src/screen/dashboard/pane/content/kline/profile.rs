@@ -2,11 +2,11 @@ mod source;
 mod tpo;
 
 use data::chart::Basis;
+use data::chart::kline::BarChange;
 use data::chart::kline::{
     KlineData, RecurringKlineProfileIndex, StudyDataSource, VolumeProfileSchedule,
 };
 use data::chart::kline::{KlineStudy, TpoAnchor, TpoBoundaryEdits, TpoProfile, TpoProfileStatus};
-use data::store::CandleChange;
 use exchange::adapter::Exchange;
 use exchange::unit::price::PriceStep;
 use exchange::{TickerInfo, Timeframe, UnixMs};
@@ -169,7 +169,7 @@ impl ProfileState {
         };
         let previous_latest = self.source.bars().map(|bars| bars.latest.time);
         let change = self.source.refresh(ticker_store, ticker, timeframe);
-        if change == CandleChange::Unchanged {
+        if change == BarChange::Unchanged {
             return false;
         }
         let current = self.source.bars();
@@ -177,7 +177,7 @@ impl ProfileState {
             .tpo_study
             .is_some_and(|study| study.source() == StudyDataSource::Kline);
         if let (Some(old_latest), Some(new)) = (previous_latest, current)
-            && matches!(change, CandleChange::Open | CandleChange::Appended(_))
+            && matches!(change, BarChange::Open | BarChange::Appended(_))
         {
             let from = old_latest.max(start);
             let tail = new.range(from, end).collect::<Vec<_>>();

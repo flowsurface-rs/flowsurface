@@ -6,7 +6,8 @@ use super::{
     OutputValue,
 };
 use crate::chart::kline::{
-    IndicatorInstance, IndicatorInstanceId, IndicatorInstanceStore, SourceBindingProblem,
+    BarIndexMap, IndicatorInstance, IndicatorInstanceId, IndicatorInstanceStore,
+    SourceBindingProblem,
 };
 use indicator_engine::{IndicatorFrame, SeriesInputValue};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,9 +22,20 @@ struct IndicatorRuntimeEntry {
     source_bindings: BTreeMap<String, IndicatorOutputRef>,
     base_source_selections: BTreeMap<String, BaseSeriesSource>,
     runtime: ScriptIndicatorRuntime,
+    indices: Option<BarIndexMap>,
 }
 
 impl IndicatorRuntimeEntry {
+    fn chart_index(&self, index: usize) -> Option<usize> {
+        self.indices
+            .as_ref()
+            .map_or(Some(index), |map| map.current_index(index))
+    }
+
+    fn has_output_indices(&self) -> bool {
+        self.indices.as_ref().is_none_or(|map| !map.is_empty())
+    }
+
     fn new(instance: &IndicatorInstance) -> Result<Option<Self>, IndicatorConfigError> {
         let Some(registration) = super::catalog().get(&instance.kind) else {
             return Ok(None);
@@ -42,6 +54,7 @@ impl IndicatorRuntimeEntry {
             source_bindings: instance.source_bindings.clone(),
             base_source_selections: instance.base_source_selections.clone(),
             runtime,
+            indices: None,
         }))
     }
 }
@@ -92,7 +105,20 @@ impl IndicatorHost {
     }
 
     pub fn has_entries(&self, ids: &[IndicatorInstanceId]) -> bool {
-        ids.iter().all(|id| self.entry_indices.contains_key(id))
+        ids.iter().all(|id| {
+            self.entry_indices
+                .get(id)
+                .is_some_and(|&i| self.entries[i].has_output_indices())
+        })
+    }
+
+    pub(crate) fn remap_outputs(&mut self, mapping: &BarIndexMap) {
+        for entry in &mut self.entries {
+            entry.indices = Some(match &entry.indices {
+                Some(previous) => previous.then(mapping),
+                None => mapping.clone(),
+            });
+        }
     }
 
     pub fn drop_all_outputs(&mut self) {
@@ -327,6 +353,10 @@ impl IndicatorHost {
         let Some(entry_index) = self.entry_indices.get(&id).copied() else {
             return;
         };
+        // Remapped outputs are for display only until the historical replay replaces them.
+        if self.entries[entry_index].indices.is_some() {
+            return;
+        }
         let frame = self.frame_for(entry_index, base_frame);
         if let Some(entry) = self.entries.get_mut(entry_index) {
             if preview {
@@ -368,7 +398,8 @@ impl IndicatorHost {
                     .get(&reference.instance_id)
                     .and_then(|target_index| self.entries.get(*target_index))
                     .filter(|target| {
-                        !self.blocked_nodes.contains(&target.id)
+                        target.indices.is_none()
+                            && !self.blocked_nodes.contains(&target.id)
                             && target
                                 .kind
                                 .definition()
@@ -484,16 +515,27 @@ impl IndicatorHost {
         })
     }
 
+    fn output_at(
+        &self,
+        id: IndicatorInstanceId,
+        index: usize,
+    ) -> Option<(&ScriptIndicatorRuntime, usize)> {
+        let entry = self.entries.get(*self.entry_indices.get(&id)?)?;
+        let index = entry
+            .indices
+            .as_ref()
+            .map_or(Some(index), |map| map.previous_index(index))?;
+        Some((&entry.runtime, index))
+    }
+
     pub fn output_value_for(
         &self,
         id: IndicatorInstanceId,
         channel_id: &str,
         index: usize,
     ) -> Option<OutputValue> {
-        self.entry_indices
-            .get(&id)
-            .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| entry.runtime.output_value(channel_id, index))
+        let (runtime, index) = self.output_at(id, index)?;
+        runtime.output_value(channel_id, index)
     }
 
     pub fn output_color_for(
@@ -502,10 +544,8 @@ impl IndicatorHost {
         channel_id: &str,
         index: usize,
     ) -> Option<indicator_engine::Color> {
-        self.entry_indices
-            .get(&id)
-            .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| entry.runtime.output_color(channel_id, index))
+        let (runtime, index) = self.output_at(id, index)?;
+        runtime.output_color(channel_id, index)
     }
 
     pub fn marker_outputs_for(
@@ -513,10 +553,8 @@ impl IndicatorHost {
         id: IndicatorInstanceId,
         index: usize,
     ) -> Vec<indicator_engine::MarkerOutput> {
-        self.entry_indices
-            .get(&id)
-            .and_then(|entry_index| self.entries.get(*entry_index))
-            .map(|entry| entry.runtime.marker_outputs_at(index))
+        self.output_at(id, index)
+            .map(|(runtime, index)| runtime.marker_outputs_at(index))
             .unwrap_or_default()
     }
 
@@ -537,8 +575,8 @@ impl IndicatorHost {
                     .runtime
                     .segment_outputs()
                     .filter_map(|segment| {
-                        let start = segment.start_index;
-                        let end = segment.end_index;
+                        let start = entry.chart_index(segment.start_index)?;
+                        let end = entry.chart_index(segment.end_index)?;
                         if start.min(end) >= source_range.end
                             || start.max(end) < source_range.start
                             || !intersects_viewport(start, end)
@@ -562,6 +600,7 @@ impl IndicatorHost {
         self.entry_indices
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
+            .filter(|entry| entry.has_output_indices())
             .map(|entry| entry.runtime.level_outputs())
             .unwrap_or_default()
     }
@@ -572,10 +611,8 @@ impl IndicatorHost {
         channel_id: &str,
         index: usize,
     ) -> Option<indicator_engine::OhlcOutput> {
-        self.entry_indices
-            .get(&id)
-            .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| entry.runtime.ohlc_output(channel_id, index))
+        let (runtime, index) = self.output_at(id, index)?;
+        runtime.ohlc_output(channel_id, index)
     }
 
     pub fn range_output_for(
@@ -584,10 +621,8 @@ impl IndicatorHost {
         channel_id: &str,
         index: usize,
     ) -> Option<indicator_engine::RangeOutput> {
-        self.entry_indices
-            .get(&id)
-            .and_then(|entry_index| self.entries.get(*entry_index))
-            .and_then(|entry| entry.runtime.range_output(channel_id, index))
+        let (runtime, index) = self.output_at(id, index)?;
+        runtime.range_output(channel_id, index)
     }
 
     pub fn region_outputs_for_range(
@@ -599,11 +634,14 @@ impl IndicatorHost {
             .get(&id)
             .and_then(|entry_index| self.entries.get(*entry_index))
             .map(|entry| {
+                let range = source_range.clone().filter(|_| entry.indices.is_none());
                 entry
                     .runtime
-                    .region_outputs_in_range(source_range.clone())
+                    .region_outputs_in_range(range)
                     .into_iter()
-                    .filter_map(|region| {
+                    .filter_map(|mut region| {
+                        region.left_index = entry.chart_index(region.left_index)?;
+                        region.right_index = entry.chart_index(region.right_index)?;
                         if let Some(source_range) = &source_range {
                             region_intersects_source_range(&region, source_range).then_some(region)
                         } else {

@@ -1,3 +1,4 @@
+use super::BarChange;
 use super::tick_aggr::TickAggr;
 use super::viewport::{BarUnitWindow, TickIndex, XAxis};
 use crate::TickerStore;
@@ -11,7 +12,7 @@ use crate::chart::kline::studies::volume_profile::{
 };
 use crate::chart::kline::{LineStrokeStyle, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
-use crate::store::{CandleChange, Candles, TickSessionCursor, TradeAnchor, TradeChange};
+use crate::store::{Candles, TickSessionCursor, TradeAnchor, TradeChange};
 use exchange::{
     Kline, TickerInfo, Timeframe, Trade, UnixMs,
     unit::{Price, PriceStep, qty::Qty},
@@ -337,18 +338,15 @@ pub enum TradeUpdate {
     Historical,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct SeriesChanges {
-    pub candles: CandleChange,
+    pub candles: BarChange,
     pub trades: TradeUpdate,
 }
 
 impl SeriesChanges {
-    pub fn historical(self) -> bool {
-        matches!(
-            self.candles,
-            CandleChange::Corrected | CandleChange::Reindexed
-        ) || self.trades == TradeUpdate::Historical
+    pub fn historical(&self) -> bool {
+        self.candles.historical() || self.trades == TradeUpdate::Historical
     }
 }
 
@@ -980,14 +978,14 @@ impl KlineSeries {
 
         let revision = enabled.then(|| store.trade_revision(ticker));
         let delta = TradeChange::between(series.applied_trade_revision, revision);
-        if candles == CandleChange::Unchanged && matches!(delta, TradeChange::Unchanged) {
+        if candles == BarChange::Unchanged && matches!(delta, TradeChange::Unchanged) {
             return SeriesChanges::default();
         }
 
         let narrowed = old
             .zip(series.candles.as_ref().and_then(|bars| bars.get(start)))
             .is_some_and(|(a, b)| b.low > a.low || b.high < a.high);
-        let reindex = candles == CandleChange::Reindexed;
+        let reindex = matches!(candles, BarChange::Remapped(_) | BarChange::Reset);
         let first_new = series
             .candles
             .as_ref()
@@ -1044,7 +1042,7 @@ impl KlineSeries {
             self.naked_pocs.clear();
         } else if changes.historical() || narrowed {
             self.rebuild_footprint_pocs();
-        } else if candles != CandleChange::Unchanged {
+        } else if changes.candles != BarChange::Unchanged {
             self.update_footprint_pocs(start..self.point_count());
         }
         changes
@@ -1119,9 +1117,9 @@ impl KlineSeries {
                 self.update_footprint_pocs(start..self.point_count());
                 SeriesChanges {
                     candles: if self.point_count() > old_len {
-                        CandleChange::Appended(old_len.saturating_sub(1))
+                        BarChange::Appended(old_len.saturating_sub(1))
                     } else {
-                        CandleChange::Open
+                        BarChange::Open
                     },
                     trades: TradeUpdate::Live,
                 }
@@ -1131,7 +1129,7 @@ impl KlineSeries {
                 self.visible_profile_cache = None;
                 self.update_footprint_pocs(0..self.point_count());
                 SeriesChanges {
-                    candles: CandleChange::Reindexed,
+                    candles: BarChange::Reset,
                     trades: TradeUpdate::Historical,
                 }
             }
