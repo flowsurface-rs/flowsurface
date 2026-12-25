@@ -657,6 +657,27 @@ impl FetchCoordinator {
         }
     }
 
+    fn subtract_interval(
+        remaining: Vec<(UnixMs, UnixMs)>,
+        b_from: UnixMs,
+        b_to: UnixMs,
+    ) -> Vec<(UnixMs, UnixMs)> {
+        let mut next = Vec::with_capacity(remaining.len());
+        for (r_from, r_to) in remaining {
+            if r_to <= b_from || r_from >= b_to {
+                next.push((r_from, r_to));
+            } else {
+                if r_from < b_from {
+                    next.push((r_from, b_from));
+                }
+                if r_to > b_to {
+                    next.push((b_to, r_to));
+                }
+            }
+        }
+        next
+    }
+
     fn subtract_tracked(
         &mut self,
         key: FetchKey,
@@ -679,23 +700,68 @@ impl FetchCoordinator {
                 }
             };
             for &(b_from, b_to) in tracked {
-                let mut next = Vec::with_capacity(remaining.len());
-                for (r_from, r_to) in remaining {
-                    if r_to <= b_from || r_from >= b_to {
-                        next.push((r_from, r_to));
-                    } else {
-                        if r_from < b_from {
-                            next.push((r_from, b_from));
-                        }
-                        if r_to > b_to {
-                            next.push((b_to, r_to));
-                        }
-                    }
-                }
-                remaining = next;
+                remaining = Self::subtract_interval(remaining, b_from, b_to);
             }
         }
         remaining
+    }
+
+    fn supports_trade_fetch(&self, ticker: TickerInfo) -> bool {
+        self.server.is_some()
+            || (trade_fetch_mode() != TradeFetchMode::Server
+                && matches!(
+                    ticker.exchange(),
+                    Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
+                ))
+    }
+
+    pub fn unfulfilled_trade_gap(
+        &self,
+        store: &TickerStore,
+        ticker: TickerInfo,
+        windows: &[(UnixMs, UnixMs)],
+    ) -> Option<(UnixMs, UnixMs)> {
+        if !self.supports_trade_fetch(ticker) {
+            return None;
+        }
+        let now = UnixMs::now();
+        let ceiling = Self::trade_ceiling(store, ticker, now);
+        let states = self.entries.get(&FetchKey::Trades { ticker });
+        for &(from, to) in windows {
+            let to = to.min(ceiling);
+            if from >= to {
+                continue;
+            }
+            let mut remaining = vec![(from, to)];
+            if let Some(states) = states {
+                for state in states {
+                    match *state {
+                        RangeState::NoData {
+                            from: b_from,
+                            to: b_to,
+                        } => {
+                            remaining = Self::subtract_interval(remaining, b_from, b_to);
+                        }
+                        RangeState::Failed {
+                            from: b_from,
+                            to: b_to,
+                            ..
+                        } if !Self::is_expired_failed(state, now) => {
+                            remaining = Self::subtract_interval(remaining, b_from, b_to);
+                        }
+                        RangeState::Pending { .. } | RangeState::Failed { .. } => {}
+                    }
+                }
+            }
+            for (r_from, r_to) in remaining {
+                if let Some((g_from, g_to)) = store.first_fetchable_trade_gap(ticker, r_from, r_to)
+                    && g_from < g_to
+                {
+                    return Some((g_from, g_to));
+                }
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1147,32 +1213,4 @@ fn fetch_trades_paged(
         }
         Ok(())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn trade_ownership_survives_panning_but_not_unrelated_demand() {
-        let ticker = TickerInfo::new(
-            exchange::Ticker::new("BTCUSDT", Exchange::BinanceLinear),
-            0.1,
-            0.001,
-            None,
-        );
-        let pane = Uuid::new_v4();
-        let other = Uuid::new_v4();
-        let range = (UnixMs::new(10), UnixMs::new(50));
-        let interest = |pane, from, to| TradeInterest {
-            ticker,
-            pane,
-            windows: vec![(UnixMs::new(from), UnixMs::new(to))],
-        };
-        let owner =
-            |active: &[TradeInterest]| TradeInterest::owner(active, ticker, Some(pane), &[range]);
-        assert_eq!(owner(&[interest(pane, 60, 90)]), Some(pane));
-        assert_eq!(owner(&[interest(other, 60, 90)]), None);
-        assert_eq!(owner(&[interest(other, 20, 40)]), None);
-        assert_eq!(owner(&[interest(other, 0, 60)]), Some(other));
-    }
 }

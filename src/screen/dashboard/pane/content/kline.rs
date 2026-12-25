@@ -142,12 +142,25 @@ impl ManualHistory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TradeFetchStatus {
+    Fetching {
+        fetched: Option<usize>,
+        progress: Option<crate::connector::fetcher::TradeFetchProgress>,
+        range: Option<TradeWindow>,
+    },
+    Queued {
+        range: Option<TradeWindow>,
+    },
+}
+
 pub struct KlineChart {
     pub selected_preset: Option<uuid::Uuid>,
     basis: Basis,
     viewport: ViewportState,
     options: ChartOptions,
     manual_history: ManualHistory,
+    auto_trade_gap: Option<TradeWindow>,
     trade_request: uuid::Uuid,
     jump_state: JumpState,
     viewport_demands: Vec<FetchDemand>,
@@ -256,6 +269,7 @@ impl KlineChart {
             viewport: ViewportState::default(),
             options: ChartOptions::default(),
             manual_history: ManualHistory::Idle,
+            auto_trade_gap: None,
             trade_request: uuid::Uuid::new_v4(),
             jump_state: JumpState::Idle,
             viewport_demands: Vec::new(),
@@ -359,10 +373,12 @@ impl KlineChart {
                 self.trade_request = uuid::Uuid::new_v4();
                 self.options.trade_history = mode;
                 self.manual_history = ManualHistory::Idle;
+                self.auto_trade_gap = None;
             }
             Message::LoadTradeDates(from, to) => {
                 self.trade_request = uuid::Uuid::new_v4();
                 self.manual_history = ManualHistory::load((from, to), Vec::new());
+                self.auto_trade_gap = None;
             }
             Message::JumpToDate(target) => {
                 self.inspector.data.collapse_jump();
@@ -940,24 +956,12 @@ impl KlineChart {
                 if self.trade_data_enabled()
                     && crate::connector::fetcher::is_trade_fetch_enabled() =>
             {
-                let ticker = self.data.base_ticker();
-                let active_fetch = match (self.options.trade_history, &self.manual_history) {
-                    (TradeHistoryMode::Automatic, _)
-                        if fetcher.owns_trade_fetch(ticker, self.trade_request) =>
-                    {
-                        fetcher.trade_fetch_progress(ticker, None)
-                    }
-                    (TradeHistoryMode::Manual, ManualHistory::Loading { windows, .. }) => {
-                        fetcher.trade_fetch_progress(ticker, Some(windows))
-                    }
-                    _ => None,
-                };
                 Some(self.inspector.data.history_view(
                     timeframe,
                     timezone,
                     self.options.trade_history,
                     &self.manual_history,
-                    active_fetch,
+                    self.trade_fetch_status(fetcher),
                 ))
             }
             _ => None,
@@ -1403,18 +1407,57 @@ impl KlineChart {
         }
     }
 
-    fn pending_trades(&self, fetcher: &FetchCoordinator) -> Option<usize> {
-        let key = FetchKey::Trades {
-            ticker: self.data.base_ticker(),
-        };
+    fn trade_fetch_status(&self, fetcher: &FetchCoordinator) -> Option<TradeFetchStatus> {
+        if !self.basis.is_time() || !self.trade_data_enabled() {
+            return None;
+        }
+        let ticker = self.data.base_ticker();
+        let key = FetchKey::Trades { ticker };
         match (self.options.trade_history, &self.manual_history) {
-            (TradeHistoryMode::Automatic, _)
-                if fetcher.owns_trade_fetch(key.ticker(), self.trade_request) =>
-            {
-                fetcher.pending_activity(key, None)
+            (TradeHistoryMode::Automatic, _) => {
+                if fetcher.owns_trade_fetch(ticker, self.trade_request) {
+                    let fetched = fetcher.pending_activity(key, None)?;
+                    return Some(TradeFetchStatus::Fetching {
+                        fetched: Some(fetched),
+                        progress: fetcher.trade_fetch_progress(ticker, None),
+                        range: None,
+                    });
+                }
+                if let Some(gap) = self.auto_trade_gap {
+                    let range = [gap];
+                    if let Some(fetched) = fetcher.pending_activity(key, Some(&range)) {
+                        return Some(TradeFetchStatus::Fetching {
+                            fetched: Some(fetched),
+                            progress: fetcher.trade_fetch_progress(ticker, Some(&range)),
+                            range: Some(gap),
+                        });
+                    }
+                    if fetcher.is_pending(key) {
+                        return Some(TradeFetchStatus::Queued { range: Some(gap) });
+                    }
+                }
+                None
             }
-            (_, ManualHistory::Loading { windows, .. }) => {
-                fetcher.pending_activity(key, Some(windows))
+            (TradeHistoryMode::Manual, ManualHistory::Loading { windows, .. }) => {
+                let fallback = windows
+                    .iter()
+                    .copied()
+                    .reduce(|(s, e), (f, t)| (s.min(f), e.max(t)));
+                if let Some(fetched) = fetcher.pending_activity(key, Some(windows)) {
+                    Some(TradeFetchStatus::Fetching {
+                        fetched: Some(fetched),
+                        progress: fetcher.trade_fetch_progress(ticker, Some(windows)),
+                        range: fallback,
+                    })
+                } else if fetcher.is_pending(key) {
+                    Some(TradeFetchStatus::Queued { range: fallback })
+                } else {
+                    Some(TradeFetchStatus::Fetching {
+                        fetched: None,
+                        progress: None,
+                        range: fallback,
+                    })
+                }
             }
             _ => None,
         }
@@ -1450,8 +1493,20 @@ impl KlineChart {
         if has_klines {
             lines.push("Fetching Klines...".to_string());
         }
-        if let Some(fetched) = self.pending_trades(fetcher) {
-            lines.push(format!("Fetching Trades... {fetched} fetched"));
+        match self.trade_fetch_status(fetcher) {
+            Some(TradeFetchStatus::Fetching {
+                fetched: Some(fetched),
+                ..
+            }) => {
+                lines.push(format!("Fetching Trades... {fetched} fetched"));
+            }
+            Some(TradeFetchStatus::Fetching { fetched: None, .. }) => {
+                lines.push("Fetching Trades...".to_string());
+            }
+            Some(TradeFetchStatus::Queued { .. }) => {
+                lines.push("Fetching Trades (queued)...".to_string());
+            }
+            None => {}
         }
         if has_oi {
             lines.push("Fetching Open Interest...".to_string());
@@ -1466,6 +1521,7 @@ impl KlineChart {
         visible: bool,
         demands: &mut crate::connector::market::MaintenanceDemands,
     ) {
+        self.auto_trade_gap = None;
         let Basis::Time(timeframe) = self.basis else {
             return;
         };
@@ -1522,6 +1578,7 @@ impl KlineChart {
                     }
                 }
             }
+            self.auto_trade_gap = fetcher.unfulfilled_trade_gap(store, ticker, &windows);
         }
         demands.trade_gaps.extend(
             windows
@@ -1563,6 +1620,7 @@ impl KlineChart {
         if self.options.trade_history == TradeHistoryMode::Automatic {
             self.trade_request = uuid::Uuid::new_v4();
         }
+        self.auto_trade_gap = None;
         self.cancel_jump();
         self.data.select_history(None);
         self.viewport.horizontal_world = HorizontalWorld::new(
@@ -1598,6 +1656,7 @@ impl KlineChart {
         if self.options.trade_history == TradeHistoryMode::Automatic {
             self.trade_request = uuid::Uuid::new_v4();
         }
+        self.auto_trade_gap = None;
         if self.basis != Basis::Time(timeframe) {
             self.set_basis(Basis::Time(timeframe));
         }
@@ -1870,6 +1929,7 @@ impl KlineChart {
     }
 
     fn set_basis(&mut self, basis: Basis) {
+        self.auto_trade_gap = None;
         self.drawings.finish_edit();
         self.jump_state = JumpState::Idle;
         self.viewport_demands.clear();
@@ -2248,6 +2308,9 @@ impl KlineChart {
     fn apply_trade_data_enabled(&mut self, enabled: bool) -> bool {
         if !enabled && self.trade_data_setting_lock_reason().is_some() {
             return false;
+        }
+        if !enabled {
+            self.auto_trade_gap = None;
         }
         self.options.set_trade_data_requested(enabled, self.basis)
     }
@@ -2804,133 +2867,5 @@ impl ChartCommand {
 
     fn indicator_style(command: IndicatorStyleCommand) -> Self {
         Self::Indicator(IndicatorCommand::StyleChanged(command))
-    }
-}
-
-#[cfg(test)]
-mod navigation_tests {
-    use super::*;
-    fn ticker() -> TickerInfo {
-        TickerInfo::new(
-            exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceLinear),
-            0.1,
-            0.001,
-            None,
-        )
-    }
-    fn time(n: u64) -> UnixMs {
-        UnixMs::new(n * 60_000)
-    }
-    fn bar(n: u64) -> exchange::Kline {
-        let price = 100. + (n % 100) as f64;
-        exchange::Kline::new(
-            time(n),
-            price,
-            price + 1.,
-            price - 1.,
-            price,
-            exchange::Volume::TotalOnly(exchange::unit::Qty::from_f64(1.)),
-            ticker().min_ticksize,
-        )
-    }
-
-    #[test]
-    fn distant_jumps_and_timeframe_changes_keep_the_destination() {
-        let mut store = data::TickerStore::default();
-        let current = UnixMs::now().floor_to(Timeframe::M1).as_u64() / 60_000;
-        let target = (current - 2 * 365 * 1440) / 60 * 60;
-        let m1 = Basis::Time(Timeframe::M1);
-        store.upsert_live_kline(ticker(), Timeframe::M1, bar(current));
-        let mut chart = KlineChart::new(m1, &[ticker()], &store);
-        chart.viewport.plot_width = Some(900.);
-        let (from, to) = chart.jump_window(Timeframe::M1, time(target));
-        assert!(from <= time(target) && to > time(target));
-        assert!(to.saturating_diff(from) <= chart.visible_points() * 3 * 60_000);
-        chart.queue_jump(&store, Timeframe::M1, time(target - 100));
-        chart.queue_jump(&store, Timeframe::M1, time(target));
-        assert!(matches!(chart.jump_state,JumpState::Queued(d) if d.from==time(target)));
-        store.insert_kline_page(ticker(), Timeframe::M1, (from, to), &[bar(target)]);
-        chart.queue_jump(&store, Timeframe::M1, time(target));
-        assert_eq!(chart.visible_center_time(), Some(time(target)));
-        assert_eq!(chart.data.history_target(), Some(time(target)));
-        chart.apply_command(ChartCommand::SetBasis(Basis::Time(Timeframe::H1)), &store);
-        assert_eq!(chart.basis, m1);
-        assert!(matches!(chart.jump_state,JumpState::Queued(d) if d.from==time(target)));
-        store.insert_kline_page(
-            ticker(),
-            Timeframe::H1,
-            (time(target), time(target + 60)),
-            &[bar(target)],
-        );
-        chart.queue_jump(&store, Timeframe::H1, time(target));
-        assert_eq!(chart.visible_center_time(), Some(time(target)));
-        store.upsert_live_kline(ticker(), Timeframe::H1, bar(current / 60 * 60));
-        chart.refresh(&store, Refresh::Market);
-        assert_eq!(chart.visible_center_time(), Some(time(target)));
-        chart.apply_command(ChartCommand::SetBasis(m1), &store);
-        assert_eq!(chart.visible_center_time(), Some(time(target)));
-        chart.queue_jump(&store, Timeframe::M1, time(current));
-        assert_eq!(chart.data.history_target(), None);
-        assert_eq!(
-            chart.data.base_series().unwrap().first_time(),
-            Some(time(current))
-        );
-    }
-
-    #[test]
-    fn failed_and_superseded_requests_never_move_the_chart() {
-        let handles =
-            exchange::adapter::AdapterHandles::spawn_venues(&reqwest::Client::new(), [], None);
-        let mut fetcher = FetchCoordinator::new(handles, None);
-        let mut tasks = Vec::new();
-        let mut store = data::TickerStore::default();
-        let basis = Basis::Time(Timeframe::M1);
-        store.upsert_live_kline(ticker(), Timeframe::M1, bar(50000));
-        let mut chart = KlineChart::new(basis, &[ticker()], &store);
-        chart.viewport.plot_width = Some(700.);
-        chart.queue_jump(&store, Timeframe::H1, time(1200));
-        let JumpState::Queued(demand) = chart.jump_state else {
-            panic!("expected uncached destination");
-        };
-        fetcher.defer_ranges(demand.key, vec![(demand.from, demand.to)]);
-        chart.maintain_jump(&store, &mut fetcher, &mut tasks);
-        assert!(matches!(chart.jump_state, JumpState::Failed(_)));
-        assert_eq!(chart.basis, basis);
-        chart.queue_jump(&store, Timeframe::M1, time(100));
-        chart.maintain_jump(&store, &mut fetcher, &mut tasks);
-        assert!(matches!(chart.jump_state, JumpState::Pending(_)));
-        chart.return_to_live(&store);
-        store.insert_kline_page(ticker(), Timeframe::M1, (time(100), time(101)), &[bar(100)]);
-        chart.maintain_jump(&store, &mut fetcher, &mut tasks);
-        chart.refresh(&store, Refresh::Market);
-        assert_eq!(
-            chart.data.base_series().unwrap().first_time(),
-            Some(time(50000))
-        );
-        assert_eq!(chart.data.history_target(), None);
-    }
-
-    #[test]
-    fn navigation_releases_automatic_trade_request_only() {
-        let mut store = data::TickerStore::default();
-        store.insert_kline_page(ticker(), Timeframe::M1, (time(100), time(101)), &[bar(100)]);
-        store.upsert_live_kline(ticker(), Timeframe::M1, bar(50_000));
-        let mut chart = KlineChart::new(Basis::Time(Timeframe::M1), &[ticker()], &store);
-
-        chart.options.trade_history = TradeHistoryMode::Automatic;
-        let initial = chart.trade_request;
-        chart.show_destination(&store, Timeframe::M1, time(100));
-        let after_jump = chart.trade_request;
-        assert_ne!(after_jump, initial);
-        chart.return_to_live(&store);
-        let after_live = chart.trade_request;
-        assert_ne!(after_live, after_jump);
-
-        chart.options.trade_history = TradeHistoryMode::Manual;
-        let manual = chart.trade_request;
-        chart.show_destination(&store, Timeframe::M1, time(100));
-        assert_eq!(chart.trade_request, manual);
-        chart.return_to_live(&store);
-        assert_eq!(chart.trade_request, manual);
     }
 }

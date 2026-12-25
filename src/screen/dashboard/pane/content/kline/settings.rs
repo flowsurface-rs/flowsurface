@@ -2373,7 +2373,7 @@ impl DataSettingsState {
         zone: data::UserTimezone,
         mode: super::TradeHistoryMode,
         request: &super::ManualHistory,
-        active_fetch: Option<crate::connector::fetcher::TradeFetchProgress>,
+        trade_status: Option<super::TradeFetchStatus>,
     ) -> Element<'static, ChartMessage> {
         use super::{ManualHistory, TradeHistoryMode};
         use iced::widget::{radio, space};
@@ -2382,17 +2382,10 @@ impl DataSettingsState {
             data::UserTimezone::Utc => "UTC",
             data::UserTimezone::Local => "Local",
         };
+        if let Some(status) = trade_status {
+            return fetching_trades_view(status, zone, zone_label);
+        }
         let automatic = mode == TradeHistoryMode::Automatic;
-        if automatic && let Some(progress) = active_fetch {
-            return fetching_trades_view(Some(progress), None, zone, zone_label);
-        }
-        if !automatic && let ManualHistory::Loading { windows, .. } = request {
-            let fallback = windows
-                .iter()
-                .copied()
-                .reduce(|(start, end), (from, to)| (start.min(from), end.max(to)));
-            return fetching_trades_view(active_fetch, fallback, zone, zone_label);
-        }
 
         let mut controls = column![
             column![
@@ -2525,17 +2518,26 @@ fn field_label(label: &str) -> iced::widget::Text<'_> {
 }
 
 fn fetching_trades_view(
-    active: Option<crate::connector::fetcher::TradeFetchProgress>,
-    fallback_range: Option<(UnixMs, UnixMs)>,
+    status: super::TradeFetchStatus,
     zone: data::UserTimezone,
     zone_label: &str,
 ) -> Element<'static, ChartMessage> {
-    let heading = match active {
-        Some(progress) => format!("Fetching historical trades ({}%)", progress.pct),
-        None => "Fetching historical trades".to_string(),
+    let (heading, displayed_range) = match status {
+        super::TradeFetchStatus::Fetching {
+            progress, range, ..
+        } => {
+            let heading = match progress {
+                Some(progress) => format!("Fetching historical trades ({}%)", progress.pct),
+                None => "Fetching historical trades".to_string(),
+            };
+            (heading, progress.map(|p| (p.from, p.to)).or(range))
+        }
+        super::TradeFetchStatus::Queued { range } => {
+            ("Queued for historical trades".to_string(), range)
+        }
     };
     let mut info = column![text(heading).size(style::text_size::SMALL)].spacing(4);
-    if let Some((from, to)) = active.map(|p| (p.from, p.to)).or(fallback_range) {
+    if let Some((from, to)) = displayed_range {
         info = info.push(crate::widget::text::muted(format_trade_range(
             from, to, zone, zone_label,
         )));
