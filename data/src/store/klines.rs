@@ -77,6 +77,13 @@ impl Coverage {
             .copied()
             .filter(|&(start, _)| start <= target)
     }
+
+    fn last_before(&self, target: UnixMs) -> Option<Window> {
+        self.0
+            .partition_point(|&(_, end)| end <= target)
+            .checked_sub(1)
+            .map(|i| self.0[i])
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -208,6 +215,7 @@ impl Candles {
 #[derive(Debug)]
 struct DirectKlineSeries {
     coverage: Coverage,
+    live_end: Option<UnixMs>,
     bars: BTreeMap<UnixMs, StoredKline>,
     history: OnceLock<Arc<[Kline]>>,
     all_bars: OnceLock<Arc<[Kline]>>,
@@ -220,6 +228,7 @@ impl DirectKlineSeries {
     fn new(generation: u64) -> Self {
         Self {
             coverage: Coverage::default(),
+            live_end: None,
             bars: BTreeMap::new(),
             history: OnceLock::new(),
             all_bars: OnceLock::new(),
@@ -460,11 +469,37 @@ impl TickerStore {
             || std::borrow::Cow::Owned(Coverage::default()),
             |s| std::borrow::Cow::Borrowed(&s.coverage),
         );
+        let mut prev_tail_end = None;
         for i in bars.direct_len..bars.len() {
             let t = bars.get(i)?.time;
-            coverage
-                .to_mut()
-                .include((t, t.offset_by_timeframe(timeframe, 1)));
+            let end = t.offset_by_timeframe(timeframe, 1);
+            let from = if i == bars.direct_len {
+                if let Some(series) = direct {
+                    if let Some(prev) = series.live_end
+                        && prev < t
+                    {
+                        prev
+                    } else if series.live_end.is_none()
+                        && let Some((_, prev_end)) = coverage.last_before(t)
+                        && prev_end.offset_by_timeframe(timeframe, 1) >= t
+                    {
+                        prev_end
+                    } else {
+                        t
+                    }
+                } else {
+                    t
+                }
+            } else if let Some(prev) = prev_tail_end
+                && prev < t
+                && tail.is_some_and(|m1| m1.live_end.is_some())
+            {
+                prev
+            } else {
+                t
+            };
+            coverage.to_mut().include((from, end));
+            prev_tail_end = Some(end);
         }
         let (from, to) = match selection {
             CandleSelection::Live => coverage.containing(bars.latest.time)?,
@@ -673,7 +708,16 @@ impl TickerStore {
             .0
             .entry(timeframe)
             .or_insert_with(|| DirectKlineSeries::new(seq));
-        if series.coverage.include(page) {
+        let mut changed = series.coverage.include(page);
+        if let Some(live_end) = series.live_end
+            && page.1 < live_end
+            && let Some((live_start, _)) = series.coverage.containing(live_end.saturating_sub(1))
+            && page.1 < live_start
+            && page.1.offset_by_timeframe(timeframe, 1) >= live_start
+        {
+            changed |= series.coverage.include((page.1, live_start));
+        }
+        if changed {
             series.rev = seq;
         }
         for &bar in klines {
@@ -715,9 +759,18 @@ impl TickerStore {
             .0
             .entry(timeframe)
             .or_insert_with(|| DirectKlineSeries::new(seq));
-        series
-            .coverage
-            .include((kline.time, kline.time.offset_by_timeframe(timeframe, 1)));
+        let end = kline.time.offset_by_timeframe(timeframe, 1);
+        let from = if let Some(prev) = series.live_end {
+            if prev < kline.time { prev } else { kline.time }
+        } else if let Some((_, prev_end)) = series.coverage.last_before(kline.time)
+            && prev_end.offset_by_timeframe(timeframe, 1) >= kline.time
+        {
+            prev_end
+        } else {
+            kline.time
+        };
+        series.coverage.include((from, end));
+        series.live_end = Some(series.live_end.map_or(end, |prev| prev.max(end)));
         series.write_kline(kline, CandleSource::Live, seq);
     }
 }
