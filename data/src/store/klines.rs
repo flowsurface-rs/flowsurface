@@ -536,23 +536,8 @@ impl TickerStore {
     }
 
     pub fn has_candle(&self, ticker: TickerInfo, timeframe: Timeframe, target: UnixMs) -> bool {
-        if self
-            .candle_in_window(
-                ticker,
-                timeframe,
-                target,
-                target.offset_by_timeframe(timeframe, 1),
-            )
+        self.candles(ticker, timeframe, CandleSelection::Historical(target))
             .is_some()
-        {
-            return true;
-        }
-        // Historical jumps must survive the live tail being replaced by direct candles.
-        timeframe != Timeframe::M1
-            && target == UnixMs::now().floor_to(timeframe)
-            && self
-                .candles(ticker, timeframe, CandleSelection::Live)
-                .is_some_and(|bars| bars.latest.time == target)
     }
 
     fn snapshot(

@@ -1633,7 +1633,7 @@ impl KlineChart {
     fn queue_jump(&mut self, store: &data::TickerStore, timeframe: Timeframe, time: UnixMs) {
         let target = time.floor_to(timeframe);
         let ticker = self.data.base_ticker();
-        if target == UnixMs::now().floor_to(timeframe) && self.basis == Basis::Time(timeframe) {
+        if target >= UnixMs::now().floor_to(timeframe) && self.basis == Basis::Time(timeframe) {
             self.return_to_live(store);
         } else if store.has_candle(ticker, timeframe, target) {
             self.show_destination(store, timeframe, target);
@@ -1765,6 +1765,16 @@ impl KlineChart {
         let target = demand.from;
         if store.has_candle(ticker, timeframe, target) {
             self.show_destination(store, timeframe, target);
+            return;
+        }
+        let now = UnixMs::now();
+        if !FetchCoordinator::is_kline_settled(timeframe, target, now) {
+            if target >= now.floor_to(timeframe) {
+                if self.basis != Basis::Time(timeframe) {
+                    self.set_basis(Basis::Time(timeframe));
+                }
+                self.return_to_live(store);
+            }
             return;
         }
         if matches!(self.jump_state, JumpState::Queued(_))
@@ -2086,7 +2096,9 @@ impl KlineChart {
                                 self.indicators.instances.max_positive_output_offset(),
                             )
                             .is_some())
-                    && let Some(center) = self.visible_center_time()
+                    && let Some(center) = self
+                        .visible_center_time()
+                        .filter(|t| t.floor_to(tf) < UnixMs::now().floor_to(tf))
                 {
                     self.queue_jump(ticker_store, tf, center);
                     return ChartUpdate::default();

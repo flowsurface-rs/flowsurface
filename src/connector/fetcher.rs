@@ -569,6 +569,10 @@ impl FetchCoordinator {
         })
     }
 
+    pub fn is_kline_settled(timeframe: Timeframe, target: UnixMs, now: UnixMs) -> bool {
+        target.offset_by_timeframe(timeframe, 1) <= now.saturating_sub(Self::KLINE_SETTLE_MS)
+    }
+
     pub fn kline_range_status(
         &self,
         ticker: TickerInfo,
