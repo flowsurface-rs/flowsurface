@@ -241,12 +241,12 @@ pub fn load_boot_settings() -> BootSettings {
 }
 
 pub fn cleanup_old_market_data() -> usize {
-    let paths = ["um", "cm"].map(|market_type| {
-        data_path(Some(&format!(
-            "market_data/binance/data/futures/{}/daily/aggTrades",
-            market_type
-        )))
-    });
+    let paths = [
+        "market_data/binance/data/spot/daily/aggTrades",
+        "market_data/binance/data/futures/um/daily/aggTrades",
+        "market_data/binance/data/futures/cm/daily/aggTrades",
+    ]
+    .map(|subpath| data_path(Some(subpath)));
 
     let total_deleted: usize = paths.iter().map(cleanup_directory).sum();
 
