@@ -1438,7 +1438,11 @@ impl DrawingTools {
             } else {
                 btn.on_press(on_sidebar_message(DrawingMessage::SelectTool(tool)))
             };
-            tools = tools.push(tooltip(button, Some(tool.label()), TooltipPosition::Right));
+            let label = match tool {
+                DrawingTool::Measure => "Measure (Shift+Click)",
+                _ => tool.label(),
+            };
+            tools = tools.push(tooltip(button, Some(label), TooltipPosition::Right));
         }
 
         let tools_scroll = iced::widget::scrollable::Scrollable::with_direction(
@@ -1469,9 +1473,15 @@ impl DrawingTools {
         .width(iced::Length::Fill)
         .on_press(on_sidebar_message(DrawingMessage::ShowObjectListPage));
 
+        let magnet_tooltip = if cfg!(target_os = "macos") {
+            "Magnet (Hold Cmd)"
+        } else {
+            "Magnet (Hold Ctrl)"
+        };
+
         let content = iced::widget::column![
             tools_scroll,
-            tooltip(magnet_button, Some("Magnet"), TooltipPosition::Right),
+            tooltip(magnet_button, Some(magnet_tooltip), TooltipPosition::Right),
             tooltip(objects_button, Some("Drawings"), TooltipPosition::Right),
         ]
         .spacing(6)
