@@ -250,19 +250,16 @@ impl<'de> Deserialize<'de> for SerTicker {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        let parts: Vec<&str> = s.split(':').collect();
-
-        if parts.len() != 2 {
+        // Split on the first ':' only, symbols may contain ':' themselves
+        // (e.g. Hyperliquid HIP-3 perps like `xyz:XYZ100`)
+        let Some((exchange_str, ticker_str)) = s.split_once(':') else {
             return Err(serde::de::Error::custom(format!(
                 "Invalid ExchangeTicker format: expected 'Exchange:Ticker', got '{}'",
                 s
             )));
-        }
+        };
 
-        let exchange_str = parts[0];
         let exchange = Self::string_to_exchange(exchange_str).map_err(serde::de::Error::custom)?;
-
-        let ticker_str = parts[1];
         let ticker = Ticker::new(ticker_str, exchange);
 
         Ok(SerTicker { exchange, ticker })
@@ -725,5 +722,37 @@ impl TickMultiplier {
     pub fn multiply_with_min_tick_step(&self, ticker_info: TickerInfo) -> PriceStep {
         let min_step: PriceStep = ticker_info.min_ticksize.into();
         self.multiply_step(min_step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ser_ticker_roundtrips_symbol_with_colon() {
+        // Hyperliquid builder-deployed (HIP-3) perps are named `dex:COIN`
+        let original = SerTicker::new(Exchange::HyperliquidLinear, "xyz:XYZ100");
+
+        let json = serde_json::to_string(&original).unwrap();
+        assert_eq!(json, "\"HyperliquidLinear:xyz:XYZ100\"");
+
+        let parsed: SerTicker = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, original);
+        assert_eq!(parsed.ticker.as_str(), "xyz:XYZ100");
+    }
+
+    #[test]
+    fn ser_ticker_roundtrips_plain_symbol() {
+        let original = SerTicker::new(Exchange::BinanceLinear, "BTCUSDT");
+
+        let json = serde_json::to_string(&original).unwrap();
+        let parsed: SerTicker = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn ser_ticker_rejects_missing_exchange_separator() {
+        assert!(serde_json::from_str::<SerTicker>("\"BTCUSDT\"").is_err());
     }
 }
