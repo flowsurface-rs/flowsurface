@@ -285,7 +285,15 @@ fn process_perp_assets(
             if ctx.mid_price.is_none() {
                 return Ok(None);
             }
-            let ticker = create_perp_ticker(&asset_info.name, exchange, collateral_token_name);
+            let Some(ticker) =
+                create_perp_ticker(&asset_info.name, exchange, collateral_token_name)
+            else {
+                log::warn!(
+                    "Skipping unsupported Hyperliquid perp symbol: {}",
+                    asset_info.name
+                );
+                return Ok(None);
+            };
             Ok(Some((ticker, (asset_info.sz_decimals, ctx))))
         },
     )?;
@@ -293,26 +301,38 @@ fn process_perp_assets(
     Ok(collect_ticker_metadata(parsed))
 }
 
-fn create_perp_ticker(symbol: &str, exchange: Exchange, quote_symbol: Option<&str>) -> Ticker {
+fn create_perp_ticker(
+    symbol: &str,
+    exchange: Exchange,
+    quote_symbol: Option<&str>,
+) -> Option<Ticker> {
+    if !Ticker::is_valid_symbol(symbol) {
+        return None;
+    }
+
     let Some(quote_symbol) = quote_symbol else {
-        return Ticker::new(symbol, exchange);
+        return Some(Ticker::new(symbol, exchange));
     };
 
     if symbol.ends_with(quote_symbol) {
-        return Ticker::new(symbol, exchange);
+        return Some(Ticker::new(symbol, exchange));
     }
 
     let display_symbol = format!("{}{}", symbol, quote_symbol);
-    if display_symbol.len() > Ticker::MAX_LEN as usize {
+    if !Ticker::is_valid_display(&display_symbol) {
         log::warn!(
-            "Hyperliquid perp display symbol too long, keeping raw symbol: {} -> {}",
+            "Hyperliquid perp display symbol invalid, keeping raw symbol: {} -> {}",
             symbol,
             display_symbol
         );
-        return Ticker::new(symbol, exchange);
+        return Some(Ticker::new(symbol, exchange));
     }
 
-    Ticker::new_with_display(symbol, exchange, Some(&display_symbol))
+    Some(Ticker::new_with_display(
+        symbol,
+        exchange,
+        Some(&display_symbol),
+    ))
 }
 
 fn process_spot_assets(
@@ -338,8 +358,24 @@ fn process_spot_assets(
             if ctx.mid_price.is_none() {
                 return Ok(None);
             }
+            if !Ticker::is_valid_symbol(&pair.name) {
+                log::warn!(
+                    "Skipping unsupported Hyperliquid spot symbol: {}",
+                    pair.name
+                );
+                return Ok(None);
+            }
             let display_symbol = create_display_symbol(&pair.name, &spot_meta.tokens, &pair.tokens);
-            let ticker = Ticker::new_with_display(&pair.name, exchange, Some(&display_symbol));
+            let ticker = if Ticker::is_valid_display(&display_symbol) {
+                Ticker::new_with_display(&pair.name, exchange, Some(&display_symbol))
+            } else {
+                log::warn!(
+                    "Hyperliquid spot display symbol invalid, keeping raw symbol: {} -> {}",
+                    pair.name,
+                    display_symbol
+                );
+                Ticker::new(&pair.name, exchange)
+            };
             Ok(Some((ticker, (base_token.sz_decimals, ctx))))
         },
     )?;

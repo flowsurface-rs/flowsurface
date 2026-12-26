@@ -287,6 +287,14 @@ pub struct Ticker {
 impl Ticker {
     const MAX_LEN: u8 = 28;
 
+    pub(crate) fn is_valid_symbol(symbol: &str) -> bool {
+        !symbol.is_empty() && symbol.len() <= Self::MAX_LEN as usize && !symbol.contains('|')
+    }
+
+    pub(crate) fn is_valid_display(display: &str) -> bool {
+        display.len() <= Self::MAX_LEN as usize && display.is_ascii() && !display.contains('|')
+    }
+
     pub fn new(ticker: &str, exchange: Exchange) -> Self {
         Self::new_with_display(ticker, exchange, None)
     }
