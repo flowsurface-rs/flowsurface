@@ -143,6 +143,15 @@ impl ResolvedStream {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        match self {
+            ResolvedStream::Waiting { streams, .. } | ResolvedStream::Blocked { streams, .. } => {
+                streams.is_empty()
+            }
+            ResolvedStream::Ready(streams) => streams.is_empty(),
+        }
+    }
+
     /// Returns streams to resolve only if the retry interval has elapsed.
     pub fn due_streams_to_resolve(&mut self, now: Instant) -> Option<Vec<PersistStreamKind>> {
         let (streams, last_attempt) = match self {

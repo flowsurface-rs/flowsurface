@@ -1244,6 +1244,12 @@ pub enum TradeHistoryMode {
     Automatic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotScope {
+    Preset,
+    Inherited,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChartOptions {
@@ -1261,6 +1267,21 @@ impl ChartOptions {
         self.trade_history = local.trade_history;
         self.footprint.visible = local.footprint.visible;
         self
+    }
+
+    pub fn apply_trade_preferences(mut self, local: Self, scope: SnapshotScope) -> Self {
+        match scope {
+            SnapshotScope::Preset => self.with_trade_preferences(local),
+            SnapshotScope::Inherited => {
+                self.footprint.visible = false;
+                self
+            }
+        }
+    }
+
+    pub fn trade_fetch_prefs_differ(self, other: Self) -> bool {
+        self.trade_data_requested != other.trade_data_requested
+            || self.trade_history != other.trade_history
     }
 
     pub fn set_trade_data_requested(&mut self, enabled: bool, basis: Basis) -> bool {
@@ -1313,8 +1334,8 @@ impl SettingsSnapshot {
         settings
     }
 
-    pub fn preset_settings(mut self) -> Self {
-        self.options = self.options.with_trade_preferences(ChartOptions::default());
+    pub fn inherited_settings(mut self) -> Self {
+        self.options.footprint.visible = false;
         self.tpo_profile_edits = TpoBoundaryEdits::default();
         for panel in &mut self.panels {
             panel
@@ -1328,6 +1349,19 @@ impl SettingsSnapshot {
             }
         }
         self
+    }
+
+    pub fn preset_settings(mut self) -> Self {
+        self = self.inherited_settings();
+        self.options = self.options.with_trade_preferences(ChartOptions::default());
+        self
+    }
+
+    pub fn for_scope(self, scope: SnapshotScope) -> Self {
+        match scope {
+            SnapshotScope::Preset => self.preset_settings(),
+            SnapshotScope::Inherited => self.inherited_settings(),
+        }
     }
 
     pub fn indicator_instance_store(&self) -> IndicatorInstanceStore {

@@ -17,7 +17,7 @@ use crate::{
 use data::chart::kline::indicators::manifest;
 use data::{
     PaneSettingsSnapshot,
-    chart::Basis,
+    chart::{Basis, kline::SnapshotScope},
     layout::pane::{ContentKind, Settings, VisualConfig},
 };
 use exchange::{TickerInfo, Timeframe};
@@ -114,7 +114,7 @@ impl Content {
         }
     }
 
-    pub(super) fn settings_snapshot(&self) -> Option<PaneSettingsSnapshot> {
+    pub(super) fn settings_snapshot(&self, scope: SnapshotScope) -> Option<PaneSettingsSnapshot> {
         match self {
             Content::ShaderHeatmap(HeatmapContent::Active(chart)) => Some(
                 PaneSettingsSnapshot::Heatmap(data::chart::heatmap::SettingsSnapshot {
@@ -129,7 +129,7 @@ impl Content {
             Content::Kline {
                 chart: Some(chart), ..
             } => Some(PaneSettingsSnapshot::Kline {
-                settings: Box::new(chart.preset_settings()),
+                settings: Box::new(chart.settings_snapshot().for_scope(scope)),
                 selected_preset: chart.selected_preset,
             }),
             _ => None,

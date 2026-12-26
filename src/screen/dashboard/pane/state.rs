@@ -37,7 +37,10 @@ use crate::{
 use data::layout::dashboard::LinkSettings;
 use data::{
     PaneSettingsSnapshot, UserTimezone,
-    chart::{Basis, kline::ChartSettings},
+    chart::{
+        Basis,
+        kline::{ChartSettings, SnapshotScope},
+    },
     layout::pane::{ContentKind, LinkGroup, PaneSetup, Settings, VisualConfig},
     stream::{PersistStreamKind, ResolvedStream},
 };
@@ -1723,8 +1726,12 @@ impl State {
         self.id
     }
 
-    pub fn settings_snapshot(&self) -> Option<PaneSettingsSnapshot> {
-        self.content.settings_snapshot()
+    pub fn settings_snapshot(&self, scope: SnapshotScope) -> Option<PaneSettingsSnapshot> {
+        self.content.settings_snapshot(scope)
+    }
+
+    pub fn is_uninitialized_placeholder(&self) -> bool {
+        !self.content.initialized() && self.streams.is_empty()
     }
 
     pub fn set_visual_config(&mut self, config: VisualConfig) -> bool {
@@ -1738,6 +1745,7 @@ impl State {
     pub fn apply_settings_snapshot(
         &mut self,
         snapshot: &PaneSettingsSnapshot,
+        scope: SnapshotScope,
         ticker_store: &data::TickerStore,
     ) -> ChartDataUpdate {
         match snapshot {
@@ -1762,7 +1770,7 @@ impl State {
                     return ChartDataUpdate::default();
                 };
                 let demands = chart
-                    .apply_settings_snapshot(settings, *selected_preset, ticker_store)
+                    .apply_settings_snapshot(settings, *selected_preset, scope, ticker_store)
                     .unwrap_or_default();
                 self.reconcile_inspector();
                 return ChartDataUpdate {

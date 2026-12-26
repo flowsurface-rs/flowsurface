@@ -242,9 +242,13 @@ impl Dashboard {
                         return (Task::none(), None);
                     }
                     let update = if to_sync {
-                        let Some(snapshot) = self
-                            .get_pane(main_window.id, window, pane)
-                            .and_then(pane::State::settings_snapshot)
+                        let Some(snapshot) =
+                            self.get_pane(main_window.id, window, pane)
+                                .and_then(|state| {
+                                    state.settings_snapshot(
+                                        data::chart::kline::SnapshotScope::Preset,
+                                    )
+                                })
                         else {
                             return (Task::none(), None);
                         };
@@ -675,6 +679,41 @@ impl Dashboard {
         state.go_back()
     }
 
+    fn resolve_inherited_settings(
+        &self,
+        main_window: window::Id,
+        window: window::Id,
+        selected_pane: pane_grid::Pane,
+        content_kind: ContentKind,
+        group: Option<data::layout::pane::LinkGroup>,
+    ) -> Option<(
+        data::PaneSettingsSnapshot,
+        data::chart::kline::SnapshotScope,
+    )> {
+        use data::chart::kline::SnapshotScope;
+
+        group
+            .filter(|&group| self.link_settings(Some(group)).settings)
+            .and_then(|group| {
+                self.group_settings_source(
+                    main_window,
+                    group,
+                    content_kind,
+                    None,
+                    Some((window, selected_pane)),
+                )
+            })
+            .map(|(_, snapshot)| (snapshot, SnapshotScope::Preset))
+            .or_else(|| {
+                self.iter_all_panes(main_window).find_map(|(w, p, state)| {
+                    ((w, p) != (window, selected_pane) && state.content.kind() == content_kind)
+                        .then(|| state.settings_snapshot(SnapshotScope::Inherited))
+                        .flatten()
+                        .map(|snapshot| (snapshot, SnapshotScope::Inherited))
+                })
+            })
+    }
+
     fn init_pane(
         &mut self,
         ticker_store: &data::TickerStore,
@@ -689,19 +728,66 @@ impl Dashboard {
         }
         self.clear_crosshair();
 
-        {
+        let (is_new_kind, should_inherit, group) = {
+            let Some(state) = self.get_pane(main_window, window, selected_pane) else {
+                return Task::none();
+            };
+            let is_new_kind = state.content.kind() != content_kind;
+            (
+                is_new_kind,
+                is_new_kind || state.is_uninitialized_placeholder(),
+                state.link_group,
+            )
+        };
+
+        let inherited = should_inherit
+            .then(|| {
+                self.resolve_inherited_settings(
+                    main_window,
+                    window,
+                    selected_pane,
+                    content_kind,
+                    group,
+                )
+            })
+            .flatten();
+
+        let demands = {
             let Some(state) = self.get_mut_pane(main_window, window, selected_pane) else {
                 return Task::none();
             };
 
-            if state.content.kind() != content_kind {
+            if is_new_kind {
                 state.settings.visual_config = None;
             }
 
             state.set_content_and_streams(vec![ticker_info], content_kind, ticker_store);
-        }
 
-        self.refresh_streams(main_window)
+            match inherited {
+                Some((snapshot, scope)) => {
+                    state
+                        .apply_settings_snapshot(&snapshot, scope, ticker_store)
+                        .demands
+                }
+                None => Vec::new(),
+            }
+        };
+
+        let streams_task = self.refresh_streams(main_window);
+        if demands.is_empty() {
+            streams_task
+        } else {
+            Task::batch([
+                streams_task,
+                self.refresh_chart_data(
+                    main_window,
+                    pane::ChartDataUpdate {
+                        demands,
+                        streams_changed: false,
+                    },
+                ),
+            ])
+        }
     }
 
     pub fn init_focused_pane(
@@ -1199,7 +1285,11 @@ impl Dashboard {
         let mut update = pane::ChartDataUpdate::default();
         for (window, pane, state) in self.iter_all_panes_mut(main_window) {
             if matches(window, pane, state) {
-                update.extend(state.apply_settings_snapshot(snapshot, ticker_store));
+                update.extend(state.apply_settings_snapshot(
+                    snapshot,
+                    data::chart::kline::SnapshotScope::Preset,
+                    ticker_store,
+                ));
             }
         }
         update

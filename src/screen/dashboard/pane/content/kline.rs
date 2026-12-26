@@ -27,7 +27,7 @@ use crate::widget::inspector::{InspectorBody, InspectorContent, InspectorFooter}
 use crate::widget::series_editor;
 use crate::window::PixelRatio;
 
-use data::chart::kline::{DataRequirements, TradeHistoryMode};
+use data::chart::kline::{DataRequirements, SnapshotScope, TradeHistoryMode};
 use drawing::{DrawingMessage, DrawingState, DrawingTools, DrawingUpdate};
 use layout::{IndicatorRebuildReason, IndicatorState};
 use settings::{InspectorEffect, InspectorState, SettingsContext};
@@ -2455,15 +2455,21 @@ impl KlineChart {
         &mut self,
         snapshot: &SettingsSnapshot,
         selected_preset: Option<uuid::Uuid>,
+        scope: SnapshotScope,
         ticker_store: &data::TickerStore,
     ) -> Option<Vec<FetchDemand>> {
-        let current = self.preset_settings();
+        let current = self.settings_snapshot().for_scope(scope);
         if current == *snapshot {
             self.selected_preset = selected_preset;
             return None;
         }
+
         let mut prepared = PreparedSettings::from_snapshot(snapshot).ok()?;
-        prepared.options = prepared.options.with_trade_preferences(self.options);
+        prepared.options = prepared
+            .options
+            .apply_trade_preferences(self.options, scope);
+        let trade_prefs_changed = self.options.trade_fetch_prefs_differ(prepared.options);
+
         self.selected_preset = selected_preset;
         prepared
             .composition
@@ -2480,14 +2486,14 @@ impl KlineChart {
             || current.primary_series_style != snapshot.primary_series_style
             || current.options != snapshot.options;
 
-        if indicators_or_panels_changed {
+        if indicators_or_panels_changed || trade_prefs_changed {
+            let requirements = self.data_requirements();
             if studies_changed {
                 self.apply_shared_settings(prepared);
             } else {
-                let requirements = self.data_requirements();
                 self.apply_chart_style_and_indicators(prepared);
-                self.reconcile_data_requirements(requirements);
             }
+            self.reconcile_data_requirements(requirements);
             self.refresh(ticker_store, Refresh::Configure);
             self.reconcile_settings_target(ticker_store);
             self.request_fetch_action(ticker_store)

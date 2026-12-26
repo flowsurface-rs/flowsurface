@@ -3,7 +3,7 @@ use super::{
 };
 use crate::widget::chart::{CrosshairLink, LinkedCrosshair};
 use data::{
-    chart::Basis,
+    chart::{Basis, kline::SnapshotScope},
     layout::{dashboard::LinkSettings, pane::LinkGroup},
 };
 
@@ -430,14 +430,14 @@ impl Dashboard {
         }
         let Some(snapshot) = self
             .get_pane(main, window, pane)
-            .and_then(pane::State::settings_snapshot)
+            .and_then(|state| state.settings_snapshot(SnapshotScope::Preset))
         else {
             return pane::ChartDataUpdate::default();
         };
         self.sync_group_settings(main, group, (window, pane), &snapshot, store)
     }
 
-    fn group_settings_source(
+    pub(super) fn group_settings_source(
         &self,
         main: window::Id,
         group: LinkGroup,
@@ -449,7 +449,11 @@ impl Dashboard {
             (Some(id) != excluded
                 && state.link_group == Some(group)
                 && state.content.kind() == kind)
-                .then(|| state.settings_snapshot().map(|snapshot| (id, snapshot)))
+                .then(|| {
+                    state
+                        .settings_snapshot(SnapshotScope::Preset)
+                        .map(|snapshot| (id, snapshot))
+                })
                 .flatten()
         };
         preferred
